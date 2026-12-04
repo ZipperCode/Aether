@@ -149,6 +149,16 @@ pub fn convert_request(
     body: &Value,
     ctx: &FormatContext,
 ) -> Result<Value, FormatError> {
+    convert_request_for_provider(source_format, target_format, body, ctx, "")
+}
+
+pub(crate) fn convert_request_for_provider(
+    source_format: &str,
+    target_format: &str,
+    body: &Value,
+    ctx: &FormatContext,
+    provider_type: &str,
+) -> Result<Value, FormatError> {
     let source = parse_format(source_format)?;
     let target = parse_format(target_format)?;
     let expanded_body = if source == FormatId::OpenAiResponses && target == FormatId::OpenAiChat {
@@ -167,7 +177,32 @@ pub fn convert_request(
         None
     };
     let body = expanded_body.as_ref().unwrap_or(body);
-    let normalized_body = normalize_openai_responses_cross_format_body(source, target, body)?;
+    let mut normalized_body = normalize_openai_responses_cross_format_body(source, target, body)?;
+    // The Gemini wire format is a carrier here. Only the selected Antigravity
+    // Claude model can supply the native default for an omitted adaptive effort.
+    if source == FormatId::ClaudeMessages
+        && target == FormatId::GeminiGenerateContent
+        && provider_type.trim().eq_ignore_ascii_case("antigravity")
+        && body
+            .pointer("/thinking/type")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("adaptive"))
+        && body.get("output_config").is_none_or(Value::is_object)
+        && body
+            .pointer("/output_config/effort")
+            .is_none_or(Value::is_null)
+        && ctx.mapped_model.as_deref().is_some_and(|model| {
+            let model = model.trim();
+            model
+                .get(.."claude-".len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("claude-"))
+                && crate::formats::shared::model_directives::claude_model_uses_adaptive_effort(
+                    model,
+                )
+        })
+    {
+        normalized_body["output_config"]["effort"] = Value::from("medium");
+    }
     validate_openai_responses_target_contract(target_format, &normalized_body)?;
     let mut request = parse_request(source_format, &normalized_body, ctx)?;
     validate_runtime_request_conversion(
@@ -5767,6 +5802,21 @@ mod tests {
             super::FormatError::LossyConversionBlocked { ref field, .. }
                 if field == "thinking.type"
         ));
+
+        for model in ["gemini-3-flash", "claude-sonnet-4-5", "claude-opus-5-5"] {
+            let error = super::convert_request_for_provider(
+                "claude:messages",
+                "gemini:generate_content",
+                &body,
+                &FormatContext::default().with_mapped_model(model),
+                "antigravity",
+            )
+            .expect_err("unconfirmed adaptive capability cannot supply a default effort");
+            assert!(
+                matches!(error, FormatError::LossyConversionBlocked { ref field, .. } if field == "thinking.type"),
+                "{model}: {error}"
+            );
+        }
 
         let mut with_effort = body;
         with_effort["output_config"] = json!({"effort": "high"});

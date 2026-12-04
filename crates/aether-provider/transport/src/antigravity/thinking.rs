@@ -86,6 +86,17 @@ pub fn antigravity_request_thinking_level(
             let payload = gemini_request_payload(body).as_object()?;
             gemini_payload_thinking_level(payload, default_level)
         }
+        "claude:messages"
+            if body
+                .pointer("/thinking/type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("adaptive")) =>
+        {
+            match body.pointer("/output_config/effort") {
+                None | Some(Value::Null) => default_level,
+                Some(effort) => effort.as_str().and_then(AntigravityThinkingLevel::parse),
+            }
+        }
         "openai:chat" => {
             let body = body.as_object()?;
             // OpenAI treats `reasoning_effort: null` as omitted (`formats/openai/reasoning.rs`).
@@ -131,12 +142,9 @@ pub fn antigravity_model_thinking_variant(model: &str) -> Option<(&str, Antigrav
     None
 }
 
-/// Finalize the Gemini `thinkingLevel` at the private-envelope boundary. An
-/// explicit suffix always wins over a conflicting body level. Base-only Gemini
-/// 3 wire models reuse the shared payload reader so absent thinking settings
-/// default to `medium` and numeric budgets derive a level without synthesizing
-/// a budget field; legacy Gemini 2.5 models remain budget-driven and are left
-/// untouched unless a recognized `thinkingLevel` is already present.
+/// Gemini 3 sends a level selected by model suffix, body level, legacy budget,
+/// or the bare-model default. On budget models, an existing budget wins and
+/// the envelope never synthesizes a level, even for a model with a suffix.
 pub(super) fn normalize_antigravity_gemini_thinking_level(
     request: &mut Map<String, Value>,
     model: &str,
@@ -146,43 +154,53 @@ pub(super) fn normalize_antigravity_gemini_thinking_level(
         return;
     }
 
-    let level = match antigravity_model_thinking_variant(model) {
-        Some((_, level)) => level,
-        // Gate newly injected defaults and budget-derived levels on Gemini 3
-        // `thinkingLevel` capability so Gemini 2.5 budget-only wire payloads
-        // never acquire an unsupported `thinkingLevel` field.
-        None if aether_ai_formats::gemini_model_uses_thinking_level(model) => {
-            let Some(level) = gemini_payload_thinking_level(
-                request,
-                default_bare_antigravity_thinking_level(model),
-            ) else {
-                return;
+    let uses_level = aether_ai_formats::gemini_model_uses_thinking_level(model);
+    let level = if uses_level {
+        antigravity_model_thinking_variant(model)
+            .map(|(_, level)| level)
+            .or_else(|| {
+                gemini_payload_thinking_level(
+                    request,
+                    default_bare_antigravity_thinking_level(model),
+                )
+            })
+    } else {
+        None
+    };
+
+    // Clean both spellings, including in an already-enveloped request. Keep
+    // a lone malformed setting for upstream validation rather than defaulting it.
+    for generation_key in ["generationConfig", "generation_config"] {
+        let Some(generation) = request
+            .get_mut(generation_key)
+            .and_then(Value::as_object_mut)
+        else {
+            continue;
+        };
+        for thinking_key in ["thinkingConfig", "thinking_config"] {
+            let Some(config) = generation
+                .get_mut(thinking_key)
+                .and_then(Value::as_object_mut)
+            else {
+                continue;
             };
-            level
-        }
-        None => {
-            let existing = request
-                .get("generationConfig")
-                .or_else(|| request.get("generation_config"))
-                .and_then(Value::as_object)
-                .and_then(|config| {
-                    config
-                        .get("thinkingConfig")
-                        .or_else(|| config.get("thinking_config"))
-                })
-                .and_then(Value::as_object)
-                .and_then(|config| {
-                    config
-                        .get("thinkingLevel")
-                        .or_else(|| config.get("thinking_level"))
-                })
-                .and_then(Value::as_str);
-            match existing.and_then(AntigravityThinkingLevel::parse) {
-                Some(level) => level,
-                None => return,
+            if uses_level {
+                if level.is_some()
+                    || config.contains_key("thinkingLevel")
+                    || config.contains_key("thinking_level")
+                {
+                    config.remove("thinkingBudget");
+                    config.remove("thinking_budget");
+                }
+            } else if config.contains_key("thinkingBudget")
+                || config.contains_key("thinking_budget")
+            {
+                config.remove("thinkingLevel");
+                config.remove("thinking_level");
             }
         }
-    };
+    }
+    let Some(level) = level else { return };
     // Mutate existing camelCase or snake_case containers in place with the same
     // camel-first priority as the reader so same-format/pre-enveloped snake_case
     // payloads never acquire duplicate sibling config objects.
@@ -216,6 +234,7 @@ pub(super) fn normalize_antigravity_gemini_thinking_level(
         return;
     };
     let level_key = if thinking_config.contains_key("thinkingLevel") {
+        thinking_config.remove("thinking_level");
         "thinkingLevel"
     } else if thinking_config.contains_key("thinking_level") || thinking_key == "thinking_config" {
         "thinking_level"
@@ -395,6 +414,21 @@ mod tests {
 
     #[test]
     fn claude_thinking_selection_uses_native_effort_and_medium_default() {
+        for (body, expected) in [
+            (
+                json!({"thinking":{"type":"adaptive"}}),
+                AntigravityThinkingLevel::Medium,
+            ),
+            (
+                json!({"thinking":{"type":"adaptive"},"output_config":{"effort":"high"}}),
+                AntigravityThinkingLevel::High,
+            ),
+        ] {
+            assert_eq!(
+                antigravity_request_thinking_level("claude:messages", &body, "claude-sonnet-4-6"),
+                Some(expected)
+            );
+        }
         for model in ["claude-opus-5-5", "claude-sonnet-5-5"] {
             for format in ["gemini:generate_content", "openai:chat", "openai:responses"] {
                 assert_eq!(
@@ -815,10 +849,7 @@ mod tests {
                 "{model}"
             );
             assert_eq!(generation["maxOutputTokens"], 64000, "{model}");
-            assert_eq!(
-                generation["thinkingConfig"]["thinkingBudget"], 4096,
-                "{model}"
-            );
+            assert!(generation["thinkingConfig"].get("thinkingBudget").is_none());
             assert_eq!(
                 generation["thinkingConfig"]["includeThoughts"], true,
                 "{model}"
@@ -854,10 +885,9 @@ mod tests {
                 output["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"], expected,
                 "{raw}"
             );
-            assert_eq!(
-                output["request"]["generationConfig"]["thinkingConfig"]["thinkingBudget"], 2048,
-                "{raw}"
-            );
+            assert!(output["request"]["generationConfig"]["thinkingConfig"]
+                .get("thinkingBudget")
+                .is_none());
         }
 
         // Base-only Gemini 3 wire models receive `thinkingLevel: "medium"` when
@@ -890,8 +920,7 @@ mod tests {
             );
         }
 
-        // Base-only Gemini 3 models with a legacy numeric budget derive `thinkingLevel`
-        // while preserving the caller's numeric `thinkingBudget`.
+        // Base-only Gemini 3 models translate a legacy numeric budget into a level.
         let budgeted_gemini3 = json!({
             "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
             "generationConfig": {"thinkingConfig": {"thinkingBudget": 16384, "includeThoughts": true}}
@@ -901,10 +930,9 @@ mod tests {
             output["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"],
             "high"
         );
-        assert_eq!(
-            output["request"]["generationConfig"]["thinkingConfig"]["thinkingBudget"],
-            16384
-        );
+        assert!(output["request"]["generationConfig"]["thinkingConfig"]
+            .get("thinkingBudget")
+            .is_none());
         assert_eq!(
             output["request"]["generationConfig"]["thinkingConfig"]["includeThoughts"],
             true
@@ -1003,7 +1031,7 @@ mod tests {
                 assert!(req.get("generationConfig").is_none(), "raw={raw}");
                 let think_cfg = &req["generation_config"]["thinking_config"];
                 assert_eq!(think_cfg["thinking_level"], expected, "raw={raw}");
-                assert_eq!(think_cfg["thinking_budget"], 4096, "raw={raw}");
+                assert!(think_cfg.get("thinking_budget").is_none(), "raw={raw}");
                 assert_eq!(think_cfg["include_thoughts"], true, "raw={raw}");
                 assert!(think_cfg.get("thinkingLevel").is_none(), "raw={raw}");
             }
@@ -1027,13 +1055,49 @@ mod tests {
             assert!(req.get("generationConfig").is_none());
             let think_cfg = &req["generation_config"]["thinking_config"];
             assert_eq!(think_cfg["thinking_level"], "high");
-            assert_eq!(think_cfg["thinking_budget"], 16384);
+            assert!(think_cfg.get("thinking_budget").is_none());
             assert_eq!(think_cfg["include_thoughts"], true);
             assert!(think_cfg.get("thinkingLevel").is_none());
         }
     }
+
     #[test]
-    fn explicit_suffix_adds_level_without_dropping_budgets_or_claude_data() {
+    fn suffixed_budget_model_keeps_budget_without_acquiring_a_level() {
+        let auth = sample_auth();
+        for config in [
+            json!({"thinking_budget": -1, "include_thoughts": true}),
+            json!({"thinking_budget": -1, "include_thoughts": true, "thinkingLevel": "high"}),
+        ] {
+            let input = json!({"request": {
+                "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+                "generation_config": {"thinking_config": config}
+            }});
+            let output = envelope(&auth, "gemini-2.5-flash-high", &input);
+            assert_eq!(
+                output["request"]["generation_config"]["thinking_config"],
+                json!({"thinking_budget": -1, "include_thoughts": true})
+            );
+        }
+    }
+
+    #[test]
+    fn level_model_removes_both_budget_aliases_for_mixed_case_config() {
+        let input = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+            "generationConfig": {"thinking_config": {
+                "thinkingLevel": "xhigh", "thinking_level": "low",
+                "thinkingBudget": 2048, "thinking_budget": 0, "include_thoughts": false
+            }}
+        });
+        let output = envelope(&sample_auth(), "gemini-3.8-flash", &input);
+        assert_eq!(
+            output["request"]["generationConfig"]["thinking_config"],
+            json!({"thinkingLevel": "high", "include_thoughts": false})
+        );
+    }
+
+    #[test]
+    fn explicit_suffix_adds_level_without_touching_claude_data() {
         let body = json!({
             "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
             "generationConfig": {"maxOutputTokens": 256}

@@ -98,7 +98,84 @@ fn string_union_literals(branches: &[Value]) -> Option<BTreeSet<String>> {
     Some(literals)
 }
 
-/// Shared across all tool schemas in one request. Counting serialized input at
+/// Output schemas constrain generated values: never apply the tool-input
+/// relaxations (e.g. rewriting oneOf or replacing a recursive ref with {}).
+/// Clean only schema nodes, leaving references and their targets in place.
+pub(super) fn normalize_output_schema(
+    value: &mut Value,
+    protobuf: bool,
+    depth: usize,
+    budget: &mut SchemaBudget,
+) -> Result<(), ()> {
+    if depth >= 64 || !budget.charge(value) {
+        return Err(());
+    }
+    let Some(schema) = value.as_object_mut() else {
+        return Ok(()); // In particular, false is a real JSON Schema.
+    };
+    if schema.get("$comment").is_some_and(Value::is_string) {
+        schema.remove("$comment");
+    }
+    if protobuf {
+        if let Some(Value::String(ty)) = schema.get_mut("type") {
+            if let Some(normalized) = json_schema_type(ty) {
+                if ty != normalized {
+                    *ty = normalized.to_owned();
+                }
+            }
+        }
+        for key in SCHEMA_COUNT_KEYWORDS {
+            if let Some(value) = schema.get_mut(*key) {
+                if let Some(count) = value.as_str().and_then(|v| v.parse::<u64>().ok()) {
+                    *value = Value::from(count);
+                }
+            }
+        }
+    }
+    for (key, child) in schema {
+        match key.as_str() {
+            "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas" => {
+                if let Some(children) = child.as_object_mut() {
+                    for child in children.values_mut() {
+                        normalize_output_schema(child, protobuf, depth + 1, budget)?;
+                    }
+                }
+            }
+            "allOf" | "oneOf" | "anyOf" | "any_of" | "prefixItems" | "items"
+                if child.is_array() =>
+            {
+                for child in child.as_array_mut().expect("checked array") {
+                    normalize_output_schema(child, protobuf, depth + 1, budget)?;
+                }
+            }
+            "items"
+            | "additionalItems"
+            | "additionalProperties"
+            | "contains"
+            | "propertyNames"
+            | "if"
+            | "then"
+            | "else"
+            | "not"
+            | "unevaluatedItems"
+            | "unevaluatedProperties"
+            | "contentSchema" => normalize_output_schema(child, protobuf, depth + 1, budget)?,
+            _ => {} // Literal data (enum, const, default, examples, extensions).
+        }
+    }
+    Ok(())
+}
+
+const SCHEMA_COUNT_KEYWORDS: &[&str] = &[
+    "minItems",
+    "maxItems",
+    "minLength",
+    "maxLength",
+    "minProperties",
+    "maxProperties",
+];
+
+/// Shared across all input and output schemas in one request. Counting serialized input at
 /// every expansion conservatively bounds cloning work, including literal data
 /// and repeated acyclic references, without allocating serialized copies.
 pub(super) struct SchemaBudget {
@@ -252,14 +329,7 @@ fn lower_schema(
             schema.insert(key.to_string(), value.clone());
         }
     }
-    for key in [
-        "minItems",
-        "maxItems",
-        "minLength",
-        "maxLength",
-        "minProperties",
-        "maxProperties",
-    ] {
+    for &key in SCHEMA_COUNT_KEYWORDS {
         if let Some(value) = source.get(key).and_then(json_schema_nonnegative_integer) {
             schema.insert(key.to_string(), value);
         }

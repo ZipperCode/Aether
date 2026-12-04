@@ -316,7 +316,8 @@ fn canonical_to_gemini_request_body(
     if let Some(system_instruction) = canonical_system_instruction(canonical) {
         output.insert("systemInstruction".to_string(), system_instruction);
     }
-    if let Some(generation_config) = canonical_generation_config_to_gemini(canonical, mapped_model)
+    if let Some(generation_config) =
+        canonical_generation_config_to_gemini(canonical, mapped_model, preserve_tool_schemas)
     {
         output.insert("generationConfig".to_string(), generation_config);
     }
@@ -654,6 +655,7 @@ fn canonical_media_to_gemini_part(
 fn canonical_generation_config_to_gemini(
     canonical: &CanonicalRequest,
     mapped_model: &str,
+    preserve_schemas: bool,
 ) -> Option<Value> {
     let mut generation_config = Map::new();
     if let Some(value) = canonical.generation.max_tokens {
@@ -697,7 +699,11 @@ fn canonical_generation_config_to_gemini(
         );
     }
     if let Some(response_format) = &canonical.response_format {
-        apply_response_format_to_gemini_generation_config(&mut generation_config, response_format);
+        apply_response_format_to_gemini_generation_config(
+            &mut generation_config,
+            response_format,
+            preserve_schemas,
+        );
     }
     if let Some(thinking_config) = canonical.thinking.as_ref().and_then(|thinking| {
         thinking
@@ -746,6 +752,7 @@ fn gemini_thinking_config_from_reasoning(
 fn apply_response_format_to_gemini_generation_config(
     generation_config: &mut Map<String, Value>,
     response_format: &CanonicalResponseFormat,
+    preserve_schemas: bool,
 ) {
     match response_format.format_type.as_str() {
         "json_schema" => {
@@ -757,8 +764,7 @@ fn apply_response_format_to_gemini_generation_config(
                 .json_schema
                 .as_ref()
                 .and_then(|value| value.get("schema"))
-                .cloned()
-                .or_else(|| response_format.json_schema.clone())
+                .or(response_format.json_schema.as_ref())
             {
                 let gemini_extensions = response_format
                     .extensions
@@ -778,14 +784,22 @@ fn apply_response_format_to_gemini_generation_config(
                                 | "response_schema"
                         )
                     })
-                    .unwrap_or("responseSchema");
-                let raw_schema = gemini_extensions
-                    .and_then(|value| value.get("raw_schema"))
-                    .cloned();
-                let mut schema = raw_schema.clone().unwrap_or(schema);
-                if raw_schema.is_none() {
-                    clean_gemini_schema(&mut schema);
-                }
+                    .unwrap_or(if preserve_schemas {
+                        "responseJsonSchema"
+                    } else {
+                        "responseSchema"
+                    });
+                let schema = if let Some(raw_schema) =
+                    gemini_extensions.and_then(|value| value.get("raw_schema"))
+                {
+                    raw_schema.clone()
+                } else {
+                    let mut schema = schema.clone();
+                    if !preserve_schemas {
+                        clean_gemini_schema(&mut schema);
+                    }
+                    schema
+                };
                 generation_config.insert(schema_field.to_string(), schema);
             }
         }

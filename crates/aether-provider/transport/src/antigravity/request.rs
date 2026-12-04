@@ -1,7 +1,9 @@
 use serde_json::{Map, Value};
 
 use super::auth::AntigravityRequestAuth;
-use super::schema::{normalize_claude_unions, normalize_tool_parameters, SchemaBudget};
+use super::schema::{
+    normalize_claude_unions, normalize_output_schema, normalize_tool_parameters, SchemaBudget,
+};
 use super::thinking::normalize_antigravity_gemini_thinking_level;
 use super::tool_history::normalize_antigravity_claude_tool_history;
 
@@ -201,6 +203,10 @@ pub enum AntigravityRequestEnvelopeUnsupportedReason {
     MissingRequestId,
     MissingModel,
     ToolSchemaBudgetExceeded,
+    MixedBuiltinAndClientTools {
+        model: String,
+        builtin: &'static str,
+    },
 }
 
 pub fn classify_antigravity_safe_request_body(
@@ -244,6 +250,34 @@ pub fn build_antigravity_safe_v1internal_request(
         );
     };
 
+    let payload = existing_v1internal_request_object(source).unwrap_or(source);
+    if let Some(tools) = payload.get("tools").and_then(Value::as_array) {
+        if has_client_functions(tools) {
+            if let Some(builtin) = tools.iter().find_map(|tool| {
+                [
+                    "googleSearch",
+                    "google_search",
+                    "googleSearchRetrieval",
+                    "google_search_retrieval",
+                    "codeExecution",
+                    "code_execution",
+                    "urlContext",
+                    "url_context",
+                    "retrieval",
+                ]
+                .into_iter()
+                .find(|key| tool.get(*key).is_some())
+            }) {
+                return AntigravityRequestEnvelopeSupport::Unsupported(
+                    AntigravityRequestEnvelopeUnsupportedReason::MixedBuiltinAndClientTools {
+                        model: model.to_owned(),
+                        builtin,
+                    },
+                );
+            }
+        }
+    }
+
     if let Some(existing_request) = existing_v1internal_request_object(source) {
         let mut inner_request: Map<String, Value> = existing_request.clone();
         inner_request.remove("model");
@@ -252,8 +286,7 @@ pub fn build_antigravity_safe_v1internal_request(
         normalize_antigravity_claude_thought_history(&mut inner_request, model);
         normalize_antigravity_claude_tool_history(&mut inner_request, model);
         normalize_antigravity_builtin_tool_names(&mut inner_request);
-        if normalize_antigravity_function_declaration_parameters(&mut inner_request, model).is_err()
-        {
+        if normalize_antigravity_schemas(&mut inner_request, model).is_err() {
             return AntigravityRequestEnvelopeSupport::Unsupported(
                 AntigravityRequestEnvelopeUnsupportedReason::ToolSchemaBudgetExceeded,
             );
@@ -288,7 +321,7 @@ pub fn build_antigravity_safe_v1internal_request(
     normalize_antigravity_claude_thought_history(&mut inner_request, model);
     normalize_antigravity_claude_tool_history(&mut inner_request, model);
     normalize_antigravity_builtin_tool_names(&mut inner_request);
-    if normalize_antigravity_function_declaration_parameters(&mut inner_request, model).is_err() {
+    if normalize_antigravity_schemas(&mut inner_request, model).is_err() {
         return AntigravityRequestEnvelopeSupport::Unsupported(
             AntigravityRequestEnvelopeUnsupportedReason::ToolSchemaBudgetExceeded,
         );
@@ -308,57 +341,32 @@ pub fn build_antigravity_safe_v1internal_request(
     AntigravityRequestEnvelopeSupport::Supported(envelope)
 }
 
-/// Antigravity cannot combine its built-in tools with client function
-/// declarations, even when `includeServerSideToolInvocations` is enabled.
-/// Prefer the client functions so Codex-style agents keep their tool loop.
-fn prefer_antigravity_client_functions(request: &mut Map<String, Value>) -> bool {
-    let has_functions = request
-        .get("tools")
-        .and_then(Value::as_array)
-        .is_some_and(|tools| {
-            tools.iter().any(|tool| {
-                ["functionDeclarations", "function_declarations"]
-                    .iter()
-                    .any(|key| {
-                        tool.get(*key)
-                            .and_then(Value::as_array)
-                            .is_some_and(|declarations| !declarations.is_empty())
-                    })
+fn has_client_functions(tools: &[Value]) -> bool {
+    tools.iter().any(|tool| {
+        ["functionDeclarations", "function_declarations"]
+            .iter()
+            .any(|key| {
+                tool.get(*key)
+                    .and_then(Value::as_array)
+                    .is_some_and(|declarations| !declarations.is_empty())
             })
-        });
-    if !has_functions {
-        return false;
-    }
+    })
+}
 
-    let remove_tools = {
-        let Some(tools) = request.get_mut("tools").and_then(Value::as_array_mut) else {
-            return true;
-        };
-        tools.retain_mut(|tool| {
-            let Some(tool_object) = tool.as_object_mut() else {
-                return true;
-            };
-            for key in [
-                "googleSearch",
-                "google_search",
-                "googleSearchRetrieval",
-                "google_search_retrieval",
-                "codeExecution",
-                "code_execution",
-                "urlContext",
-                "url_context",
-                "retrieval",
-            ] {
-                tool_object.remove(key);
-            }
-            !tool_object.is_empty()
-        });
-        tools.is_empty()
+fn normalize_antigravity_builtin_tool_names(request: &mut Map<String, Value>) {
+    let Some(tools) = request.get_mut("tools").and_then(Value::as_array_mut) else {
+        return;
     };
-    if remove_tools {
-        request.remove("tools");
+    if !has_client_functions(tools) {
+        for tool in tools {
+            if let Some(tool) = tool.as_object_mut() {
+                if let Some(search) = tool.remove("google_search") {
+                    tool.entry("googleSearch").or_insert(search);
+                }
+            }
+        }
+        return;
     }
-
     for key in ["toolConfig", "tool_config"] {
         if let Some(tool_config) = request.get_mut(key).and_then(Value::as_object_mut) {
             tool_config.remove("includeServerSideToolInvocations");
@@ -370,30 +378,6 @@ fn prefer_antigravity_client_functions(request: &mut Map<String, Value>) -> bool
             .is_some_and(|tool_config| tool_config.is_empty())
         {
             request.remove(key);
-        }
-    }
-    true
-}
-
-/// 私有 v1internal 使用现代 `googleSearch`；只归一化别名，避免旧 retrieval 名称引发畸形工具调用。
-/// 仅搜索请求保留该内置工具；含客户端函数声明的请求在上方优先保留函数声明。
-fn normalize_antigravity_builtin_tool_names(request: &mut Map<String, Value>) {
-    if prefer_antigravity_client_functions(request) {
-        return;
-    }
-    let Some(tools) = request.get_mut("tools").and_then(Value::as_array_mut) else {
-        return;
-    };
-
-    for tool in tools {
-        let Some(tool_object) = tool.as_object_mut() else {
-            continue;
-        };
-
-        if let Some(payload) = tool_object.remove("google_search") {
-            tool_object
-                .entry("googleSearch".to_string())
-                .or_insert(payload);
         }
     }
 }
@@ -430,17 +414,36 @@ fn normalize_antigravity_claude_thought_history(request: &mut Map<String, Value>
     });
 }
 
-/// 私有工具参数沿用上游有界 Schema 降级，Claude 另处理不可接受的联合；不影响公共 Gemini。
-fn normalize_antigravity_function_declaration_parameters(
-    request: &mut Map<String, Value>,
-    model: &str,
-) -> Result<(), ()> {
-    let Some(tools) = request.get_mut("tools").and_then(Value::as_array_mut) else {
-        return Ok(());
-    };
+fn normalize_antigravity_schemas(request: &mut Map<String, Value>, model: &str) -> Result<(), ()> {
     let mut budget = SchemaBudget::default();
     let claude = model.trim().to_ascii_lowercase().starts_with("claude-");
 
+    for key in ["generationConfig", "generation_config"] {
+        let Some(generation_config) = request.get_mut(key).and_then(Value::as_object_mut) else {
+            continue;
+        };
+        for schema_key in [
+            "responseSchema",
+            "response_schema",
+            "responseJsonSchema",
+            "response_json_schema",
+            "_responseJsonSchema",
+            "_response_json_schema",
+        ] {
+            if let Some(schema) = generation_config.get_mut(schema_key) {
+                normalize_output_schema(
+                    schema,
+                    matches!(schema_key, "responseSchema" | "response_schema"),
+                    0,
+                    &mut budget,
+                )?;
+            }
+        }
+    }
+
+    let Some(tools) = request.get_mut("tools").and_then(Value::as_array_mut) else {
+        return Ok(());
+    };
     for tool in tools {
         let Some(tool_object) = tool.as_object_mut() else {
             continue;
@@ -467,6 +470,17 @@ fn normalize_antigravity_function_declaration_parameters(
                     normalize_tool_parameters(parameters, &mut budget)?;
                     if claude {
                         normalize_claude_unions(parameters, &mut budget)?;
+                    }
+                }
+                // FunctionResponse.response in history is data, not a declaration.
+                for response_key in ["response", "responseJsonSchema", "response_json_schema"] {
+                    if let Some(response_schema) = declaration_object.get_mut(response_key) {
+                        normalize_output_schema(
+                            response_schema,
+                            response_key == "response",
+                            0,
+                            &mut budget,
+                        )?;
                     }
                 }
             }
@@ -509,7 +523,7 @@ mod tests {
         is_antigravity_corrupted_thought_signature, repair_antigravity_thought_signature_rejection,
         repair_antigravity_thought_signatures, AntigravityEnvelopeRequestType,
         AntigravityRequestAuth, AntigravityRequestEnvelopeSupport,
-        AntigravityThoughtSignatureRejection,
+        AntigravityRequestEnvelopeUnsupportedReason, AntigravityThoughtSignatureRejection,
     };
     use crate::same_format_provider::{
         build_same_format_provider_request_body, SameFormatProviderFamily,
@@ -671,9 +685,7 @@ mod tests {
                 let expected_generation = if model.starts_with("claude-") {
                     body["generationConfig"].clone()
                 } else {
-                    let mut expected = body["generationConfig"].clone();
-                    expected["thinkingConfig"]["thinkingLevel"] = json!("high");
-                    expected
+                    json!({"maxOutputTokens":64000,"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"high"}})
                 };
                 assert_eq!(
                     output["request"]["generationConfig"], expected_generation,
@@ -1462,7 +1474,7 @@ mod tests {
     }
 
     #[test]
-    fn real_agent_request_prefers_client_functions_over_antigravity_builtins() {
+    fn real_agent_request_preserves_client_functions_and_tool_choice() {
         let request_body = json!({
             "model": "client-side-model-should-not-be-nested",
             "contents": [
@@ -1493,9 +1505,6 @@ mod tests {
                 }
             },
             "tools": [
-                {
-                    "googleSearch": {}
-                },
                 {
                     "functionDeclarations": [
                         {
@@ -1551,8 +1560,8 @@ mod tests {
             "Antigravity agent system prompt"
         );
         assert_eq!(
-            envelope["request"]["generationConfig"]["thinkingConfig"]["thinkingBudget"],
-            4000
+            envelope["request"]["generationConfig"]["thinkingConfig"],
+            json!({"includeThoughts": true, "thinkingLevel": "low"})
         );
         assert_eq!(
             envelope["request"]["toolConfig"]["functionCallingConfig"]["mode"],
@@ -1590,107 +1599,36 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_mixed_tools_keep_functions_and_drop_builtin_tool_config() {
-        for wrapped in [false, true] {
-            let mut body = json!({
-                "contents": [{ "role": "user", "parts": [{ "text": "look it up" }] }],
-                "tools": [
-                    { "googleSearch": {}, "codeExecution": {}, "urlContext": {} },
-                    { "google_search": {}, "code_execution": {}, "url_context": {} },
-                    { "googleSearchRetrieval": {}, "google_search_retrieval": {} },
-                    {
-                        "functionDeclarations": [{
-                            "name": "lookup",
-                            "parameters": { "type": "object" }
-                        }]
-                    },
-                    {
-                        "function_declarations": [{
-                            "name": "save",
-                            "parameters": { "type": "object" }
-                        }]
-                    }
-                ],
-                "toolConfig": {
-                    "includeServerSideToolInvocations": true,
-                    "include_server_side_tool_invocations": true,
-                    "functionCallingConfig": { "mode": "AUTO" }
-                }
+    fn antigravity_mixed_tools_are_rejected_without_changing_client_request() {
+        for (builtin, declarations) in [
+            ("googleSearch", "functionDeclarations"),
+            ("google_search_retrieval", "function_declarations"),
+        ] {
+            let body = json!({
+                "contents": [],
+                "tools": [{builtin:{}}, {declarations:[{"name":"lookup"}]}],
+                "toolConfig":{"functionCallingConfig":{"mode":"ANY", "allowedFunctionNames":["lookup"]}}
             });
-            if wrapped {
-                body = json!({ "request": body, "requestId": "client-id" });
-            }
-            let original = body.clone();
-
-            let AntigravityRequestEnvelopeSupport::Supported(envelope) =
-                build_antigravity_safe_v1internal_request(
-                    &sample_auth(),
-                    "trace-id",
-                    "gemini-3.8-flash-high",
-                    &body,
-                    AntigravityEnvelopeRequestType::Agent,
-                )
-            else {
-                panic!("mixed tools should be downgraded instead of rejected");
-            };
-
-            let tools = envelope["request"]["tools"]
-                .as_array()
-                .expect("function tools should survive");
-            assert_eq!(tools.len(), 2, "wrapped={wrapped}: {tools:?}");
-            for builtin in [
-                "googleSearch",
-                "google_search",
-                "googleSearchRetrieval",
-                "google_search_retrieval",
-                "codeExecution",
-                "code_execution",
-                "urlContext",
-                "url_context",
-                "retrieval",
-            ] {
-                assert!(
-                    tools.iter().all(|tool| tool.get(builtin).is_none()),
-                    "wrapped={wrapped}: {builtin} must be removed: {tools:?}"
+            for input in [body.clone(), json!({"request":body})] {
+                let original = input.clone();
+                let model = "gemini-3.8-flash-high";
+                assert_eq!(
+                    build_antigravity_safe_v1internal_request(
+                        &sample_auth(),
+                        "mixed",
+                        model,
+                        &input,
+                        AntigravityEnvelopeRequestType::Agent
+                    ),
+                    AntigravityRequestEnvelopeSupport::Unsupported(
+                        AntigravityRequestEnvelopeUnsupportedReason::MixedBuiltinAndClientTools {
+                            model: model.into(),
+                            builtin
+                        }
+                    )
                 );
+                assert_eq!(input, original);
             }
-
-            let mut declaration_names = Vec::new();
-            for tool in tools {
-                for key in ["functionDeclarations", "function_declarations"] {
-                    if let Some(declarations) = tool.get(key).and_then(|value| value.as_array()) {
-                        declaration_names.extend(
-                            declarations
-                                .iter()
-                                .filter_map(|declaration| declaration["name"].as_str()),
-                        );
-                    }
-                }
-            }
-            assert_eq!(
-                declaration_names,
-                vec!["lookup", "save"],
-                "wrapped={wrapped}"
-            );
-            assert_eq!(
-                envelope["request"]["toolConfig"],
-                json!({ "functionCallingConfig": { "mode": "AUTO" } }),
-                "wrapped={wrapped}"
-            );
-            assert_eq!(body, original, "caller-owned input must remain unchanged");
-
-            let AntigravityRequestEnvelopeSupport::Supported(rebuilt) =
-                build_antigravity_safe_v1internal_request(
-                    &sample_auth(),
-                    "trace-id",
-                    "gemini-3.8-flash-high",
-                    &envelope,
-                    AntigravityEnvelopeRequestType::Agent,
-                )
-            else {
-                panic!("converted envelope should be supported");
-            };
-            assert_eq!(rebuilt, envelope, "normalization must be idempotent");
         }
     }
 
@@ -2018,15 +1956,15 @@ mod tests {
                 for wrapped in [false, true] {
                     let mut body = json!({
                         "contents": [{ "role": "user", "parts": [{ "text": "hello" }] }],
-                        "tools": [{ "googleSearch": {} }, {}],
+                        "tools": [{}],
                         "generationConfig": { "maxOutputTokens": 4096 },
                         "labels": { "const": "not a schema" }
                     });
-                    body["tools"][1][declarations_key] = json!([
+                    body["tools"][0][declarations_key] = json!([
                         { "name": "fabric_exec", "description": "Execute TypeScript" },
                         { "name": "other", "parameters": { "type": "object" } }
                     ]);
-                    body["tools"][1][declarations_key][0][parameters_key] = schema.clone();
+                    body["tools"][0][declarations_key][0][parameters_key] = schema.clone();
                     if wrapped {
                         body = json!({ "request": body, "requestId": "client-id" });
                     }
@@ -2182,5 +2120,62 @@ mod tests {
             assert!(declaration.get("parametersJsonSchema").is_none());
             assert!(declaration.get("parameters_json_schema").is_none());
         }
+    }
+
+    #[test]
+    fn antigravity_cleans_only_native_output_schema_positions() {
+        let literal = json!({"$comment": "user data", "type": "STRING", "minLength": "3"});
+        let body = json!({
+            "contents": [{"parts": [{"functionResponse": {"name": "probe", "response": literal}}]}],
+            "generationConfig": {"responseJsonSchema": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "$defs": {"mode": {"$comment": "annotation", "oneOf": [{"const": 7}, false]}},
+                "properties": {"$comment": {"$ref": "#/$defs/mode", "default": literal}},
+                "additionalProperties": false
+            }},
+            "tools": [{"function_declarations": [{"name": "probe", "response": {
+                "type": "ARRAY", "minItems": "2", "items": {"type": "STRING", "example": literal}
+            }}]}]
+        });
+        let AntigravityRequestEnvelopeSupport::Supported(envelope) =
+            build_antigravity_safe_v1internal_request(
+                &sample_auth(),
+                "output",
+                "claude-test",
+                &body,
+                AntigravityEnvelopeRequestType::Agent,
+            )
+        else {
+            panic!("expected native output schemas");
+        };
+        let mut expected = body.clone();
+        expected["generationConfig"]["responseJsonSchema"]["$defs"]["mode"]
+            .as_object_mut()
+            .unwrap()
+            .remove("$comment");
+        expected["tools"][0]["function_declarations"][0]["response"] =
+            json!({"type":"array", "minItems":2, "items":{"type":"string", "example":literal}});
+        assert_eq!(envelope["request"], expected);
+    }
+
+    #[test]
+    fn antigravity_rejects_shared_output_schema_budget_overflow() {
+        let schema = json!({"type": "string", "description": "x".repeat(600_000)});
+        let body = json!({"request": {
+            "contents": [], "generation_config": {"response_schema": schema},
+            "tools": [{"functionDeclarations": [{"name": "probe", "response_json_schema": schema}]}]
+        }});
+        assert_eq!(
+            build_antigravity_safe_v1internal_request(
+                &sample_auth(),
+                "output",
+                "gemini-test",
+                &body,
+                AntigravityEnvelopeRequestType::Agent,
+            ),
+            AntigravityRequestEnvelopeSupport::Unsupported(
+                super::AntigravityRequestEnvelopeUnsupportedReason::ToolSchemaBudgetExceeded
+            )
+        );
     }
 }

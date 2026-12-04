@@ -7,7 +7,7 @@ use aether_ai_formats::formats::conversion::request::{
     normalize_gemini_request_to_openai_chat_request,
     normalize_openai_responses_request_to_openai_chat_request,
 };
-use aether_ai_formats::formats::registry::{convert_request, FormatContext};
+use aether_ai_formats::formats::registry::{convert_request_for_provider, FormatContext};
 use aether_ai_formats::provider_compat::proxy::rules::apply_local_body_rules_with_request_headers;
 use serde_json::Value;
 
@@ -215,7 +215,7 @@ pub fn build_standard_request_body_with_model_directives_and_request_headers_and
         object.insert("model".to_string(), Value::String(mapped_model.to_string()));
         Value::Object(object)
     } else {
-        convert_request(
+        convert_request_for_provider(
             if antigravity_chat_body.is_some() {
                 "openai:chat"
             } else {
@@ -227,6 +227,7 @@ pub fn build_standard_request_body_with_model_directives_and_request_headers_and
                 .or(antigravity_responses_body.as_ref())
                 .unwrap_or(body_json),
             &format_context,
+            provider_type,
         )
         .ok()?
     };
@@ -2910,6 +2911,46 @@ mod tests {
         assert!(converted.get("previous_response_id").is_none());
         assert!(converted.get("stop").is_none());
         assert!(converted.get("metadata").is_none());
+    }
+
+    #[test]
+    fn antigravity_claude_adaptive_uses_serving_model_and_preserves_structured_output() {
+        let schema = json!({"type":"object", "properties":{"answer":{"type":"string"}}, "additionalProperties":false});
+        let mut body = json!({
+            "model": "client-alias", "messages": [{"role":"user", "content":"hello"}],
+            "thinking": {"type":"adaptive"},
+            "output_config": {"format":{"type":"json_schema", "schema":schema}}
+        });
+        let convert = |body: &Value, provider, model| {
+            build_standard_request_body(
+                body,
+                "claude:messages",
+                model,
+                provider,
+                "gemini:generate_content",
+                "/v1/messages",
+                false,
+                None,
+                None,
+            )
+        };
+        let result = convert(&body, "antigravity", "claude-sonnet-4-6").unwrap();
+        assert_eq!(
+            result["generationConfig"]["thinkingConfig"],
+            json!({"includeThoughts":true,"thinkingBudget":2048})
+        );
+        assert_eq!(result["generationConfig"]["responseJsonSchema"], schema);
+        assert!(body["output_config"].get("effort").is_none());
+
+        body["model"] = json!("claude-sonnet-4-6");
+        assert!(convert(&body, "antigravity", "gemini-3-flash").is_none());
+        assert!(convert(&body, "gemini", "claude-sonnet-4-6").is_none());
+        body["output_config"]["effort"] = json!("high");
+        assert_eq!(
+            convert(&body, "antigravity", "claude-sonnet-4-6").unwrap()["generationConfig"]
+                ["thinkingConfig"]["thinkingBudget"],
+            4096
+        );
     }
 
     #[test]
