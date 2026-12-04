@@ -335,7 +335,7 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(antigr
         has_model_field: bool,
         prompt: String,
         response_modalities: Vec<String>,
-        image_size: String,
+        image_config: serde_json::Value,
     }
 
     fn hash_api_key(value: &str) -> String {
@@ -487,15 +487,22 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(antigr
 
     let seen_execution_runtime = Arc::new(Mutex::new(None::<SeenExecutionRuntimeSyncRequest>));
     let seen_execution_runtime_clone = Arc::clone(&seen_execution_runtime);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen_calls = Arc::clone(&calls);
     let execution_runtime = Router::new().route(
         "/v1/execute/sync",
         any(move |request: Request| {
             let seen_execution_runtime_inner = Arc::clone(&seen_execution_runtime_clone);
+            let seen_calls = Arc::clone(&seen_calls);
             async move {
                 let (parts, body) = request.into_parts();
                 let raw_body = to_bytes(body, usize::MAX).await.expect("body should read");
                 let payload: serde_json::Value = serde_json::from_slice(&raw_body)
                     .expect("execution runtime payload should parse");
+                if payload["url"].as_str().is_some_and(|url| url.ends_with("/v1internal:loadCodeAssist")) {
+                    return Json(json!({"request_id": payload["request_id"], "status_code": 200, "headers": {"content-type":"application/json"}, "body": {"json_body": {"cloudaicompanionProject":"image-project"}}}));
+                }
+                let call = seen_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                 let body_json = payload
                     .get("body")
                     .and_then(|value| value.get("json_body"))
@@ -554,15 +561,10 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(antigr
                                 .collect()
                         })
                         .unwrap_or_default(),
-                    image_size: body_json
-                        .get("generationConfig")
-                        .and_then(|value| value.get("imageSize"))
-                        .and_then(|value| value.as_str())
-                        .unwrap_or_default()
-                        .to_string(),
+                    image_config: body_json["generationConfig"]["imageConfig"].clone(),
                 });
                 let mut result = json!({
-                    "request_id": "trace-openai-image-to-gemini-123",
+                    "request_id": payload["request_id"],
                     "status_code": 200,
                     "headers": {
                         "content-type": "application/json"
@@ -594,6 +596,15 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(antigr
                 if antigravity {
                     let response = result["body"]["json_body"].take();
                     result["body"]["json_body"] = json!({"response": response, "traceId":"upstream-image"});
+                    if call == 2 {
+                        let event = result["body"]["json_body"].take();
+                        result["body"] = json!({"body_bytes_b64":base64::engine::general_purpose::STANDARD.encode(format!("data: {event}\n\n"))});
+                        result["headers"]["content-type"] = json!("text/event-stream");
+                    }
+                }
+                if parts.headers.get(TRACE_ID_HEADER).and_then(|v| v.to_str().ok()) == Some("trace-image-partial") && call == 5 {
+                    result["status_code"] = json!(400);
+                    result["body"]["json_body"] = json!({"error":{"code":400,"status":"INVALID_ARGUMENT","message":"second image rejected by provider"}});
                 }
                 Json(result)
             }
@@ -633,17 +644,21 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(antigr
     ));
     let candidates = Arc::new(InMemoryRequestCandidateRepository::default());
 
+    use aether_data::repository::usage::InMemoryUsageReadRepository;
+    use aether_data_contracts::repository::usage::UsageReadRepository;
+    let usage_repository = Arc::new(InMemoryUsageReadRepository::default());
     let (execution_runtime_url, execution_runtime_handle) = start_server(execution_runtime).await;
     let gateway_state = build_state_with_execution_runtime_override(execution_runtime_url)
         .with_data_state_for_tests(
-            crate::data::GatewayDataState::with_auth_candidate_selection_provider_catalog_and_request_candidate_repository_for_tests(
+            crate::data::GatewayDataState::with_auth_candidate_selection_provider_catalog_request_candidates_and_usage_for_tests(
                 auth_repository,
                 candidate_selection_repository,
                 provider_catalog_repository,
                 Arc::clone(&candidates),
+                Arc::clone(&usage_repository),
                 DEVELOPMENT_ENCRYPTION_KEY,
             ),
-        );
+        ).with_usage_runtime_for_tests(super::UsageRuntimeConfig { enabled: true, ..Default::default() });
     let gateway = build_router_with_state(gateway_state);
     let (gateway_url, gateway_handle) = start_server(gateway).await;
 
@@ -655,9 +670,7 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(antigr
             format!("Bearer {client_api_key}"),
         )
         .header(TRACE_ID_HEADER, "trace-openai-image-to-gemini-123")
-        .body(
-            "{\"model\":\"gpt-image-2\",\"prompt\":\"Draw a red kite\",\"size\":\"1024x1024\",\"response_format\":\"b64_json\"}",
-        )
+        .json(&json!({"model":"gpt-image-2","prompt":"Draw a red kite","size":"1536x1024","n":2,"response_format":"b64_json"}))
         .send()
         .await
         .expect("request should succeed");
@@ -680,8 +693,26 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(antigr
         "revised kite prompt"
     );
     assert_eq!(response_json["model"], "gemini-2.5-flash-image-upstream");
-    assert_eq!(response_json["usage"]["input_tokens"], 11);
-    assert_eq!(response_json["usage"]["output_tokens"], 22);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(response_json["data"].as_array().unwrap().len(), 2);
+    assert_eq!(response_json["usage"]["input_tokens"], 22);
+    assert_eq!(response_json["usage"]["output_tokens"], 44);
+    let terminal_usage = |trace_id: &'static str, status: &'static str| {
+        let usage_repository = Arc::clone(&usage_repository);
+        async move {
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                loop {
+                    if let Some(stored) = usage_repository.find_by_request_id(trace_id).await.unwrap() {
+                        if stored.status == status { break stored; }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }).await.expect("terminal image usage")
+        }
+    };
+    let stored = terminal_usage("trace-openai-image-to-gemini-123", "completed").await;
+    assert_eq!(stored.total_tokens, 66);
+    assert_eq!(stored.request_metadata.as_ref().unwrap()["dimensions"]["image_count"], 2);
 
     let seen_execution_runtime_request = seen_execution_runtime
         .lock()
@@ -714,7 +745,7 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(antigr
         seen_execution_runtime_request.response_modalities,
         vec!["TEXT".to_string(), "IMAGE".to_string()]
     );
-    assert_eq!(seen_execution_runtime_request.image_size, "1024x1024");
+    assert_eq!(seen_execution_runtime_request.image_config, json!({"imageSize":"1K","aspectRatio":"3:2"}));
     if antigravity {
         let multipart = concat!("--audio-image-boundary\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngpt-image-2\r\n",
             "--audio-image-boundary\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nDraw a red kite\r\n",
@@ -739,6 +770,20 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(antigr
             serde_json::from_str::<serde_json::Value>(&body).unwrap()["data"][0]["b64_json"],
             "aGVsbG8="
         );
+        let response = reqwest::Client::new()
+            .post(format!("{gateway_url}/v1/images/generations"))
+            .bearer_auth(client_api_key)
+            .header(TRACE_ID_HEADER, "trace-image-partial")
+            .json(&json!({"model":"gpt-image-2","prompt":"Draw a red kite","n":3}))
+            .send().await.unwrap();
+        let status = response.status();
+        let body = response.text().await.unwrap();
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("second image rejected by provider"), "{body}");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 5);
+        let stored = terminal_usage("trace-image-partial", "failed").await;
+        assert_eq!(stored.total_tokens, 33);
+        assert_eq!(stored.request_metadata.as_ref().unwrap()["dimensions"]["image_count"], 1);
     }
 
     gateway_handle.abort();

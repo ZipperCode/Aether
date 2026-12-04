@@ -417,6 +417,19 @@ async fn resolve_local_openai_image_to_gemini_candidate_payload_parts(
         .await;
         return None;
     };
+    if spec_metadata.require_streaming && converted.summary_json["n"].as_u64().unwrap_or(1) > 1 {
+        mark_skipped_local_openai_image_candidate(
+            state,
+            input,
+            trace_id,
+            candidate,
+            attempt.candidate_index,
+            &attempt.candidate_id,
+            "transport_unsupported",
+        )
+        .await;
+        return None;
+    }
     converted.body_json =
         match crate::ai_serving::transport::apply_standard_provider_request_body_rules_with_request_headers(
             converted.body_json,

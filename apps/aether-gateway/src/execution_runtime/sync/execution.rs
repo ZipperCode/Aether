@@ -103,6 +103,8 @@ use crate::usage::{spawn_sync_report, submit_sync_report};
 use crate::video_tasks::VideoTaskSyncReportMode;
 use crate::{usage::GatewaySyncReportRequest, AppState, GatewayError};
 
+#[path = "execution/gemini_image_batch.rs"]
+mod gemini_image_batch;
 #[path = "execution/policy.rs"]
 mod policy;
 #[path = "execution/response.rs"]
@@ -701,6 +703,18 @@ async fn record_sync_terminal_usage(
             .or(analytics_context.as_ref()),
     );
     let payload_seed = build_sync_terminal_usage_payload_seed(payload);
+    if let Some(measured) = report_context
+        .filter(|_| payload.status_code >= 400)
+        .and_then(|ctx| ctx.get("completed_gemini_image_usage"))
+    {
+        let mut seed = aether_usage_runtime::build_sync_terminal_usage_seed(context_seed, payload_seed);
+        seed.standardized_usage = Some(aether_usage_runtime::map_usage(measured, "gemini:generate_content"));
+        match aether_usage_runtime::build_terminal_usage_event_from_seed(seed) {
+            Ok(event) => state.usage_runtime.submit_terminal_event(state.usage_lifecycle_data_state().as_ref(), event).await,
+            Err(error) => warn!(%error, request_id = %plan.request_id, "cannot record partial Gemini image usage"),
+        }
+        return;
+    }
     state
         .usage_runtime
         .record_sync_terminal(
@@ -2830,6 +2844,11 @@ async fn execute_execution_runtime_sync_impl(
             });
     let mut oauth_retry_attempted = false;
     let mut signature_rejected;
+    let mut image_batch = report_context.as_ref()
+        .filter(|_| plan_kind == OPENAI_IMAGE_SYNC_PLAN_KIND && plan.provider_api_format == "gemini:generate_content")
+        .and_then(|ctx| ctx.pointer("/image_request/n").and_then(Value::as_u64))
+        .filter(|count| (2..=crate::image_capabilities::openai_image_gateway_max_generation_count()).contains(count))
+        .map(|count| gemini_image_batch::GeminiImageBatch::new(count as usize));
     let (
         result_error_type,
         result_error_message,
@@ -2857,7 +2876,7 @@ async fn execute_execution_runtime_sync_impl(
                 .and_then(|value| value.get("chatgpt_web_image"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false));
-        let (body_bytes, mut body_json, body_base64) = if chatgpt_web_image_result {
+        let (mut body_bytes, mut body_json, mut body_base64) = if chatgpt_web_image_result {
             decode_execution_result_body_with_limit(
                 result_body,
                 &mut headers,
@@ -2866,6 +2885,49 @@ async fn execute_execution_runtime_sync_impl(
         } else {
             decode_execution_result_body(result_body, &mut headers)?
         };
+        if let (Some(batch), Some(context)) = (image_batch.as_mut(), report_context.as_mut()) {
+            if (200..300).contains(&result.status_code) && result.error.is_none() {
+                let response = match body_json.take() {
+                    Some(body) => crate::ai_serving::normalize_provider_private_response_value(body, context),
+                    None => extract_provider_private_stream_error_body(Some(context), &body_bytes)
+                        .or_else(|| crate::ai_serving::aggregate_gemini_stream_sync_response(&body_bytes)),
+                };
+                let mut response = response.unwrap_or(Value::Null);
+                if response.get("error").is_some_and(|error| !error.is_null()) {
+                    result.status_code = resolve_local_sync_error_status_code(result.status_code, &response);
+                } else {
+                    match batch.accept(&mut response, body_bytes.len()) {
+                        Ok(false) => {
+                            context["dimensions"]["image_count"] = json!(batch.candidates.len());
+                            context["dimensions"]["request_count"] = json!(batch.candidates.len());
+                            if let Some(id) = plan.body.json_body.as_mut().and_then(|body| body.get_mut("requestId")) {
+                                *id = json!(format!("{}-{}", trace_id, batch.candidates.len() + 1));
+                            }
+                            result = crate::execution_runtime::execute_execution_runtime_sync_plan_with_report_context(
+                                state, Some(trace_id), &plan, Some(context),
+                            ).await?;
+                            if let Some(observation) = &result.response_observation {
+                                provider_response_observation = observation.clone();
+                            }
+                            continue;
+                        }
+                        Ok(true) => {
+                            context["dimensions"]["image_count"] = context["image_request"]["n"].clone();
+                            context["dimensions"]["request_count"] = context["image_request"]["n"].clone();
+                        }
+                        Err(invalid) => {
+                            result.status_code = invalid_gemini_provider_success_status(&invalid).as_u16();
+                            result.error = Some(invalid_gemini_provider_success_execution_error(&invalid));
+                            response = build_invalid_provider_success_body(&plan, Some(context), &invalid).unwrap_or(response);
+                        }
+                    }
+                }
+                (body_bytes, body_json, body_base64) = decode_execution_result_body(
+                    Some(aether_contracts::ResponseBody { json_body: Some(response), body_bytes_b64: None }), &mut headers,
+                )?;
+                headers.insert("content-type".into(), "application/json".into());
+            }
+        }
         // 在任何 HTTP 200 私有错误转换前识别真实 400；中间拒绝不进入终态效果分支。
         signature_rejected = signature_recovery.recognizes(result.status_code, body_json.as_ref());
         let signature_retry = signature_recovery.prepare_retry(
@@ -3066,7 +3128,8 @@ async fn execute_execution_runtime_sync_impl(
         }
 
         // 短等待只消费现有 Candidate 预算；不得先写 429 冷却再绕过调度器重发。
-        if retry_scope_out.is_some() && crate::execution_runtime::antigravity_retry::wait_for_short_retry(
+        if !image_batch.as_ref().is_some_and(|batch| !batch.candidates.is_empty())
+            && retry_scope_out.is_some() && crate::execution_runtime::antigravity_retry::wait_for_short_retry(
             state,
             &plan,
             report_context.as_ref(),
@@ -3143,6 +3206,13 @@ async fn execute_execution_runtime_sync_impl(
             local_failover_analysis,
         );
     };
+    if result.status_code >= 400 {
+        if let (Some(batch), Some(ctx)) = (image_batch.as_mut(), report_context.as_mut()) {
+            if !batch.candidates.is_empty() {
+                ctx["completed_gemini_image_usage"] = Value::Object(std::mem::take(&mut batch.usage));
+            }
+        }
+    }
     let quota_exhaustion_detected = local_failover_analysis.quota_exhaustion.is_some();
     let mut report_context = attach_provider_response_headers_to_report_context(
         report_context,
@@ -3391,7 +3461,9 @@ async fn execute_execution_runtime_sync_impl(
     let tos_denied = crate::orchestration::antigravity_pool_pause_stops_failover(
         state, &plan, result.status_code, local_failover_response_text.as_deref(),
     ).await;
-    if !tos_denied && matches!(
+    let partial_image_failure = result.status_code >= 400
+        && image_batch.as_ref().is_some_and(|batch| !batch.candidates.is_empty());
+    if !tos_denied && !partial_image_failure && matches!(
         local_failover_analysis.decision,
         LocalFailoverDecision::RetryNextCandidate
     ) {
@@ -3516,7 +3588,7 @@ async fn execute_execution_runtime_sync_impl(
     } else {
         None
     };
-    if !matches!(
+    if !partial_image_failure && !matches!(
         local_failover_analysis.decision,
         LocalFailoverDecision::StopLocalFailover
     ) && should_fallback_to_control_sync(

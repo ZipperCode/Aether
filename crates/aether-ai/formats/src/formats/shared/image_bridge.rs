@@ -41,34 +41,36 @@ pub fn build_gemini_image_request_body_from_openai_image_request(
     if mapped_model.is_empty() {
         return None;
     }
-    if normalized_request_has_mask(normalized_request) {
+    if normalized_request.tool.contains_key("input_image_mask") {
         return None;
     }
 
-    let prompt = normalized_request_prompt(normalized_request)
-        .unwrap_or_else(|| "Generate a high quality image.".to_string());
-    let mut parts = Vec::new();
-    if !prompt.trim().is_empty() {
-        parts.push(json!({ "text": prompt }));
-    }
-    for image in normalized_request_images(normalized_request) {
-        if let Some(part) = openai_input_image_to_gemini_part(image) {
-            parts.push(part);
-        }
-    }
-    if parts.is_empty() {
-        return None;
+    let prompt = normalized_request
+        .prompt
+        .as_deref()
+        .unwrap_or("Generate a high quality image.");
+    let mut parts = Vec::with_capacity(1 + normalized_request.images.len());
+    parts.push(json!({ "text": prompt }));
+    for image in &normalized_request.images {
+        parts.push(openai_input_image_to_gemini_part(image)?);
     }
 
     let mut generation_config = Map::new();
     generation_config.insert("responseModalities".to_string(), json!(["TEXT", "IMAGE"]));
-    if let Some(size) = normalized_request_tool(normalized_request)
-        .get("size")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        generation_config.insert("imageSize".to_string(), Value::String(size.to_string()));
+    if let Some(size) = normalized_request.tool.get("size") {
+        let config = match size.as_str()? {
+            "auto" => None,
+            tier @ ("1K" | "2K" | "4K") => Some(json!({"imageSize": tier})),
+            "1024x1024" => Some(json!({"imageSize": "1K", "aspectRatio": "1:1"})),
+            "1536x1024" => Some(json!({"imageSize": "1K", "aspectRatio": "3:2"})),
+            "1024x1536" => Some(json!({"imageSize": "1K", "aspectRatio": "2:3"})),
+            "2048x2048" => Some(json!({"imageSize": "2K", "aspectRatio": "1:1"})),
+            "4096x4096" => Some(json!({"imageSize": "4K", "aspectRatio": "1:1"})),
+            _ => return None,
+        };
+        if let Some(config) = config {
+            generation_config.insert("imageConfig".to_string(), config);
+        }
     }
 
     let body_json = json!({
@@ -231,7 +233,7 @@ pub fn build_openai_image_response_from_gemini_response(
             };
             images.push(json!({
                 "b64_json": b64_json,
-                "output_format": output_format_from_mime_type(&mime_type),
+                "output_format": output_format_from_mime_type(mime_type),
                 "revised_prompt": revised_prompt.clone().unwrap_or(Value::Null),
             }));
             if images.len() >= MAX_IMAGE_BRIDGE_OUTPUTS {
@@ -640,77 +642,7 @@ pub fn build_openai_image_provider_body_from_response_stream_sync_body(
     }))
 }
 
-fn normalized_request_prompt(
-    request: &crate::formats::openai::image::request::NormalizedOpenAiImageRequest,
-) -> Option<String> {
-    let body =
-        crate::formats::openai::image::request::build_openai_image_provider_request_body(request);
-    body.get("input")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|message| message.get("content"))
-        .find_map(openai_input_content_text)
-}
-
-fn normalized_request_images(
-    request: &crate::formats::openai::image::request::NormalizedOpenAiImageRequest,
-) -> Vec<Value> {
-    let body =
-        crate::formats::openai::image::request::build_openai_image_provider_request_body(request);
-    body.get("input")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|message| message.get("content"))
-        .flat_map(openai_input_content_images)
-        .collect()
-}
-
-fn normalized_request_tool(
-    request: &crate::formats::openai::image::request::NormalizedOpenAiImageRequest,
-) -> Map<String, Value> {
-    let body =
-        crate::formats::openai::image::request::build_openai_image_provider_request_body(request);
-    body.get("tools")
-        .and_then(Value::as_array)
-        .and_then(|tools| tools.first())
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default()
-}
-
-fn normalized_request_has_mask(
-    request: &crate::formats::openai::image::request::NormalizedOpenAiImageRequest,
-) -> bool {
-    normalized_request_tool(request).contains_key("input_image_mask")
-}
-
-fn openai_input_content_text(content: &Value) -> Option<String> {
-    match content {
-        Value::String(text) => text_non_empty(text),
-        Value::Array(items) => items.iter().find_map(|item| {
-            item.as_object()
-                .filter(|object| object.get("type").and_then(Value::as_str) == Some("input_text"))
-                .and_then(|object| object.get("text").and_then(Value::as_str))
-                .and_then(text_non_empty)
-        }),
-        _ => None,
-    }
-}
-
-fn openai_input_content_images(content: &Value) -> Vec<Value> {
-    match content {
-        Value::Array(items) => items
-            .iter()
-            .filter(|item| item.get("type").and_then(Value::as_str) == Some("input_image"))
-            .cloned()
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-fn openai_input_image_to_gemini_part(image: Value) -> Option<Value> {
+fn openai_input_image_to_gemini_part(image: &Value) -> Option<Value> {
     let object = image.as_object()?;
     let image_url = object
         .get("image_url")
@@ -921,7 +853,7 @@ fn collect_openai_response_output_item_for_gemini(
     }
 }
 
-fn extract_gemini_inline_image(part: &Value) -> Option<(String, String)> {
+fn extract_gemini_inline_image(part: &Value) -> Option<(&str, &str)> {
     let inline_data = part.get("inlineData").or_else(|| part.get("inline_data"))?;
     let object = inline_data.as_object()?;
     let mime_type = object
@@ -929,14 +861,12 @@ fn extract_gemini_inline_image(part: &Value) -> Option<(String, String)> {
         .or_else(|| object.get("mime_type"))
         .and_then(Value::as_str)
         .and_then(safe_openai_image_mime_type)
-        .unwrap_or("image/png")
-        .to_string();
+        .unwrap_or("image/png");
     let data = object
         .get("data")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|value| is_safe_openai_image_base64_payload(value))?
-        .to_string();
+        .filter(|value| is_safe_openai_image_base64_payload(value))?;
     Some((mime_type, data))
 }
 
@@ -979,7 +909,7 @@ fn value_has_image_modality(value: &Value) -> bool {
     }
 }
 
-fn is_gemini_inline_image_part(value: &Value) -> bool {
+pub fn is_gemini_inline_image_part(value: &Value) -> bool {
     extract_gemini_inline_image(value).is_some()
 }
 
@@ -1106,7 +1036,8 @@ mod tests {
             &json!({
                 "model": "gpt-image-2",
                 "prompt": "Draw a red kite",
-                "size": "1024x1024"
+                "size": "1024x1024",
+                "n": 1
             }),
             None,
         )
@@ -1120,6 +1051,11 @@ mod tests {
 
         assert_eq!(converted.requested_model, "gpt-image-2");
         assert_eq!(converted.body_json["model"], "gemini-2.5-flash-image");
+        assert_eq!(converted.summary_json["n"], 1);
+        assert_eq!(
+            converted.body_json["generationConfig"]["imageConfig"],
+            json!({"imageSize":"1K", "aspectRatio":"1:1"})
+        );
         assert_eq!(
             converted.body_json["contents"][0]["parts"][0]["text"],
             "Draw a red kite"
@@ -1131,13 +1067,50 @@ mod tests {
     }
 
     #[test]
+    fn gemini_image_request_maps_sizes_and_preserves_bounded_count_off_wire() {
+        let parts = request_parts("/v1/images/generations");
+        let convert = |size: &str, n: u64| {
+            let request = normalize_openai_image_request(
+                &parts,
+                &json!({"prompt":"p", "size":size, "n":n}),
+                None,
+            )?;
+            build_gemini_image_request_body_from_openai_image_request(&request, "gemini-image")
+        };
+        for (size, config) in [
+            ("1536x1024", json!({"imageSize":"1K","aspectRatio":"3:2"})),
+            ("1024x1536", json!({"imageSize":"1K","aspectRatio":"2:3"})),
+            ("2048x2048", json!({"imageSize":"2K","aspectRatio":"1:1"})),
+            ("4096x4096", json!({"imageSize":"4K","aspectRatio":"1:1"})),
+            ("2K", json!({"imageSize":"2K"})),
+            ("auto", Value::Null),
+        ] {
+            let converted = convert(size, 10).unwrap();
+            assert_eq!(converted.summary_json["n"], 10);
+            assert_eq!(
+                converted.body_json["generationConfig"]["imageConfig"],
+                config
+            );
+            assert!(converted.body_json["generationConfig"]
+                .get("imageSize")
+                .is_none());
+            assert!(converted.body_json["generationConfig"]
+                .get("candidateCount")
+                .is_none());
+            assert!(converted.body_json.get("n").is_none());
+        }
+        assert!(convert("1536x1024", 11).is_none());
+        assert!(convert("555x333", 1).is_none());
+    }
+
+    #[test]
     fn converts_openai_image_edit_input_to_gemini_inline_data() {
         let parts = request_parts("/v1/images/edits");
         let normalized = normalize_openai_image_request(
             &parts,
             &json!({
                 "prompt": "Make it brighter",
-                "image": "data:image/png;base64,aGVsbG8="
+                "images": ["data:image/png;base64,aGVsbG8=", "https://example.test/input.jpg"]
             }),
             None,
         )
@@ -1147,6 +1120,11 @@ mod tests {
             build_gemini_image_request_body_from_openai_image_request(&normalized, "gemini-image")
                 .expect("conversion should succeed");
 
+        assert_eq!(converted.summary_json["n"], 1);
+        assert_eq!(
+            converted.body_json["contents"][0]["parts"][2]["fileData"],
+            json!({"mimeType":"image/jpeg", "fileUri":"https://example.test/input.jpg"})
+        );
         assert_eq!(
             converted.body_json["contents"][0]["parts"][1]["inlineData"]["mimeType"],
             "image/png"

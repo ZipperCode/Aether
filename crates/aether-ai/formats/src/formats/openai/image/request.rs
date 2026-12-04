@@ -40,9 +40,9 @@ pub struct NormalizedOpenAiImageRequest {
     pub operation: OpenAiImageOperation,
     pub requested_model: Option<String>,
     pub summary_json: Value,
-    prompt: Option<String>,
-    images: Vec<Value>,
-    tool: Map<String, Value>,
+    pub(crate) prompt: Option<String>,
+    pub(crate) images: Vec<Value>,
+    pub(crate) tool: Map<String, Value>,
     image_count: Option<u64>,
     max_generation_count: u64,
     user: Option<String>,
@@ -1206,6 +1206,7 @@ fn normalize_openai_image_json_request(
             response_format,
             output_format,
             partial_images,
+            image_count,
         ),
     })
 }
@@ -1309,6 +1310,7 @@ fn normalize_openai_image_multipart_request(
             response_format,
             output_format,
             partial_images,
+            image_count,
         ),
     })
 }
@@ -1380,6 +1382,7 @@ fn build_image_request_summary_json(
     response_format: Option<OpenAiImageResponseFormat>,
     output_format: Option<String>,
     partial_images: Option<u64>,
+    image_count: Option<u64>,
 ) -> Value {
     let mut summary = Map::new();
     summary.insert(
@@ -1395,6 +1398,7 @@ fn build_image_request_summary_json(
     if let Some(output_format) = output_format {
         summary.insert("output_format".to_string(), Value::String(output_format));
     }
+    summary.insert("n".to_string(), Value::from(image_count.unwrap_or(1)));
     if let Some(partial_images) = partial_images {
         summary.insert(
             "partial_images".to_string(),
