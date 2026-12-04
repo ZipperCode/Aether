@@ -361,15 +361,7 @@ pub(crate) fn classify_local_failover(
     policy: &LocalFailoverPolicy,
     input: LocalFailoverInput<'_>,
 ) -> LocalFailoverClassification {
-    let quota_exhaustion = classify_local_quota_exhaustion(policy, input);
-    let scoped_model_quota = quota_exhaustion.is_none()
-        && super::antigravity_model_quota::classify_antigravity_model_quota_exhaustion(
-            &policy.provider_type,
-            input.status_code,
-            input.response_text,
-        )
-        .is_some();
-    classify_local_failover_with_quota_evidence(policy, input, quota_exhaustion, scoped_model_quota)
+    super::recovery::analyze_local_failover(policy, input).classification
 }
 
 pub(crate) fn classify_local_quota_exhaustion(
@@ -431,6 +423,11 @@ pub(crate) fn classify_local_quota_exhaustion(
         return None;
     }
 
+    // Ambiguous Antigravity 429 text is not an account-wide quota signal.
+    // Exact model quota details are classified separately by recovery.
+    if input.status_code == 429 && policy.provider_type.eq_ignore_ascii_case("antigravity") {
+        return None;
+    }
     let response_text = response_text?;
     if error_payload && local_quota_weak_message_matches(response_text) {
         return Some(LocalQuotaExhaustionEvidence {

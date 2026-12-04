@@ -118,20 +118,10 @@ pub(crate) async fn clear_antigravity_pool_pause(
 async fn record_antigravity_pool_pause_response(
     state: &AppState,
     transport: &GatewayProviderTransportSnapshot,
-    status_code: u16,
-    response_text: Option<&str>,
-) -> Result<bool, GatewayError> {
-    if !antigravity_tos_violation_response(
-        transport.provider.provider_type.as_str(),
-        status_code,
-        response_text,
-    ) {
-        return Ok(false);
-    }
+) -> Result<(), GatewayError> {
     let settings = antigravity_pool_pause_settings(transport.provider.config.as_ref());
     if !settings.enabled {
-        clear_antigravity_pool_pause(state, &transport.provider.id).await?;
-        return Ok(false);
+        return clear_antigravity_pool_pause(state, &transport.provider.id).await;
     }
 
     let now_unix_secs = current_unix_secs();
@@ -159,7 +149,7 @@ async fn record_antigravity_pool_pause_response(
         deadline_unix_secs = record.deadline_unix_secs,
         "gateway paused Antigravity provider admission after a structured TOS violation"
     );
-    Ok(true)
+    Ok(())
 }
 
 async fn antigravity_pool_pause_blocks_provider(
@@ -189,13 +179,12 @@ async fn antigravity_pool_pause_blocks_provider(
     let Some(value) = value else {
         return Ok(false);
     };
-    let blocks = serde_json::from_str::<AntigravityPoolPauseRecord>(&value)
-        .ok()
-        .is_some_and(|record| {
-            record.version == ANTIGRAVITY_POOL_PAUSE_RECORD_VERSION
-                && record.provider_id == provider_id
-                && record.deadline_unix_secs > now_unix_secs
-        });
+    let record = serde_json::from_str::<AntigravityPoolPauseRecord>(&value)
+        .map_err(|_| GatewayError::Internal("invalid Antigravity pause record".to_string()))?;
+    if record.version != ANTIGRAVITY_POOL_PAUSE_RECORD_VERSION || record.provider_id != provider_id {
+        return Err(GatewayError::Internal("unrecognized Antigravity pause record".to_string()));
+    }
+    let blocks = record.deadline_unix_secs > now_unix_secs;
     if !blocks {
         runtime
             .kv_delete(&key)
@@ -205,26 +194,29 @@ async fn antigravity_pool_pause_blocks_provider(
     Ok(blocks)
 }
 
-/// Runtime admission guard for a materialized execution plan. Backend/read failures
-/// are returned to the caller, which must fail open rather than inventing a TOS pause.
+/// An unavailable marker is not a pause: the caller can still admit the selected
+/// credential within its ordinary retry budget, but must not sweep the provider.
 pub(crate) async fn antigravity_pool_pause_blocks_plan(
     state: &AppState,
     plan: &ExecutionPlan,
+    report: Option<&Value>,
 ) -> Result<bool, GatewayError> {
-    let Some(transport) = state
-        .read_provider_transport_snapshot(&plan.provider_id, &plan.endpoint_id, &plan.key_id)
-        .await?
-    else {
-        return Ok(false);
+    let budget = state.frontdoor_runtime_guards.local_execution_planning_timeout;
+    let snapshot = tokio::time::timeout(budget, state.read_provider_transport_snapshot(
+        &plan.provider_id, &plan.endpoint_id, &plan.key_id,
+    )).await;
+    let transport = match snapshot {
+        Ok(Ok(Some(transport))) => transport,
+        _ if !super::policy::materialized_antigravity(report) => return Ok(false),
+        _ => return Err(GatewayError::Internal("Antigravity pause config unavailable".to_string())),
     };
-    antigravity_pool_pause_blocks_provider(
+    tokio::time::timeout(budget, antigravity_pool_pause_blocks_provider(
         state.runtime_state.as_ref(),
         &transport.provider.id,
         &transport.provider.provider_type,
         transport.provider.config.as_ref(),
         current_unix_secs(),
-    )
-    .await
+    )).await.map_err(|err| GatewayError::Internal(err.to_string()))?
 }
 
 /// Stops the triggering request itself, before another already-materialized plan runs.
@@ -237,15 +229,15 @@ pub(crate) async fn antigravity_pool_pause_stops_failover(
     if status_code != 403 {
         return false;
     }
-    let transport = match state
-        .read_provider_transport_snapshot(&plan.provider_id, &plan.endpoint_id, &plan.key_id)
-        .await
-    {
-        Ok(Some(transport)) => transport,
-        Ok(None) => return false,
-        Err(err) => {
+    let transport = match tokio::time::timeout(
+        state.frontdoor_runtime_guards.local_execution_planning_timeout,
+        state.read_provider_transport_snapshot(&plan.provider_id, &plan.endpoint_id, &plan.key_id),
+    ).await {
+        Ok(Ok(Some(transport))) => transport,
+        Ok(Ok(None)) => return false,
+        _ => {
             warn!(
-                error = ?err,
+                event_name = "antigravity_pause_config_unavailable",
                 provider_id = %plan.provider_id,
                 "gateway could not read Antigravity pool pause policy"
             );
@@ -259,16 +251,18 @@ pub(crate) async fn antigravity_pool_pause_stops_failover(
     ) {
         return false;
     }
-    match record_antigravity_pool_pause_response(state, &transport, status_code, response_text)
-        .await
+    if let Err(err) = tokio::time::timeout(
+        state.frontdoor_runtime_guards.local_execution_planning_timeout,
+        record_antigravity_pool_pause_response(state, &transport),
+    )
+    .await
+    .map_err(|err| GatewayError::Internal(err.to_string()))
+    .and_then(|result| result)
     {
-        Ok(paused) => paused,
-        Err(err) => {
-            warn!(error = ?err, provider_id = %plan.provider_id, "failed to persist Antigravity pool pause");
-            // 已确认违规且开启止损时，即使共享存储失败也不继续当前请求扫号。
-            antigravity_pool_pause_settings(transport.provider.config.as_ref()).enabled
-        }
+        warn!(event_name = "antigravity_pause_store_unavailable", error = ?err,
+            provider_id = %plan.provider_id, "TOS denied; could not update shared pause");
     }
+    true
 }
 
 #[cfg(test)]

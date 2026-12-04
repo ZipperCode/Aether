@@ -273,13 +273,7 @@ where
     type Error = GatewayError;
 
     async fn should_skip_attempt(&self, attempt: &T) -> Result<bool, Self::Error> {
-        if crate::orchestration::antigravity_pool_pause_blocks_plan(
-            self.state,
-            attempt.execution_plan(),
-        )
-        .await
-        .unwrap_or(false)
-        {
+        if pause_blocks_attempt(self.state, self.transfer_tracker, attempt).await {
             return Ok(true);
         }
         Ok(should_skip_provider_transfer_attempt(
@@ -1018,6 +1012,27 @@ fn log_provider_transfer_limit_reached(
     );
 }
 
+async fn pause_blocks_attempt<Attempt: AiExecutionAttempt>(
+    state: &AppState,
+    tracker: &ProviderTransferTracker,
+    attempt: &Attempt,
+) -> bool {
+    let plan = attempt.execution_plan();
+    match crate::orchestration::antigravity_pool_pause_blocks_plan(
+        state, plan, attempt.report_context_ref(),
+    ).await {
+        Ok(paused) => paused,
+        Err(error) => {
+            let changing_key = tracker.state.lock().await.by_provider.get(&plan.provider_id)
+                .is_some_and(|previous| previous.last_key_id != plan.key_id);
+            warn!(event_name = "antigravity_pause_read_unavailable", provider_id = %plan.provider_id,
+                skip_key_transfer = changing_key, ?error,
+                "Antigravity pause state unavailable; only the selected credential may use its remaining attempts");
+            changing_key
+        }
+    }
+}
+
 async fn should_skip_provider_transfer_attempt<Attempt>(
     tracker: &ProviderTransferTracker,
     trace_id: &str,
@@ -1298,13 +1313,7 @@ where
     type Error = GatewayError;
 
     async fn should_skip_attempt(&self, attempt: &T) -> Result<bool, Self::Error> {
-        if crate::orchestration::antigravity_pool_pause_blocks_plan(
-            self.state,
-            attempt.execution_plan(),
-        )
-        .await
-        .unwrap_or(false)
-        {
+        if pause_blocks_attempt(self.state, self.transfer_tracker, attempt).await {
             return Ok(true);
         }
         Ok(should_skip_provider_transfer_attempt(
@@ -3252,6 +3261,28 @@ mod tests {
             .expect("timeout should independently exhaust a provider before count");
         assert!(!timeout_reached.count_reached);
         assert!(timeout_reached.timeout_reached);
+    }
+
+    #[tokio::test]
+    async fn antigravity_pause_read_failure_allows_selected_key_not_provider_sweep() {
+        let state = AppState::new().unwrap(); // No transport snapshot for this materialized plan.
+        let tracker = ProviderTransferTracker::default();
+        let mut attempt = TransferTestAttempt {
+            label: "first", plan: test_plan(None),
+            report_context: json!({"envelope_name":"antigravity:v1internal"}),
+        };
+        for report in [attempt.report_context.clone(), json!({"local_failover_policy":{"provider_type":"antigravity", "max_retries":99}})] {
+            let policy = resolve_local_failover_policy(&state, &attempt.plan, Some(&report)).await;
+            assert_eq!(policy.provider_type, "antigravity");
+            assert_eq!(policy.max_retries, None);
+        }
+        assert!(!pause_blocks_attempt(&state, &tracker, &attempt).await);
+        record_provider_transfer_attempt_started(&tracker, &attempt).await;
+        assert!(!pause_blocks_attempt(&state, &tracker, &attempt).await);
+        attempt.plan.key_id.push_str("-other");
+        assert!(pause_blocks_attempt(&state, &tracker, &attempt).await);
+        attempt.report_context = json!({"local_failover_policy":{"provider_type":"codex"}});
+        assert!(!pause_blocks_attempt(&state, &tracker, &attempt).await);
     }
 
     fn test_plan(timeouts: Option<ExecutionTimeouts>) -> ExecutionPlan {

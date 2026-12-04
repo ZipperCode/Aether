@@ -3388,10 +3388,10 @@ async fn execute_execution_runtime_sync_impl(
         .await;
         return Ok(None);
     }
-    let tos_pool_paused = crate::orchestration::antigravity_pool_pause_stops_failover(
+    let tos_denied = crate::orchestration::antigravity_pool_pause_stops_failover(
         state, &plan, result.status_code, local_failover_response_text.as_deref(),
     ).await;
-    if tos_pool_paused || matches!(
+    if !tos_denied && matches!(
         local_failover_analysis.decision,
         LocalFailoverDecision::RetryNextCandidate
     ) {
@@ -3401,11 +3401,11 @@ async fn execute_execution_runtime_sync_impl(
             result.status_code,
         );
         if let Some(retry_scope) = retry_scope_out.as_deref_mut() {
-            *retry_scope = if signature_rejected || tos_pool_paused { AiAttemptRetryScope::Provider } else {
+            *retry_scope = if signature_rejected { AiAttemptRetryScope::Provider } else {
                 ai_attempt_retry_scope_from_failure_disposition(failure_disposition)
             };
         }
-        if tos_pool_paused || failure_disposition.preserve_upstream_error {
+        if failure_disposition.preserve_upstream_error {
             if let Some(retry_fallback) = retry_fallback_out.as_deref_mut() {
                 let mut fallback_headers = headers.clone();
                 apply_endpoint_response_header_rules(

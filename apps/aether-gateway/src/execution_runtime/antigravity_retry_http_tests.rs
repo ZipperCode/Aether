@@ -472,6 +472,31 @@ async fn committed_output_zero_budget_and_auth_status_skip_before_waiting() {
 }
 
 #[test]
+fn antigravity_risk_terminals_preserve_upstream_error_across_candidates() {
+    run_http_test(async {
+        for (stream, status, rpc_status, details) in [
+            (false, 403, "PERMISSION_DENIED", json!([{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION"}])),
+            (false, 409, "ABORTED", json!([])),
+            (true, 409, "ABORTED", json!([])),
+            (false, 429, "RESOURCE_EXHAUSTED", json!([])),
+            (true, 429, "RESOURCE_EXHAUSTED", json!([{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"0s"},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"POLICY_VIOLATION"}])),
+        ] {
+            let body = json!({"error":{"code":status,"status":rpc_status,"message":"upstream risk detail","details":details}});
+            let server = signature_server_with_rejection(stream, vec![status, 200], body).await;
+            let mut plans = make_plans(stream, &server.url, 2);
+            normalize_request_identity(&mut plans);
+            let state = test_state(&plans, true, 2000);
+            let outcome = if stream { run_stream(&plans, &state).await } else { run_sync(&plans, &state).await };
+            let LocalExecutionRequestOutcome::Responded(response) = outcome else { panic!("expected upstream {status}") };
+            assert_eq!(response.status().as_u16(), status);
+            let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            assert!(std::str::from_utf8(&bytes).unwrap().contains("upstream risk detail"));
+            assert_eq!(server.requests.lock().unwrap().len(), 1);
+        }
+    });
+}
+
+#[test]
 fn tos_pause_stops_sync_and_stream_and_blocks_later_materialized_requests() {
     run_http_test(tos_pause_http_impl());
 }
@@ -490,7 +515,7 @@ async fn tos_pause_http_impl() {
         };
         assert_eq!(server.requests.lock().unwrap().len(), 1);
         assert!(
-            crate::orchestration::antigravity_pool_pause_blocks_plan(&state, &candidates[0])
+            crate::orchestration::antigravity_pool_pause_blocks_plan(&state, &candidates[0], None)
                 .await
                 .unwrap()
         );

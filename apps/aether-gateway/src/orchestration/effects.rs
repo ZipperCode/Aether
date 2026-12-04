@@ -2117,11 +2117,13 @@ async fn record_pool_error_effect(
     let Some(pool_context) = resolve_pool_feedback_context(state, context).await else {
         return;
     };
-    let antigravity_forbidden = effect.status_code == 403
-        && pool_context
-            .provider_type
-            .eq_ignore_ascii_case("antigravity");
-    if !antigravity_forbidden
+    let antigravity = pool_context.provider_type.eq_ignore_ascii_case("antigravity");
+    if antigravity && effect.status_code == 409 {
+        return;
+    }
+    let antigravity_forbidden = antigravity && effect.status_code == 403;
+    let antigravity_rate_limit = antigravity && effect.status_code == 429;
+    if !antigravity_forbidden && !antigravity_rate_limit
         && terminal_error_reason.is_none()
         && !local_candidate_failure_should_record_pool_error(
             effect.classification,
@@ -2184,7 +2186,13 @@ async fn record_pool_error_effect(
             Some(effect.headers),
         )
         .await;
-        pool_score_hard_state_for_status(effect.status_code, effect.error_body)
+        if antigravity_rate_limit {
+            // Confirmed quota took the scheduling-state branch. Unscoped 429
+            // text here must not upgrade the finite cooldown to a permanent hold.
+            Some(PoolMemberHardState::Cooldown)
+        } else {
+            pool_score_hard_state_for_status(effect.status_code, effect.error_body)
+        }
     };
     record_pool_score_schedule_feedback(
         state,
@@ -4391,6 +4399,20 @@ mod tests {
                 expected_affinity,
                 "Anthropic status {status_code} must invalidate only retryable target affinity"
             );
+        }
+    }
+
+    #[test]
+    fn antigravity_oauth_effect_distinguishes_account_block_from_project_permission() {
+        for (status, body, expected) in [
+            (403, r#"{"error":{"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCOUNT_DISABLED"}]}}"#, Some("[ACCOUNT_BLOCK]")),
+            (403, r#"{"error":{"status":"PERMISSION_DENIED","message":"Access denied for project"}}"#, None),
+            (401, "", Some("[OAUTH_EXPIRED]")),
+            (409, r#"{"error":{"message":"resource blocked"}}"#, None),
+            (429, r#"{"error":{"status":"RESOURCE_EXHAUSTED"}}"#, None),
+        ] {
+            let reason = super::resolve_local_oauth_invalid_reason("antigravity", status, Some(body));
+            assert_eq!(reason.as_deref().and_then(|value| value.split_whitespace().next()), expected);
         }
     }
 

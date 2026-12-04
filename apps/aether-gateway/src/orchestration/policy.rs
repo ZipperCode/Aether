@@ -58,6 +58,14 @@ pub(crate) struct LocalFailoverRegexRule {
     pub(crate) status_codes: BTreeSet<u16>,
 }
 
+pub(super) fn materialized_antigravity(report: Option<&Value>) -> bool {
+    let Some(report) = report else { return false };
+    if let Some(provider_type) = report.pointer("/local_failover_policy/provider_type").and_then(Value::as_str).filter(|ty| !ty.trim().is_empty()) {
+        return provider_type.trim().eq_ignore_ascii_case("antigravity");
+    }
+    report.get("envelope_name").and_then(Value::as_str) == Some("antigravity:v1internal")
+}
+
 /// 合并当前提供商规则与请求级路由快照，保留额度耗尽规则及两级诊断计数。
 pub(crate) async fn resolve_local_failover_policy(
     state: &AppState,
@@ -69,6 +77,10 @@ pub(crate) async fn resolve_local_failover_policy(
         .await
     {
         Ok(Some(transport)) => local_failover_policy_from_transport(&transport),
+        Ok(None) | Err(_) if materialized_antigravity(report_context) => LocalFailoverPolicy {
+            provider_type: "antigravity".to_string(),
+            ..LocalFailoverPolicy::default()
+        },
         Ok(None) | Err(_) => LocalFailoverPolicy::default(),
     };
     let routing_policy =

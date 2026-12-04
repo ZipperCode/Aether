@@ -50,6 +50,50 @@ impl LocalFailoverAnalysis {
     }
 }
 
+/// A stop here applies only to this request. It is not evidence for a durable ban.
+fn antigravity_request_stop(
+    status: u16,
+    body: Option<&serde_json::Value>,
+    has_quota: bool,
+) -> Option<LocalFailoverClassification> {
+    use serde_json::Value;
+
+    if status == 409 {
+        return Some(LocalFailoverClassification::StopStatusCode);
+    }
+    let error = body?.get("error")?;
+    let rpc_status = error.get("status").and_then(Value::as_str);
+    let details = error.get("details").and_then(Value::as_array);
+    let mut rate_limit = false;
+    if rpc_status == Some("PERMISSION_DENIED") {
+        return Some(LocalFailoverClassification::StopErrorPattern);
+    }
+    for detail in details.into_iter().flatten() {
+        match detail.get("@type").and_then(Value::as_str) {
+            Some("type.googleapis.com/google.rpc.ErrorInfo") => {
+                match detail.get("reason").and_then(Value::as_str) {
+                    Some("POLICY_VIOLATION" | "TOS_VIOLATION" | "ACCOUNT_DISABLED"
+                        | "ACCOUNT_SUSPENDED" | "VALIDATION_REQUIRED") => {
+                        return Some(LocalFailoverClassification::StopErrorPattern);
+                    }
+                    Some("RATE_LIMIT_EXCEEDED") => rate_limit = true,
+                    _ => {}
+                }
+            }
+            Some("type.googleapis.com/google.rpc.RetryInfo") => rate_limit = true,
+            _ => {}
+        }
+    }
+    if matches!(status, 400 | 403)
+        && aether_admin::provider::quota::antigravity_oauth_invalid_reason(status, body)
+            .is_some_and(|reason| reason.starts_with("[ACCOUNT_BLOCK]"))
+    {
+        return Some(LocalFailoverClassification::StopErrorPattern);
+    }
+    (status == 429 && rpc_status == Some("RESOURCE_EXHAUSTED") && !rate_limit && !has_quota)
+        .then_some(LocalFailoverClassification::StopStatusCode)
+}
+
 pub(crate) fn analyze_local_failover(
     policy: &LocalFailoverPolicy,
     input: LocalFailoverInput<'_>,
@@ -68,6 +112,23 @@ pub(crate) fn analyze_local_failover(
             )
         })
         .flatten();
+    if matches!(input.status_code, 400 | 403 | 409 | 429)
+        && policy.provider_type.eq_ignore_ascii_case("antigravity")
+    {
+        let body = input.response_text.and_then(|text| serde_json::from_str(text).ok());
+        if let Some(classification) = antigravity_request_stop(
+            input.status_code,
+            body.as_ref(),
+            quota_exhaustion.is_some() || antigravity_model_quota_exhaustion.is_some(),
+        ) {
+            return LocalFailoverAnalysis {
+                classification,
+                decision: LocalFailoverDecision::StopLocalFailover,
+                quota_exhaustion: None,
+                antigravity_model_quota_exhaustion: None,
+            };
+        }
+    }
     let classification = classify_local_failover_with_quota_evidence(
         policy,
         input,
