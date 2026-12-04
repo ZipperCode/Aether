@@ -6,12 +6,15 @@ use serde_json::{json, Map, Value};
 use crate::formats::id::normalize_api_format_alias;
 use crate::formats::openai::image::stream::{OpenAiImageChatStreamState, OpenAiImageStreamState};
 use crate::formats::openai::responses::history::ResponseHistoryRecord;
-use crate::formats::openai::responses::response::ensure_modern_openai_responses_response_fields;
+use crate::formats::openai::responses::response::{
+    ensure_modern_openai_responses_response_fields, openai_responses_output_text_from_output,
+};
 use crate::formats::shared::model_directives::model_directive_display_model_from_report_context;
 use crate::formats::shared::response::{
     remove_empty_pages_from_tool_arguments, remove_empty_pages_from_tool_input_value,
 };
-use crate::formats::shared::sse::{encode_json_sse, SseRecordReader};
+use crate::formats::shared::sse::{encode_json_sse, SseRecord, SseRecordReader};
+use crate::formats::shared::stream_core::common::openai_stream_payload_is_terminal_error;
 use crate::formats::shared::stream_core::StreamingStandardFormatMatrix;
 use crate::formats::shared::sync_products::anthropic_legacy_compatibility_enabled;
 use crate::formats::shared::{
@@ -176,6 +179,12 @@ pub fn resolve_finalize_stream_rewrite_mode(
             .then_some(FinalizeStreamRewriteMode::KiroToClaudeCli);
     }
 
+    if is_openai_responses_family(provider_stream_event_api_format.as_str())
+        && is_openai_responses_family(client_api_format.as_str())
+    {
+        return Some(FinalizeStreamRewriteMode::OpenAiResponsesCompat);
+    }
+
     if model_directive_display_model_from_report_context(report_context).is_some()
         && provider_stream_event_api_format == client_api_format
         && is_standard_provider_api_format(provider_stream_event_api_format.as_str())
@@ -199,15 +208,6 @@ pub fn resolve_finalize_stream_rewrite_mode(
     {
         return anthropic_legacy_compatibility_enabled(report_context)
             .then_some(FinalizeStreamRewriteMode::ClaudeReadToolSanitize);
-    }
-
-    if is_same_format_family(
-        provider_stream_event_api_format.as_str(),
-        client_api_format.as_str(),
-    ) && is_openai_responses_family(provider_stream_event_api_format.as_str())
-        && is_openai_responses_family(client_api_format.as_str())
-    {
-        return Some(FinalizeStreamRewriteMode::OpenAiResponsesCompat);
     }
 
     (provider_api_format == client_api_format
@@ -241,7 +241,7 @@ fn client_consumes_same_private_stream_envelope(
 enum AiSurfaceStreamRewriteState {
     EnvelopeUnwrap,
     ModelDirectiveDisplay,
-    OpenAiResponsesCompat,
+    OpenAiResponsesCompat(Box<ResponsesCompatState>),
     OpenAiImage(Box<OpenAiImageStreamState>),
     OpenAiImageToOpenAiChat(Box<OpenAiImageChatStreamState>),
     ClaudeReadToolSanitize(Box<ClaudeReadToolStreamSanitizer>),
@@ -271,7 +271,7 @@ pub fn maybe_build_ai_surface_stream_rewriter<'a>(
             AiSurfaceStreamRewriteState::ModelDirectiveDisplay
         }
         FinalizeStreamRewriteMode::OpenAiResponsesCompat => {
-            AiSurfaceStreamRewriteState::OpenAiResponsesCompat
+            AiSurfaceStreamRewriteState::OpenAiResponsesCompat(Box::default())
         }
         FinalizeStreamRewriteMode::OpenAiImage => {
             AiSurfaceStreamRewriteState::OpenAiImage(Box::<OpenAiImageStreamState>::default())
@@ -354,7 +354,7 @@ impl AiSurfaceStreamRewriter<'_> {
             ),
             AiSurfaceStreamRewriteState::EnvelopeUnwrap
             | AiSurfaceStreamRewriteState::ModelDirectiveDisplay
-            | AiSurfaceStreamRewriteState::OpenAiResponsesCompat => {
+            | AiSurfaceStreamRewriteState::OpenAiResponsesCompat(_) => {
                 let mut output = Vec::new();
                 let mut remaining = chunk;
                 while !remaining.is_empty() {
@@ -411,12 +411,16 @@ impl AiSurfaceStreamRewriter<'_> {
             }
             AiSurfaceStreamRewriteState::EnvelopeUnwrap
             | AiSurfaceStreamRewriteState::ModelDirectiveDisplay
-            | AiSurfaceStreamRewriteState::OpenAiResponsesCompat => {
-                if let Some(record) = self.records.finish() {
-                    self.rewrite_record(record)
+            | AiSurfaceStreamRewriteState::OpenAiResponsesCompat(_) => {
+                let mut output = if let Some(record) = self.records.finish() {
+                    self.rewrite_record(record)?
                 } else {
-                    Ok(std::mem::take(&mut self.buffered))
+                    std::mem::take(&mut self.buffered)
+                };
+                if let AiSurfaceStreamRewriteState::OpenAiResponsesCompat(state) = &mut self.state {
+                    state.finish_missing_terminal(self.report_context.as_ref(), &mut output)?;
                 }
+                Ok(output)
             }
         }
     }
@@ -431,11 +435,11 @@ impl AiSurfaceStreamRewriter<'_> {
         }
     }
 
-    fn rewrite_record(
-        &mut self,
-        record: crate::formats::shared::sse::SseRecord,
-    ) -> Result<Vec<u8>, AiSurfaceFinalizeError> {
+    fn rewrite_record(&mut self, record: SseRecord) -> Result<Vec<u8>, AiSurfaceFinalizeError> {
         let raw = std::mem::take(&mut self.buffered);
+        if let AiSurfaceStreamRewriteState::OpenAiResponsesCompat(state) = &mut self.state {
+            return state.rewrite_record(self.report_context.as_ref(), record, raw);
+        }
         if record.event.as_deref() == Some("error")
             && matches!(self.state, AiSurfaceStreamRewriteState::EnvelopeUnwrap)
         {
@@ -455,12 +459,6 @@ impl AiSurfaceStreamRewriter<'_> {
             }
             AiSurfaceStreamRewriteState::ModelDirectiveDisplay => {
                 rewrite_model_directive_stream_line(self.report_context.as_ref(), line.clone())
-            }
-            AiSurfaceStreamRewriteState::OpenAiResponsesCompat => {
-                rewrite_openai_responses_compat_stream_line(
-                    self.report_context.as_ref(),
-                    line.clone(),
-                )
             }
             _ => return Ok(raw),
         }?;
@@ -900,48 +898,171 @@ fn rewrite_model_directive_stream_line(
     Ok(output)
 }
 
-fn rewrite_openai_responses_compat_stream_line(
-    report_context: &Value,
-    line: Vec<u8>,
-) -> Result<Vec<u8>, AiSurfaceFinalizeError> {
-    let text = match std::str::from_utf8(&line) {
-        Ok(text) => text,
-        Err(_) => return Ok(line),
-    };
-    let trimmed_line_end = text.trim_end_matches(['\r', '\n']);
-    let trailing = &text[trimmed_line_end.len()..];
-    let Some((prefix, payload)) = trimmed_line_end.split_once(':') else {
-        return Ok(line);
-    };
-    if prefix.trim() != "data" {
-        return Ok(line);
-    }
-    let payload = payload.trim_start();
-    if payload.is_empty() || payload == "[DONE]" {
-        return Ok(line);
-    }
-    let mut value = match serde_json::from_str::<Value>(payload) {
-        Ok(value) => value,
-        Err(_) => return Ok(line),
-    };
-    let mut changed = rewrite_stream_payload_model_from_context(report_context, &mut value);
-    let event_type = value
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    if matches!(event_type, "response.completed" | "response.done") {
-        if let Some(response) = value.get_mut("response").and_then(Value::as_object_mut) {
-            changed |= ensure_modern_openai_responses_response_fields(response);
+#[derive(Default)]
+struct ResponsesCompatState {
+    items: BTreeMap<u64, Value>,
+    response_id: Option<String>,
+    model: Option<String>,
+    created_at: Option<i64>,
+    next_sequence: u64,
+    terminal_seen: bool,
+    done_seen: bool,
+}
+
+impl ResponsesCompatState {
+    fn rewrite_record(
+        &mut self,
+        context: &Value,
+        record: SseRecord,
+        raw: Vec<u8>,
+    ) -> Result<Vec<u8>, AiSurfaceFinalizeError> {
+        let Some(data) = record.data else {
+            return Ok(raw);
+        };
+        if self.done_seen {
+            return Ok(Vec::new());
         }
+        if data.trim_ascii() == b"[DONE]" {
+            if self.terminal_seen {
+                self.done_seen = true;
+                return Ok(raw);
+            }
+            let mut output = Vec::new();
+            self.finish_missing_terminal(context, &mut output)?;
+            return Ok(output);
+        }
+        let Ok(mut value) = serde_json::from_slice::<Value>(&data) else {
+            self.terminal_seen |= record.event.as_deref() == Some("error");
+            return Ok(raw);
+        };
+        let mut changed = rewrite_stream_payload_model_from_context(context, &mut value);
+        let kind = value
+            .get("type")
+            .and_then(Value::as_str)
+            .or(record.event.as_deref());
+        let item_done = kind == Some("response.output_item.done");
+        let completed = matches!(kind, Some("response.completed" | "response.done"));
+        let terminal = completed
+            || matches!(kind, Some("response.incomplete" | "response.failed" | "error"))
+            || openai_stream_payload_is_terminal_error(&value);
+        if terminal {
+            if self.terminal_seen {
+                return Ok(Vec::new());
+            }
+            self.terminal_seen = true;
+            if let Some(response) = value.get_mut("response").and_then(Value::as_object_mut) {
+                if self.backfill_output(response) {
+                    changed = true;
+                    if !completed && !response.contains_key("output_text") {
+                        let text = openai_responses_output_text_from_output(response.get("output"));
+                        response.insert("output_text".into(), Value::String(text));
+                    }
+                }
+                if completed {
+                    changed |= ensure_modern_openai_responses_response_fields(response);
+                }
+            }
+        } else if !self.terminal_seen {
+            self.next_sequence = value
+                .get("sequence_number")
+                .and_then(Value::as_u64)
+                .unwrap_or(self.next_sequence)
+                .saturating_add(1)
+                .max(self.next_sequence);
+            let response = value.get("response");
+            if self.response_id.is_none() {
+                self.response_id = response
+                    .and_then(|r| r.get("id"))
+                    .or_else(|| value.get("response_id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+            }
+            if self.model.is_none() {
+                self.model = response
+                    .and_then(|r| r.get("model"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+            }
+            if self.created_at.is_none() {
+                self.created_at = response
+                    .and_then(|r| r.get("created_at"))
+                    .and_then(Value::as_i64);
+            }
+        }
+        let output = if changed {
+            // Some providers supply the type only in the SSE event field.
+            if let (Some(event), Some(object)) = (record.event, value.as_object_mut()) {
+                object.entry("type").or_insert(Value::String(event));
+            }
+            let mut line = b"data: ".to_vec();
+            serde_json::to_writer(&mut line, &value)?;
+            replace_record_data(&raw, &line)
+        } else {
+            raw
+        };
+        if item_done && !self.terminal_seen {
+            if let Some(index) = value.get("output_index").and_then(Value::as_u64) {
+                if let Some(item) = value.get_mut("item").filter(|item| item.is_object()) {
+                    self.items.insert(index, item.take());
+                }
+            }
+        }
+        Ok(output)
     }
-    if !changed {
-        return Ok(line);
+
+    fn backfill_output(&mut self, response: &mut Map<String, Value>) -> bool {
+        let items = std::mem::take(&mut self.items);
+        if items.is_empty()
+            || response
+                .get("output")
+                .and_then(Value::as_array)
+                .is_some_and(|out| !out.is_empty())
+        {
+            return false;
+        }
+        response.insert("output".into(), Value::Array(items.into_values().collect()));
+        true
     }
-    let mut output = Vec::new();
-    output.extend_from_slice(b"data: ");
-    output.extend(serde_json::to_vec(&value)?);
-    output.extend_from_slice(trailing.as_bytes());
-    Ok(output)
+
+    fn finish_missing_terminal(
+        &mut self,
+        context: &Value,
+        output: &mut Vec<u8>,
+    ) -> Result<(), AiSurfaceFinalizeError> {
+        if self.terminal_seen {
+            return Ok(());
+        }
+        self.terminal_seen = true;
+        self.done_seen = true;
+        let model = self.model.as_deref().or_else(|| context.get("model").and_then(Value::as_str));
+        let mut response = json!({
+            "id": self.response_id.as_deref().unwrap_or("resp-local-stream"),
+            "object": "response",
+            "model": model.unwrap_or("unknown"),
+            "status": "failed",
+            "error": {
+                "type": "server_error",
+                "code": "stream_missing_terminal_event",
+                "message": "Upstream stream ended before a Responses terminal event"
+            }
+        });
+        let fields = response.as_object_mut().expect("response is an object");
+        if let Some(created_at) = self.created_at {
+            fields.insert("created_at".into(), created_at.into());
+        }
+        self.backfill_output(fields);
+        ensure_modern_openai_responses_response_fields(fields);
+        // A final unterminated data line must not absorb the synthetic event.
+        if !output.is_empty() {
+            output.extend_from_slice(b"\n\n");
+        }
+        output.extend(encode_json_sse(
+            Some("response.failed"),
+            &json!({ "type": "response.failed", "sequence_number": self.next_sequence, "response": response }),
+        )?);
+        output.extend_from_slice(b"data: [DONE]\n\n");
+        Ok(())
+    }
 }
 
 fn rewrite_stream_payload_model(value: &mut Value, display_model: &str) -> bool {
@@ -1191,7 +1312,7 @@ mod tests {
     }
 
     #[test]
-    fn resolves_model_directive_display_mode_for_same_format_standard_streams() {
+    fn resolves_responses_compat_for_same_format_with_model_directive() {
         let report_context = json!({
             "provider_api_format": "openai:responses",
             "client_api_format": "openai:responses",
@@ -1201,7 +1322,7 @@ mod tests {
         });
         assert_eq!(
             resolve_finalize_stream_rewrite_mode(&report_context),
-            Some(FinalizeStreamRewriteMode::ModelDirectiveDisplay)
+            Some(FinalizeStreamRewriteMode::OpenAiResponsesCompat)
         );
     }
 
@@ -1501,6 +1622,119 @@ data: {\"type\":\"response.output_item.added\",\"response_id\":\"resp_123\",\"ou
         assert!(output.contains("\"encrypted_content\":\"EWxvY2tlZENvbnRlbnQ=\""));
         assert!(output.contains("\"id\":\"rs_abc\""));
         assert!(output.contains("\"type\":\"reasoning\""));
+    }
+
+    #[test]
+    fn responses_compat_conversion_observes_chat_and_gemini_finish_on_third_party_routes() {
+        for (source, delta, finish, usage) in [
+            ("openai:chat", json!({"choices":[{"delta":{"content":"partial"}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"length"}]}),
+                json!({"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":3}})),
+            ("gemini:generate_content", json!({"candidates":[{"content":{"parts":[{"text":"partial"}]}}]}),
+                json!({"candidates":[{"finishReason":"MAX_TOKENS"}]}),
+                json!({"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":3}})),
+        ] {
+            let context = json!({"client_api_format":"openai:responses", "provider_api_format":source,
+                "upstream_url":"https://proxy.example/v1", "needs_conversion":true});
+            for has_finish in [false, true] {
+                let mut rewriter = maybe_build_ai_surface_stream_rewriter(Some(&context)).unwrap();
+                let mut output = Vec::new();
+                for event in std::iter::once(&delta).chain(has_finish.then_some(&finish)).chain([&usage]) {
+                    output.extend(rewriter.push_chunk(&super::encode_json_sse(None, event).unwrap()).unwrap());
+                }
+                output.extend(rewriter.finish().unwrap());
+                let wire = std::str::from_utf8(&output).unwrap();
+                assert!(wire.contains("partial"));
+                assert_eq!(wire.matches("event: response.failed\n").count(), usize::from(!has_finish), "{wire}");
+                assert_eq!(wire.matches("event: response.incomplete\n").count(), usize::from(has_finish), "{wire}");
+                assert!(!wire.contains("event: response.completed\n"));
+                if !has_finish {
+                    assert!(wire.contains("stream_missing_terminal_event"), "{wire}");
+                    assert!(wire.contains("\"output_tokens\":3"), "{wire}");
+                    assert!(wire.ends_with("data: [DONE]\n\n"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn responses_compat_backfills_terminal_output_by_index() {
+        let context = json!({"provider_api_format":"openai:responses", "client_api_format":"openai:responses"});
+        let message = json!({"type":"message","content":[{"type":"output_text","text":"answer"}]});
+        let reasoning = json!({"type":"reasoning","encrypted_content":"opaque","future_field":42});
+        for (status, output) in [("completed", None), ("incomplete", Some(json!([])))] {
+            let mut rewriter = maybe_build_ai_surface_stream_rewriter(Some(&context)).unwrap();
+            for (index, item) in [(1, &message), (0, &reasoning)] {
+                let event = super::encode_json_sse(Some("response.output_item.done"), &json!({
+                    "output_index":index, "item":item
+                })).unwrap();
+                assert_eq!(rewriter.push_chunk(&event).unwrap(), event);
+            }
+            let mut response = json!({"status":status});
+            if let Some(output) = output {
+                response["output"] = output;
+                response["incomplete_details"] = json!({"reason":"max_output_tokens"});
+            }
+            let event_type = format!("response.{status}");
+            let event = super::encode_json_sse(Some(&event_type), &json!({"response":response})).unwrap();
+            let mut rewriter = rewriter.into_owned();
+            let raw = rewriter.push_chunk(&event).unwrap();
+            assert!(rewriter.finish().unwrap().is_empty());
+            let (_, result) = super::parse_sse_record_json(&raw).unwrap();
+            assert_eq!(result["type"], event_type);
+            assert_eq!(result["response"]["output"], json!([reasoning, message]));
+            assert_eq!(result["response"]["output_text"], "answer");
+            assert_eq!(result["response"]["incomplete_details"], response["incomplete_details"]);
+        }
+    }
+
+    #[test]
+    fn responses_compat_preserves_authoritative_completed_stream() {
+        let context = json!({"provider_api_format":"openai:responses", "client_api_format":"openai:responses"});
+        let mut rewriter = maybe_build_ai_surface_stream_rewriter(Some(&context)).unwrap();
+        let wire = concat!(
+            "event: response.output_item.done\ndata: {\"output_index\":0,\"item\":{\"id\":\"old\"}}\n\n",
+            "event: response.completed\ndata: {\"response\":{\"status\":\"completed\",\"created_at\":1,\"completed_at\":2,\"output_text\":\"\",\"output\":[{\"id\":\"final\"}]}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        assert_eq!(rewriter.push_chunk(wire.as_bytes()).unwrap(), wire.as_bytes());
+        assert!(rewriter.finish().unwrap().is_empty());
+    }
+
+    #[test]
+    fn responses_compat_premature_end_emits_one_failure_before_done() {
+        let context = json!({"provider_api_format":"openai:responses", "client_api_format":"openai:responses"});
+        let item = json!({"type":"message","content":[{"type":"output_text","text":"partial"}]});
+        for early_done in [true, false] {
+            let mut rewriter = maybe_build_ai_surface_stream_rewriter(Some(&context)).unwrap();
+            let created = b"event: response.created\ndata: {\"response\":{\"id\":\"r\",\"model\":\"gpt\",\"created_at\":123}}\n\n";
+            assert_eq!(rewriter.push_chunk(created).unwrap(), created.as_slice());
+            let done_item = super::encode_json_sse(Some("response.output_item.done"), &json!({
+                "item": item, "output_index":0, "sequence_number":7
+            })).unwrap();
+            let mut wire = rewriter.push_chunk(&done_item).unwrap();
+            wire.extend(rewriter.push_chunk(b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"more\",\"sequence_number\":8}").unwrap());
+            if early_done {
+                wire.extend(rewriter.push_chunk(b"\n\ndata: [DONE]\n\ndata: [DONE]\n\n").unwrap());
+            }
+            wire.extend(rewriter.finish().unwrap());
+            assert!(rewriter.finish().unwrap().is_empty());
+            let records: Vec<_> = crate::formats::shared::sse::captured_sse_records(&wire)
+                .filter_map(|record| record.data)
+                .collect();
+            assert_eq!(records.len(), 4);
+            assert_eq!(records[3], b"[DONE]");
+            let failure: Value = serde_json::from_slice(&records[2]).unwrap();
+            assert_eq!(failure["type"], "response.failed");
+            assert_eq!(failure["sequence_number"], 9);
+            let response = &failure["response"];
+            assert_eq!(response["id"], "r");
+            assert_eq!(response["model"], "gpt");
+            assert_eq!(response["created_at"], 123);
+            assert_eq!(response["status"], "failed");
+            assert_eq!(response["error"]["code"], "stream_missing_terminal_event");
+            assert_eq!(response["output"], json!([item]));
+        }
     }
 
     #[test]

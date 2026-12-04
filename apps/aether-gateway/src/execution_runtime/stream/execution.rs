@@ -7631,8 +7631,16 @@ async fn execute_stream_from_frame_stream_with_retry_scope(
         )?));
     }
 
-    let normalized_stream_report_context =
+    let mut normalized_stream_report_context =
         normalize_provider_private_report_context(report_context.as_ref());
+    // A runtime plan can carry the wire formats even when the optional report seed does not.
+    if is_openai_responses_family_format(&plan.client_api_format) {
+        let context = normalized_stream_report_context.get_or_insert_with(|| json!({}));
+        if let Some(fields) = context.as_object_mut() {
+            fields.entry("provider_api_format").or_insert_with(|| json!(plan.provider_api_format));
+            fields.entry("client_api_format").or_insert_with(|| json!(plan.client_api_format));
+        }
+    }
     // Observers follow the live protocol stream across prefetch and transfer.
     // Diagnostic capture limits must never determine parser state.
     let stream_usage_report_context = normalized_stream_report_context.clone().or_else(|| {
@@ -9564,6 +9572,16 @@ async fn execute_stream_from_frame_stream_with_retry_scope(
             observed_terminal_summary,
             &stream_usage_observer_buffered,
         );
+        // An EOF summary may describe a successful provider request even when the
+        // client-format conversion emitted a failure. Preserve that wire outcome.
+        if is_openai_responses_family_format(&plan_for_report.client_api_format)
+            && client_stream_completion_tracker.error_event_count != 0
+        {
+            stream_terminal_summary
+                .get_or_insert_with(Default::default)
+                .parser_error
+                .get_or_insert_with(|| "Client Responses stream ended with a failure event".into());
+        }
 
         if downstream_dropped && client_visible_stream_completed && terminal_failure.is_none() {
             debug!(
@@ -10789,6 +10807,57 @@ pub(crate) mod tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn responses_premature_eof_settles_request_and_candidate_as_failed() {
+        let request_id = "responses-premature-eof";
+        let plan = direct_stream_test_plan(request_id, "https://example.test/v1/responses".into());
+        let usage = Arc::new(InMemoryUsageReadRepository::default());
+        let candidates = Arc::new(InMemoryRequestCandidateRepository::default());
+        let state = AppState::new().unwrap().with_data_state_for_tests(
+            crate::data::GatewayDataState::with_request_candidate_and_usage_repository_for_tests(
+                Arc::clone(&candidates), Arc::clone(&usage),
+            ).with_provider_catalog_reader(Arc::new(provider_catalog_for_plan(&plan, None)))
+             .with_encryption_key_for_tests(DEVELOPMENT_ENCRYPTION_KEY),
+        ).with_usage_runtime_for_tests(UsageRuntimeConfig { enabled: true, ..Default::default() });
+        let context = json!({"request_id":request_id, "candidate_id":plan.candidate_id,
+            "candidate_index":0, "retry_index":0});
+        let frames = stream! {
+            yield Ok::<Bytes, std::io::Error>(ndjson_frame(StreamFrame {
+                frame_type: StreamFrameType::Headers,
+                payload: StreamFramePayload::Headers { status_code:200,
+                    headers:BTreeMap::from([("content-type".into(),"text/event-stream".into())]),
+                    response_observation:None },
+            }));
+            yield Ok(ndjson_frame(StreamFrame { frame_type:StreamFrameType::Data,
+                payload:StreamFramePayload::Data { chunk_b64:None,
+                    text:Some("data: {\"type\":\"response.output_text.delta\",\"response_id\":\"resp_cut\",\"delta\":\"partial\"}\n\n".into()) } }));
+        }.boxed();
+        let response = execute_stream_from_frame_stream(&state, plan, request_id, &test_decision(),
+            OPENAI_RESPONSES_STREAM_PLAN_KIND, Some("openai_responses_stream_success".into()),
+            Some(context), crate::clock::current_unix_ms(), Instant::now(), RequestStageTrace::from_env(),
+            false, frames, None).await.unwrap().unwrap();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        let data: Vec<_> = body.lines().filter_map(|line| line.strip_prefix("data: ")).collect();
+        assert_eq!(data.len(), 3, "{body}");
+        assert_eq!(serde_json::from_str::<Value>(data[0]).unwrap()["delta"], "partial");
+        let failure: Value = serde_json::from_str(data[1]).unwrap();
+        assert_eq!(failure["type"], "response.failed");
+        assert_eq!(failure["response"]["id"], "resp_cut");
+        assert_eq!(failure["response"]["status"], "failed");
+        assert_eq!(data[2], "[DONE]");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let trace = candidates.list_by_request_id(request_id).await.unwrap();
+                if trace.len() == 1 && trace[0].status == RequestCandidateStatus::Failed
+                    && usage.find_by_request_id(request_id).await.unwrap().is_some_and(|row| row.status == "failed") {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("both terminal records must settle as failed");
     }
 
     #[tokio::test]

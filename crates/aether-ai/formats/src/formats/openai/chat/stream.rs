@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
+use crate::formats::id::FormatId;
 use crate::formats::openai::chat::response::openai_chat_reasoning_texts;
 use crate::formats::openai::namespace::NamespaceToolAliases;
 use crate::formats::openai::responses::{
@@ -110,7 +111,7 @@ pub struct OpenAIChatProviderState {
     finished: bool,
     pending_finish_reason: Option<String>,
     last_reasoning_index: Option<usize>,
-    tool_calls: BTreeMap<usize, OpenAIChatProviderToolState>,
+    tool_calls: BTreeMap<(u64, usize), OpenAIChatProviderToolState>,
     /// 失败前已观察到的 usage（来自已解析 chunk），避免矩阵再次解码 SSE。
     known_usage: Option<CanonicalUsage>,
 }
@@ -330,11 +331,32 @@ impl OpenAIChatProviderState {
             }
             return Ok(out);
         }
-        for chunk_choice in chunk_choices {
+        for (position, chunk_choice) in chunk_choices.iter().enumerate() {
             let Some(choice_object) = chunk_choice.as_object() else {
                 out.push(self.unknown_frame(report_context, chunk_choice.clone()));
                 continue;
             };
+            let choice_index = choice_object
+                .get("index")
+                .and_then(Value::as_u64)
+                .unwrap_or(position as u64);
+            // These emitters have no choice identity. Reject the entire record before
+            // returning any frames (including a finish from an earlier choice).
+            if (choice_index != 0 || position != 0)
+                && matches!(
+                    report_context["client_api_format"]
+                        .as_str()
+                        .and_then(FormatId::parse),
+                    Some(
+                        FormatId::OpenAiResponses
+                            | FormatId::OpenAiResponsesCompact
+                            | FormatId::ClaudeMessages
+                            | FormatId::GeminiGenerateContent
+                    )
+                )
+            {
+                return Ok(vec![self.unknown_frame(report_context, chunk_choice.clone())]);
+            }
             let finish_reason_key_present = choice_object.contains_key("finish_reason");
             self.observed_end |= choice_object
                 .get("finish_reason")
@@ -440,7 +462,7 @@ impl OpenAIChatProviderState {
                             .and_then(Value::as_u64)
                             .map(|value| value as usize)
                             .unwrap_or(0);
-                        let state = self.tool_calls.entry(index).or_default();
+                        let state = self.tool_calls.entry((choice_index, index)).or_default();
                         if let Some(call_id) = tool_call_object.get("id").and_then(Value::as_str) {
                             state.id = Some(call_id.to_string());
                         }
@@ -537,7 +559,7 @@ impl OpenAIChatProviderState {
         model: &str,
         out: &mut Vec<CanonicalStreamFrame>,
     ) {
-        for (index, state) in &mut self.tool_calls {
+        for ((_, index), state) in &mut self.tool_calls {
             if state.started_emitted {
                 continue;
             }
@@ -4814,13 +4836,17 @@ impl OpenAIResponsesClientEmitter {
             self.absorb_failure_identity(hints);
         }
         let response = self.failed_response_from_payload(&error_body, hints.as_ref())?;
-        self.encode_response_event(
+        let mut bytes = self.encode_response_event(
             "response.failed",
             json!({
                 "type": "response.failed",
                 "response": response,
             }),
-        )
+        )?;
+        if error_body.pointer("/error/code").and_then(Value::as_str) == Some("stream_missing_terminal_event") {
+            bytes.extend_from_slice(b"data: [DONE]\n\n");
+        }
+        Ok(bytes)
     }
 
     pub fn finish(&mut self) -> Result<Vec<u8>, AiSurfaceFinalizeError> {
@@ -5288,7 +5314,7 @@ mod tests {
             }
             assert!(observed.tool_calls.is_empty());
         }
-        assert_eq!(full.tool_calls[&0].pending_arguments.len(), 32 * 1024);
+        assert_eq!(full.tool_calls[&(0, 0)].pending_arguments.len(), 32 * 1024);
         for event in [
             json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_1", "function": {"name": "read", "arguments": "end"}}]}}]}),
             json!({"choices": [{"delta": {"future": "unknown"}}]}),
@@ -5308,6 +5334,44 @@ mod tests {
             observed.finish(&context).unwrap(),
             full.finish(&context).unwrap()
         );
+    }
+
+    #[test]
+    fn chat_choices_sharing_tool_index_are_not_merged() {
+        use crate::formats::shared::stream_core::StreamingStandardFormatMatrix;
+        use crate::formats::shared::sync_products::aggregate_standard_chat_stream_sync_response;
+
+        let chunks = [(0, "first"), (1, "second")].map(|(index, name)| {
+            data_line(json!({"choices": [{"index": index, "delta": {"tool_calls": [{
+                "index": 0, "id": name, "type": "function",
+                "function": {"name": name, "arguments": "{}"}
+            }]}}]}))
+        });
+        for target in ["openai:responses", "claude:messages", "gemini:generate_content"] {
+            let context = json!({"provider_api_format": "openai:chat", "client_api_format": target});
+            let mut matrix = StreamingStandardFormatMatrix::default();
+            matrix.transform_line(&context, chunks[0].clone()).unwrap();
+            let rejection = String::from_utf8(
+                matrix.transform_line(&context, chunks[1].clone()).unwrap(),
+            )
+            .unwrap();
+            assert!(rejection.contains("cannot be converted losslessly"), "{target}: {rejection}");
+            assert!(!rejection.contains("second"), "{target}: {rejection}");
+            assert!(matrix.finish(&context).unwrap().is_empty());
+        }
+
+        let mut wire = Vec::new();
+        for chunk in chunks {
+            wire.extend(chunk);
+            wire.push(b'\n');
+        }
+        wire.extend_from_slice(b"data: [DONE]\n\n");
+        let chat = aggregate_standard_chat_stream_sync_response(&wire, "openai:chat").unwrap();
+        for (index, name) in ["first", "second"].iter().enumerate() {
+            let call = &chat["choices"][index]["message"]["tool_calls"][0];
+            assert_eq!(call["id"], *name);
+            assert_eq!(call["function"]["arguments"], "{}");
+        }
     }
 
     fn response_sequence_numbers(sse: &str) -> Vec<u64> {

@@ -1,7 +1,7 @@
 use serde_json::{json, Map, Value};
 
-/// Compatibility endpoints may deliberately end at EOF. Only require the
-/// vendor's terminal marker when the wire protocol or upstream identifies it.
+/// A Responses client needs a source finish marker to distinguish completion from truncation.
+/// Other compatibility routes retain their endpoint-specific EOF behavior.
 pub(crate) fn required_stream_end(format: &str, context: &Value) -> Option<&'static str> {
     use crate::formats::id::FormatId;
     let format = FormatId::parse(format)?;
@@ -11,6 +11,16 @@ pub(crate) fn required_stream_end(format: &str, context: &Value) -> Option<&'sta
         }
         FormatId::ClaudeMessages => Some("Anthropic stop_reason or message_stop"),
         FormatId::OpenAiChat | FormatId::GeminiGenerateContent => {
+            if matches!(
+                context.get("client_api_format").and_then(Value::as_str).and_then(FormatId::parse),
+                Some(FormatId::OpenAiResponses | FormatId::OpenAiResponsesCompact)
+            ) {
+                return Some(if format == FormatId::OpenAiChat {
+                    "Chat finish_reason or [DONE]"
+                } else {
+                    "Gemini finishReason"
+                });
+            }
             let url = url::Url::parse(context.get("upstream_url")?.as_str()?).ok()?;
             let host = url.host_str()?;
             let google = host == "generativelanguage.googleapis.com"

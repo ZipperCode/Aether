@@ -6,6 +6,7 @@ use super::partial_args::VertexPartialArgsAssembler;
 use crate::formats::gemini::generate_content::response::{
     gemini_candidate_grounding, gemini_grounding_citations,
 };
+use crate::formats::id::FormatId;
 use crate::formats::shared::response::{build_generated_tool_call_id, canonicalize_tool_arguments};
 use crate::formats::shared::sse::encode_json_sse;
 use crate::formats::shared::stream_core::common::*;
@@ -255,6 +256,19 @@ impl GeminiProviderState {
             }
         }
         let Some(candidates) = event_object.get("candidates").and_then(Value::as_array) else {
+            if !event_object.contains_key("candidates")
+                && event_object
+                    .get("usageMetadata")
+                    .and_then(Value::as_object)
+                    .is_some_and(|counts| counts.values().all(Value::is_u64))
+                && matches!(
+                    report_context["client_api_format"].as_str().and_then(FormatId::parse),
+                    Some(FormatId::OpenAiResponses | FormatId::OpenAiResponsesCompact)
+                )
+            {
+                // Usage was accumulated above and does not finish the candidate.
+                return Ok(out);
+            }
             out.push(self.unknown_frame(report_context, value.clone()));
             return Ok(out);
         };
