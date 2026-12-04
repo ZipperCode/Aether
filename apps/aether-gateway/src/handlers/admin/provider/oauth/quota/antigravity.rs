@@ -217,6 +217,57 @@ async fn fetch_antigravity_quota_summary_best_effort(
     }
 }
 
+/// 完整摘要替换旧分组；仍在摘要中的同一窗口若只返回身份，沿用已确认的禁用事实。
+pub(super) fn retain_unobserved_window_exclusions(
+    groups: &mut [serde_json::Value],
+    stored: &[serde_json::Value],
+) {
+    for group in groups {
+        let Some(group_key) = group["quota_group"].as_str() else {
+            continue;
+        };
+        let Some(previous) = stored
+            .iter()
+            .find(|old| old["quota_group"].as_str() == Some(group_key))
+            .and_then(|old| old["buckets"].as_array())
+        else {
+            continue;
+        };
+        let Some(buckets) = group["buckets"].as_array_mut() else {
+            continue;
+        };
+        for bucket in buckets {
+            if bucket.get("is_included").is_some() {
+                continue;
+            }
+            let (Some(id), Some(window)) =
+                (bucket["bucket_id"].as_str(), bucket["window"].as_str())
+            else {
+                continue;
+            };
+            // 解析器为匿名桶生成的位置 ID 可能在下一份摘要中指向另一个桶。
+            if id
+                .strip_prefix("bucket-")
+                .is_some_and(|n| n.parse::<usize>().is_ok())
+            {
+                continue;
+            }
+            let Some(old) = previous.iter().find(|old| {
+                old["bucket_id"].as_str() == Some(id) && old["window"].as_str() == Some(window)
+            }) else {
+                continue;
+            };
+            if old["disabled"] == true || old["is_included"] == false {
+                if old["disabled"] == true {
+                    bucket["disabled"] = json!(true);
+                }
+                bucket["is_included"] = json!(false);
+                bucket["is_exhausted"] = json!(false);
+            }
+        }
+    }
+}
+
 /// 刷新 Antigravity Key 额度与上游模型元数据；模型目录仅由显式导入操作写入。
 pub(crate) async fn refresh_antigravity_provider_quota_locally(
     state: &AdminAppState<'_>,
@@ -630,8 +681,14 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
 
-    #[tokio::test]
-    async fn refresh_antigravity_missing_project_persists_observation_and_returns_error() {
+    fn refresh_test_state(
+        metadata: serde_json::Value,
+    ) -> (
+        AppState,
+        StoredProviderCatalogProvider,
+        StoredProviderCatalogEndpoint,
+        StoredProviderCatalogKey,
+    ) {
         let provider = StoredProviderCatalogProvider::new(
             "provider-ant".to_string(),
             "Antigravity".to_string(),
@@ -696,12 +753,7 @@ mod tests {
         )
         .expect("key transport should build");
 
-        key.upstream_metadata = Some(json!({
-            "antigravity": {
-                "subscription_tier": "pro",
-                "paid_tier_id": "g1-pro-tier",
-            }
-        }));
+        key.upstream_metadata = Some(json!({"antigravity": metadata}));
 
         let repository = Arc::new(InMemoryProviderCatalogReadRepository::seed(
             vec![provider.clone()],
@@ -716,6 +768,15 @@ mod tests {
             .expect("app should build")
             .with_execution_runtime_override_base_url("http://127.0.0.1:9")
             .with_data_state_for_tests(data);
+        (app, provider, endpoint, key)
+    }
+
+    #[tokio::test]
+    async fn refresh_antigravity_missing_project_persists_observation_and_returns_error() {
+        let (app, provider, endpoint, key) = refresh_test_state(json!({
+            "subscription_tier": "pro",
+            "paid_tier_id": "g1-pro-tier",
+        }));
         let admin_state = AdminAppState::new(&app);
 
         let result = refresh_antigravity_provider_quota_locally(
@@ -745,6 +806,106 @@ mod tests {
         assert_eq!(
             meta.pointer("/antigravity/subscription_tier"),
             Some(&json!("pro"))
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_antigravity_grouped_quota_replaces_only_observed_window_states() {
+        let initial = parse_antigravity_quota_summary_response(&json!({"groups": [
+            {"groupId":"gemini", "buckets":[
+                {"bucketId":"short", "window":"5h", "is_disabled":true, "remainingFraction":0.4,
+                 "resetTime":"2030-01-01T00:00:00Z"},
+                {"bucketId":"long", "window":"weekly", "is_included":false},
+                {"bucketId":"retired", "window":"weekly", "disabled":true}
+            ]}
+        ]}))
+        .unwrap();
+        let (app, provider, endpoint, key) = refresh_test_state(json!({
+            "quota_groups": initial, "quota_groups_updated_at": 100
+        }));
+        let state = AdminAppState::new(&app);
+        let transport = state
+            .read_provider_transport_snapshot(&provider.id, &endpoint.id, &key.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let fence = app
+            .capture_provider_transport_credential_fence(&transport)
+            .await
+            .unwrap()
+            .unwrap();
+        let models = json!({"models":{"gemini-pro":{"quotaInfo":{"remainingFraction":0.65}}}});
+        let mut patch =
+            json!({"antigravity": parse_antigravity_usage_response(&models, 200).unwrap()});
+        assert!(persist_credential_fenced_provider_quota_refresh_state(
+            &state,
+            &key.id,
+            Some(&patch),
+            None,
+            None,
+            None,
+            &fence
+        )
+        .await
+        .unwrap());
+        let read = || app.list_provider_catalog_keys_by_ids_strong(std::slice::from_ref(&key.id));
+        let saved = read()
+            .await
+            .unwrap()
+            .pop()
+            .unwrap()
+            .upstream_metadata
+            .unwrap();
+        assert_eq!(saved["antigravity"]["quota_groups"], initial);
+        assert_eq!(saved["antigravity"]["quota_groups_updated_at"], 100);
+
+        patch["antigravity"]["quota_groups"] =
+            parse_antigravity_quota_summary_response(&json!({"groups": [
+                {"groupId":"gemini", "buckets":[
+                    {"bucketId":"short", "window":"5h"},
+                    {"bucketId":"long", "window":"weekly", "remainingFraction":0.8,
+                     "resetTime":"2031-01-01T00:00:00Z"}
+                ]},
+                {"groupId":"3p", "buckets":[{"bucketId":"short", "window":"5h"}]}
+            ]}))
+            .unwrap();
+        patch["antigravity"]["quota_groups_updated_at"] = json!(200);
+        assert!(persist_credential_fenced_provider_quota_refresh_state(
+            &state,
+            &key.id,
+            Some(&patch),
+            None,
+            None,
+            None,
+            &fence
+        )
+        .await
+        .unwrap());
+        let saved = read()
+            .await
+            .unwrap()
+            .pop()
+            .unwrap()
+            .upstream_metadata
+            .unwrap();
+        let metadata = &saved["antigravity"];
+        let groups = &metadata["quota_groups"];
+        assert_eq!(
+            groups[0]["buckets"],
+            json!([
+                {"bucket_id":"short", "window":"5h", "disabled":true, "is_included":false, "is_exhausted":false},
+                {"bucket_id":"long", "window":"weekly", "remaining_fraction":0.8, "used_percent":(1.0 - 0.8) * 100.0,
+                 "reset_time":"2031-01-01T00:00:00Z", "is_included":true, "is_exhausted":false}
+            ])
+        );
+        assert_eq!(
+            groups[1]["buckets"][0],
+            json!({"bucket_id":"short", "window":"5h"})
+        );
+        assert_eq!(metadata["quota_groups_updated_at"], 200);
+        assert_eq!(
+            metadata["quota_by_model"]["gemini-pro"]["remaining_fraction"],
+            0.65
         );
     }
 }

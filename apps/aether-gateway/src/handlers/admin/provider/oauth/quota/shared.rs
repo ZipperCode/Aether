@@ -1388,9 +1388,8 @@ async fn persist_provider_quota_refresh_state_after_read<F>(
 where
     F: std::future::Future<Output = ()>,
 {
-    let safe_metadata_update =
+    let mut safe_metadata_update =
         metadata_update.map(|value| admin_provider_upstream_metadata_safe_json(Some(value)));
-    let metadata_update = safe_metadata_update.as_ref();
     let Some(mut latest_key) = state
         .app()
         .list_provider_catalog_keys_by_ids_strong(&[key_id.to_string()])
@@ -1401,6 +1400,22 @@ where
         return Ok(false);
     };
     after_read.await;
+    if expected_credential_fence.is_some_and(|f| f.credential.provider_type == "antigravity") {
+        if let (Some(groups), Some(stored)) = (
+            safe_metadata_update
+                .as_mut()
+                .and_then(|m| m.pointer_mut("/antigravity/quota_groups"))
+                .and_then(serde_json::Value::as_array_mut),
+            latest_key
+                .upstream_metadata
+                .as_ref()
+                .and_then(|m| m.pointer("/antigravity/quota_groups"))
+                .and_then(serde_json::Value::as_array),
+        ) {
+            super::antigravity::retain_unobserved_window_exclusions(groups, stored);
+        }
+    }
+    let metadata_update = safe_metadata_update.as_ref();
 
     // Keep the namespace values observed before applying the refresh response;
     // each runtime metadata write uses them as its CAS expectation.

@@ -448,7 +448,8 @@ pub fn parse_antigravity_quota_summary_response(
                 .get("disabled")
                 .or_else(|| bucket.get("is_disabled"))
                 .and_then(coerce_json_bool);
-            let is_disabled = disabled == Some(true);
+            let included = bucket.get("is_included").and_then(coerce_json_bool);
+            let is_included = disabled != Some(true) && included != Some(false);
 
             if window.is_none()
                 && remaining_fraction.is_none()
@@ -456,6 +457,7 @@ pub fn parse_antigravity_quota_summary_response(
                 && bucket_display_name.is_none()
                 && bucket_description.is_none()
                 && disabled.is_none()
+                && included.is_none()
             {
                 continue;
             }
@@ -468,7 +470,9 @@ pub fn parse_antigravity_quota_summary_response(
             if let Some(disabled) = disabled {
                 parsed_bucket.insert("disabled".to_string(), json!(disabled));
             }
-            parsed_bucket.insert("is_included".to_string(), json!(!is_disabled));
+            if disabled.is_some() || included.is_some() || remaining_fraction.is_some() {
+                parsed_bucket.insert("is_included".to_string(), json!(is_included));
+            }
             if let Some(remaining_fraction) = remaining_fraction {
                 parsed_bucket.insert("remaining_fraction".to_string(), json!(remaining_fraction));
                 parsed_bucket.insert(
@@ -477,9 +481,9 @@ pub fn parse_antigravity_quota_summary_response(
                 );
                 parsed_bucket.insert(
                     "is_exhausted".to_string(),
-                    json!(!is_disabled && remaining_fraction <= 1e-6),
+                    json!(is_included && remaining_fraction <= 1e-6),
                 );
-            } else if is_disabled {
+            } else if !is_included {
                 parsed_bucket.insert("is_exhausted".to_string(), json!(false));
             }
             if let Some(reset_time) = reset_time {
@@ -7882,12 +7886,18 @@ mod tests {
                     "buckets": [
                         {
                             "bucketId": "zeta-bucket",
-                            "disabled": true
+                            "window": "weekly",
+                            "remainingFraction": 0.75,
+                            "is_disabled": true
                         },
                         {
                             "bucketId": "alpha-bucket",
                             "window": "weekly",
                             "remainingFraction": 0.5
+                        },
+                        {
+                            "bucketId": "excluded",
+                            "is_included": false
                         }
                     ]
                 }
@@ -7905,12 +7915,15 @@ mod tests {
 
         assert_eq!(
             groups[1]["quota_group"],
-            json!("buckets:[\"alpha-bucket\",\"zeta-bucket\"]")
+            json!("buckets:[\"alpha-bucket\",\"excluded\",\"zeta-bucket\"]")
         );
         assert_eq!(groups[1]["buckets"][0]["bucket_id"], json!("zeta-bucket"));
         assert_eq!(groups[1]["buckets"][0]["disabled"], json!(true));
         assert_eq!(groups[1]["buckets"][0]["is_included"], json!(false));
         assert_eq!(groups[1]["buckets"][0]["is_exhausted"], json!(false));
+        assert_eq!(groups[1]["buckets"][0]["remaining_fraction"], json!(0.75));
+        assert_eq!(groups[1]["buckets"][2]["is_included"], json!(false));
+        assert!(groups[1]["buckets"][2].get("remaining_fraction").is_none());
     }
 
     #[test]
@@ -8004,6 +8017,7 @@ mod tests {
         assert_eq!(disabled_reset_only["is_exhausted"], json!(false));
 
         for unknown_bucket in groups[1]["buckets"].as_array().expect("boundary buckets") {
+            assert!(unknown_bucket.get("is_included").is_none());
             assert!(
                 unknown_bucket.get("remaining_fraction").is_none(),
                 "unexpected remaining_fraction on {unknown_bucket}"
