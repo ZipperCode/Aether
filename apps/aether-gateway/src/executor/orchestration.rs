@@ -932,6 +932,9 @@ async fn record_standard_text_sync_heartbeat_exhaustion(
     exhaustion: LocalExecutionExhaustion,
     started_at: &Instant,
 ) {
+    // The shell converts execution exhaustion to NoPath after recording the failure.
+    // Discard any earlier planner rejection so this outcome keeps its existing error.
+    let _ = crate::request_diagnostics::take_antigravity_mixed_builtin();
     record_failed_usage_for_exhausted_request(
         state,
         exhaustion,
@@ -948,6 +951,19 @@ async fn standard_text_sync_heartbeat_final_bytes(
     redaction_slot: Option<&crate::privacy::RedactionSessionSlot>,
     result: Result<LocalExecutionRequestOutcome, GatewayError>,
 ) -> Vec<u8> {
+    if matches!(&result, Ok(LocalExecutionRequestOutcome::NoPath)) {
+        if let Some(builtin) = crate::request_diagnostics::take_antigravity_mixed_builtin() {
+            let message = crate::request_diagnostics::antigravity_mixed_tools_message(builtin);
+            if let Some(body) = build_core_error_body_for_client_format(
+                client_api_format,
+                &message,
+                None,
+                LocalCoreSyncErrorKind::InvalidRequest,
+            ) {
+                return body.to_string().into_bytes();
+            }
+        }
+    }
     match result {
         Ok(LocalExecutionRequestOutcome::Responded(response)) => {
             standard_text_sync_heartbeat_response_body_bytes(
@@ -2597,6 +2613,50 @@ mod tests {
             .expect("heartbeat chunk should be ok");
         assert_eq!(first.as_ref(), b"\n");
         let _ = release_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn standard_text_sync_heartbeat_mixed_tools_survives_frontdoor_clear() {
+        let state = AppState::new().expect("state should build");
+        let trace_id = "trace-standard-text-heartbeat-mixed-tools";
+        let (parts, _) = http::Request::new(()).into_parts();
+        let (recorded_tx, recorded_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let response = crate::request_diagnostics::scope_request_diagnostics(async {
+            build_standard_text_sync_heartbeat_shell_response(
+                state.clone(),
+                parts,
+                trace_id.to_string(),
+                test_standard_text_heartbeat_decision(),
+                TEST_STANDARD_TEXT_SYNC_PLAN_KIND.to_string(),
+                move |state, _parts, trace_id, _decision, _plan_kind, _started_at| async move {
+                    state.set_local_execution_runtime_miss_diagnostic(
+                        &trace_id,
+                        LocalExecutionRuntimeMissDiagnostic {
+                            reason: "all_candidates_skipped".into(),
+                            ..Default::default()
+                        },
+                    );
+                    crate::request_diagnostics::record_antigravity_mixed_builtin("googleSearch");
+                    recorded_tx.send(()).unwrap();
+                    release_rx.await.unwrap();
+                    Ok(LocalExecutionRequestOutcome::NoPath)
+                },
+            )
+        })
+        .await
+        .expect("heartbeat shell should build");
+        recorded_rx.await.unwrap();
+        state.clear_local_execution_runtime_miss_diagnostic(trace_id);
+        release_tx.send(()).unwrap();
+
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert!(body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("googleSearch"));
     }
 
     #[tokio::test]

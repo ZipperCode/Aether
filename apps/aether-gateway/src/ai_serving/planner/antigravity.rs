@@ -10,8 +10,8 @@ use crate::ai_serving::transport::antigravity::{
     build_antigravity_static_identity_headers, classify_local_antigravity_request_support,
     AntigravityEnvelopeRequestType, AntigravityRequestAuth,
     AntigravityRequestAuthUnsupportedReason, AntigravityRequestEnvelopeSupport,
-    AntigravityRequestSideSupport, AntigravityRequestSideUnsupportedReason,
-    AntigravityThinkingLevel,
+    AntigravityRequestEnvelopeUnsupportedReason, AntigravityRequestSideSupport,
+    AntigravityRequestSideUnsupportedReason, AntigravityThinkingLevel,
 };
 use crate::ai_serving::transport::{
     build_standard_provider_request_headers, GatewayProviderTransportSnapshot,
@@ -20,6 +20,17 @@ use crate::ai_serving::transport::{
 use crate::AppState;
 
 pub(crate) const ANTIGRAVITY_V1INTERNAL_ENVELOPE_NAME: &str = "antigravity:v1internal";
+
+pub(super) fn record_antigravity_envelope_rejection(
+    reason: AntigravityRequestEnvelopeUnsupportedReason,
+) {
+    if let AntigravityRequestEnvelopeUnsupportedReason::MixedBuiltinAndClientTools {
+        builtin, ..
+    } = reason
+    {
+        crate::request_diagnostics::record_antigravity_mixed_builtin(builtin);
+    }
+}
 
 pub(crate) enum AntigravityV1InternalRequestError {
     TransportUnsupported,
@@ -184,7 +195,8 @@ async fn build_antigravity_v1internal_payload(
         AntigravityEnvelopeRequestType::Agent,
     ) {
         AntigravityRequestEnvelopeSupport::Supported(envelope) => envelope,
-        AntigravityRequestEnvelopeSupport::Unsupported(_) => {
+        AntigravityRequestEnvelopeSupport::Unsupported(reason) => {
+            record_antigravity_envelope_rejection(reason);
             return Err(AntigravityV1InternalRequestError::EnvelopeUnsupported);
         }
     };

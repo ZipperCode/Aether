@@ -2389,6 +2389,40 @@ async fn proxy_request_inner(
         }
         let local_execution_runtime_miss_diagnostic =
             state.take_local_execution_runtime_miss_diagnostic(&trace_id);
+        if local_execution_exhaustion.is_none() {
+            if let Some((decision, builtin)) =
+                control_decision.zip(crate::request_diagnostics::take_antigravity_mixed_builtin())
+            {
+                let message = crate::request_diagnostics::antigravity_mixed_tools_message(builtin);
+                let body = resolve_affinity_forward_client_api_format(decision, parts.uri.path())
+                    .and_then(|format| {
+                        crate::ai_serving::build_core_error_body_for_client_format(
+                            format,
+                            &message,
+                            None,
+                            crate::ai_serving::LocalCoreSyncErrorKind::InvalidRequest,
+                        )
+                    });
+                if let Some(body) = body {
+                    let response = build_sync_json_proxy_response(
+                        http::StatusCode::BAD_REQUEST.as_u16(),
+                        &BTreeMap::new(),
+                        &body,
+                        &trace_id,
+                        decision,
+                    )?;
+                    return Ok(finalize_gateway_response_with_context(
+                        &state,
+                        response,
+                        &remote_addr,
+                        &request_context,
+                        EXECUTION_PATH_LOCAL_INVALID_REQUEST,
+                        &started_at,
+                        request_permit.take(),
+                    ));
+                }
+            }
+        }
         let local_execution_runtime_miss_context =
             build_local_execution_runtime_miss_context(&state, &trace_id, control_decision).await;
         let auth_api_key_concurrency_limited = diagnostic_is_auth_api_key_concurrency_limited(

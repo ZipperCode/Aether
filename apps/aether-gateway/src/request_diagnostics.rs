@@ -18,6 +18,7 @@ pub(crate) struct RequestDiagnostics {
 #[derive(Debug, Default)]
 struct RequestDiagnosticsInner {
     request_accepted_at: Option<Instant>,
+    antigravity_mixed_builtin: Option<&'static str>,
     db_operations: BTreeMap<&'static str, DbOperationTiming>,
     db_pool: Option<DbPoolObservation>,
 }
@@ -183,6 +184,31 @@ where
 
 pub(crate) fn current_request_diagnostics() -> Option<Arc<RequestDiagnostics>> {
     REQUEST_DIAGNOSTICS.try_with(Arc::clone).ok()
+}
+
+pub(crate) fn record_antigravity_mixed_builtin(builtin: &'static str) {
+    let _ = REQUEST_DIAGNOSTICS.try_with(|diagnostics| {
+        if let Ok(mut inner) = diagnostics.inner.lock() {
+            inner.antigravity_mixed_builtin = Some(builtin);
+        }
+    });
+}
+
+pub(crate) fn take_antigravity_mixed_builtin() -> Option<&'static str> {
+    REQUEST_DIAGNOSTICS
+        .try_with(|diagnostics| {
+            diagnostics
+                .inner
+                .lock()
+                .ok()?
+                .antigravity_mixed_builtin
+                .take()
+        })
+        .ok()?
+}
+
+pub(crate) fn antigravity_mixed_tools_message(builtin: &str) -> String {
+    format!("Antigravity cannot combine the built-in tool `{builtin}` with client function tools in one request.")
 }
 
 pub(crate) fn record_request_accepted_at(accepted_at: Instant) {

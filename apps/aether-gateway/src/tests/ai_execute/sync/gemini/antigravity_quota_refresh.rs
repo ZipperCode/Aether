@@ -1232,6 +1232,15 @@ fn antigravity_generation_plan_supported(
 }
 
 async fn start_antigravity_http_harness(config: AntigravityHttpConfig) -> AntigravityHttpHarness {
+    start_antigravity_http_harness_with_fallback(config, false).await
+}
+
+const GEMINI_FALLBACK_PROVIDER: &str = "provider-gemini-mixed-tools-fallback";
+
+async fn start_antigravity_http_harness_with_fallback(
+    config: AntigravityHttpConfig,
+    include_gemini_fallback: bool,
+) -> AntigravityHttpHarness {
     let AntigravityHttpConfig {
         mode_label,
         pool_enabled,
@@ -1364,6 +1373,34 @@ async fn start_antigravity_http_harness(config: AntigravityHttpConfig) -> Antigr
                     .expect("execution plan body should read");
                 let plan: aether_contracts::ExecutionPlan =
                     serde_json::from_slice(&raw_body).expect("execution plan should parse");
+                if include_gemini_fallback && plan.provider_id == GEMINI_FALLBACK_PROVIDER {
+                    let body = plan.body.json_body.or_else(|| {
+                        let encoded = plan.body.body_bytes_b64?;
+                        let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
+                        serde_json::from_slice(&bytes).ok()
+                    })
+                    .expect("fallback execution should carry a Gemini request");
+                    mock_state_inner.lock().unwrap().generation_plans.push(body);
+                    return (StatusCode::OK, Json(aether_contracts::ExecutionResult {
+                        request_id: plan.request_id,
+                        candidate_id: plan.candidate_id,
+                        status_code: 200,
+                        headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+                        response_observation: None,
+                        body: Some(aether_contracts::ResponseBody {
+                            json_body: Some(json!({
+                                "responseId": "fallback-response",
+                                "modelVersion": "gemini-3-pro-preview",
+                                "candidates": [{"index": 0, "finishReason": "STOP", "content": {
+                                    "role": "model", "parts": [{"text": "fallback completion"}]
+                                }}]
+                            })),
+                            body_bytes_b64: None,
+                        }),
+                        telemetry: None,
+                        error: None,
+                    }));
+                }
                 let authorization = plan
                     .headers
                     .get("authorization")
@@ -1894,6 +1931,65 @@ async fn start_antigravity_http_harness(config: AntigravityHttpConfig) -> Antigr
         ));
     }
 
+    let mut providers = vec![provider];
+    let mut endpoints = vec![endpoint];
+    let mut keys = vec![key_a_record, key_b_record];
+    if include_gemini_fallback {
+        let fallback = StoredProviderCatalogProvider::new(
+            GEMINI_FALLBACK_PROVIDER.into(),
+            "Gemini fallback".into(),
+            None,
+            "custom".into(),
+        )
+        .unwrap()
+        .with_routing_fields(100);
+        let endpoint = StoredProviderCatalogEndpoint {
+            provider_id: fallback.id.clone(),
+            id: "endpoint-gemini-mixed-tools-fallback".into(),
+            endpoint_kind: Some("chat".into()),
+            base_url: "https://gemini-fallback.example".into(),
+            ..endpoints[0].clone()
+        };
+        let mut key = StoredProviderCatalogKey::new(
+            "key-gemini-mixed-tools-fallback".into(),
+            fallback.id.clone(),
+            "fallback".into(),
+            "api_key".into(),
+            None,
+            true,
+        )
+        .unwrap();
+        key.encrypted_api_key = Some(
+            seed_state
+                .seal_provider_catalog_key_api_key(
+                    &fallback.id,
+                    &key.id,
+                    "synthetic-gemini-fallback",
+                )
+                .unwrap(),
+        );
+        key.api_formats = Some(json!(["gemini:generate_content"]));
+        candidate_rows.push(StoredMinimalCandidateSelectionRow {
+            provider_id: fallback.id.clone(),
+            provider_name: fallback.name.clone(),
+            provider_type: fallback.provider_type.clone(),
+            provider_priority: fallback.provider_priority,
+            endpoint_id: endpoint.id.clone(),
+            endpoint_kind: endpoint.endpoint_kind.clone(),
+            key_id: key.id.clone(),
+            key_name: key.name.clone(),
+            key_auth_type: key.auth_type.clone(),
+            key_internal_priority: key.internal_priority,
+            key_global_priority_by_format: None,
+            model_id: "model-gemini-mixed-tools-fallback".into(),
+            model_provider_model_name: global_model_name.clone(),
+            model_provider_model_mappings: None,
+            ..candidate_rows[0].clone()
+        });
+        providers.push(fallback);
+        endpoints.push(endpoint);
+        keys.push(key);
+    }
     let client_api_key = format!("client-{provider_id}");
     let auth_repository = Arc::new(InMemoryAuthApiKeySnapshotRepository::seed(vec![(
         Some(hash_client_api_key(&client_api_key)),
@@ -1907,9 +2003,7 @@ async fn start_antigravity_http_harness(config: AntigravityHttpConfig) -> Antigr
     );
     let request_candidate_repository = Arc::new(InMemoryRequestCandidateRepository::default());
     let provider_catalog_repository = Arc::new(InMemoryProviderCatalogReadRepository::seed(
-        vec![provider],
-        vec![endpoint],
-        vec![key_a_record, key_b_record],
+        providers, endpoints, keys,
     ));
     let pool_score_repository = Arc::new(InMemoryPoolMemberScoreRepository::default());
 
@@ -3172,6 +3266,150 @@ async fn gateway_antigravity_session_continuity_impl() {
         harness.captured_generation_plans().last().unwrap()["request"]["sessionId"],
         "native-session"
     );
+}
+
+async fn set_mixed_tools_routing_policy(
+    harness: &AntigravityHttpHarness,
+    policy: serde_json::Value,
+) {
+    use aether_data_contracts::repository::routing_profiles::UpdateRoutingGroupRecord;
+
+    harness
+        .gateway_state
+        .update_routing_group(
+            "system-default",
+            UpdateRoutingGroupRecord {
+                config_json: Some(json!({"default_policy": policy})),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .expect("fixture should have a default routing group");
+}
+
+#[test]
+fn gateway_antigravity_mixed_tools_rejected_before_execution() {
+    run_gemini_cli_sync_test("antigravity-mixed-tools-rejected", || async {
+        let config = dynamic_effort::dynamic_effort_http_config(
+            "tool-routing",
+            "ordinary",
+            false,
+            true,
+            dynamic_effort::all_variant_models(1.0),
+            dynamic_effort::all_variant_models(1.0),
+        );
+        let harness = start_antigravity_http_harness(config).await;
+        let mut native = json!({
+            "contents": [{"role": "user", "parts": [{"text": "Find a result and save it"}]}],
+            "generationConfig": {"temperature": 0.2},
+            "tools": [{"googleSearch": {}}, {"functionDeclarations": [{"name": "save_result"}]}]
+        });
+        let mut responses = json!({
+            "model": harness.global_model_name, "input": "Find a result and save it",
+            "temperature": 0.2,
+            "tools": [{"type": "web_search"}, {"type": "function", "name": "save_result",
+                "parameters": {"type": "object", "properties": {}}}]
+        });
+        let gemini = harness
+            .send_generate_body(&harness.global_model_name, &native, "mixed")
+            .await;
+        let openai = harness.send_responses_body(&responses, "mixed").await;
+        set_mixed_tools_routing_policy(&harness, json!({"enable_cf_heartbeat": true})).await;
+        let heartbeat = harness
+            .send_responses_body(&responses, "mixed-heartbeat")
+            .await;
+        let message = "Antigravity cannot combine the built-in tool `googleSearch` with client function tools in one request.";
+        let openai_error = json!({"error": {"type": "invalid_request_error", "message": message}});
+        for (response, expected_status, expected_payload) in [
+            (
+                gemini,
+                StatusCode::BAD_REQUEST,
+                json!({"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": message}}),
+            ),
+            (openai, StatusCode::BAD_REQUEST, openai_error.clone()),
+            (heartbeat, StatusCode::OK, openai_error),
+        ] {
+            let status = response.status();
+            let payload: serde_json::Value = response.json().await.unwrap();
+            assert_eq!((status, &payload), (expected_status, &expected_payload));
+            println!("[antigravity-mixed-tools] HTTP {status} {payload}");
+        }
+        assert!(harness.captured_generation_plans().is_empty());
+        let counts = harness.counts();
+        assert_eq!((counts.gen_a, counts.gen_b), (0, 0));
+        assert_eq!((counts.unsupported_a, counts.unsupported_b), (0, 0));
+        assert_eq!((counts.probe_a, counts.probe_b), (0, 0));
+
+        set_mixed_tools_routing_policy(&harness, json!({"enable_cf_heartbeat": false})).await;
+        native["tools"].as_array_mut().unwrap().pop();
+        responses["tools"].as_array_mut().unwrap().remove(0);
+        let gemini = harness
+            .send_generate_body(&harness.global_model_name, &native, "search-only")
+            .await;
+        assert_eq!(
+            drain_antigravity_response_status(gemini).await,
+            StatusCode::OK
+        );
+        let openai = harness
+            .send_responses_body(&responses, "function-only")
+            .await;
+        assert_eq!(
+            drain_antigravity_response_status(openai).await,
+            StatusCode::OK
+        );
+        let plans = harness.captured_generation_plans();
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[0]["request"]["tools"][0]["googleSearch"], json!({}));
+        assert_eq!(
+            plans[1]["request"]["tools"][0]["functionDeclarations"][0]["name"],
+            "save_result"
+        );
+    });
+}
+
+#[test]
+fn gateway_antigravity_mixed_tools_use_compatible_fallback() {
+    run_gemini_cli_sync_test("antigravity-mixed-tools-fallback", || async {
+        let config = antigravity_runtime_quota_http_config("mixed-tools-fallback", false);
+        let harness = start_antigravity_http_harness_with_fallback(config, true).await;
+        set_mixed_tools_routing_policy(
+            &harness,
+            json!({"priority_mode": "provider", "scheduling_mode": "fixed_order"}),
+        )
+        .await;
+        let mut body = harness.generate_body_with_thinking_level("HIGH");
+        body["tools"] = json!([{"googleSearch": {}}]);
+        let control = harness
+            .send_generate_body(&harness.global_model_name, &body, "search-only")
+            .await;
+        assert_eq!(
+            drain_antigravity_response_status(control).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            harness.counts().gen_a,
+            1,
+            "Antigravity should be the preferred provider"
+        );
+
+        body["tools"].as_array_mut().unwrap().push(json!({
+            "functionDeclarations": [{"name": "save_result"}]
+        }));
+        let response = harness
+            .send_generate_body(&harness.global_model_name, &body, "mixed")
+            .await;
+        let status = response.status();
+        let payload: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{payload}");
+        assert_eq!(
+            payload["candidates"][0]["content"]["parts"][0]["text"],
+            "fallback completion"
+        );
+        let plans = harness.captured_generation_plans();
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[1]["tools"], body["tools"]);
+    });
 }
 
 #[test]

@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use crate::ai_serving::planner::antigravity::{
     apply_antigravity_gemini_thinking_selection, has_antigravity_base_gemini_client_suffix,
+    record_antigravity_envelope_rejection,
 };
 use crate::ai_serving::planner::common::{
     enforce_provider_body_stream_policy, request_requires_body_stream_field,
@@ -455,7 +456,8 @@ pub(crate) async fn resolve_local_same_format_provider_candidate_payload_parts(
             AntigravityEnvelopeRequestType::Agent,
         ) {
             AntigravityRequestEnvelopeSupport::Supported(envelope) => envelope,
-            AntigravityRequestEnvelopeSupport::Unsupported(_) => {
+            AntigravityRequestEnvelopeSupport::Unsupported(reason) => {
+                record_antigravity_envelope_rejection(reason);
                 mark_skipped_local_same_format_provider_candidate_with_extra_data(
                     state,
                     input,
