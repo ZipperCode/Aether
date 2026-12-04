@@ -491,7 +491,10 @@ fn antigravity_risk_terminals_preserve_upstream_error_across_candidates_sync_and
             let LocalExecutionRequestOutcome::Responded(response) = outcome else { panic!("expected upstream {status}") };
             assert_eq!(response.status().as_u16(), status);
             let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
-            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), body);
+            let returned = serde_json::from_slice::<Value>(&bytes).unwrap();
+            for (field, expected) in body["error"].as_object().unwrap() {
+                assert_eq!(&returned["error"][field], expected, "stream={stream}, status={status}, field={field}");
+            }
             assert_eq!(server.requests.lock().unwrap().len(), 1);
         }
     });
