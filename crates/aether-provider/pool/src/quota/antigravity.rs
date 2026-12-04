@@ -27,8 +27,8 @@ use serde_json::{Map, Value};
 
 use super::{
     provider_pool_current_unix_secs, provider_pool_json_bool,
-    provider_pool_quota_window_has_observation, provider_pool_quota_window_is_exhausted,
-    provider_pool_reset_deadline_elapsed, provider_pool_timestamp_unix_secs,
+    provider_pool_quota_window_is_exhausted, provider_pool_reset_deadline_elapsed,
+    provider_pool_timestamp_unix_secs,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -125,13 +125,12 @@ pub(super) fn model_quota_exhausted(key: &StoredProviderCatalogKey, model: &str)
         .flatten()
         .filter_map(Value::as_object)
         .any(|window| {
-            // 双窗口保留独立重置期限，不能用五小时恢复覆盖仍耗尽的周限制。
-            provider_pool_json_bool(window.get("disabled")) != Some(true)
-                && provider_pool_json_bool(window.get("is_included")) != Some(false)
-                && provider_pool_quota_window_has_observation(window)
-                && provider_pool_quota_window_is_exhausted(window)
-                && !now.is_some_and(|now| {
-                    provider_pool_reset_deadline_elapsed(window, observed_at, now)
-                })
+            // reset 只解除耗尽，不解除显式禁用；禁用标志不需要另有用量观测。
+            provider_pool_json_bool(window.get("disabled")) == Some(true)
+                || provider_pool_json_bool(window.get("is_included")) == Some(false)
+                || (provider_pool_quota_window_is_exhausted(window)
+                    && !now.is_some_and(|now| {
+                        provider_pool_reset_deadline_elapsed(window, observed_at, now)
+                    }))
         })
 }

@@ -62,15 +62,16 @@ pub use providers::{
     ZHIPU_TEAM_QUOTA_URL,
 };
 pub use quota::{
-    antigravity_quota_group_key, provider_pool_codex_metadata_has_account_quota,
-    provider_pool_key_account_quota_exhausted, provider_pool_key_balance_below_minimum,
-    provider_pool_key_minimum_quota_reached, provider_pool_key_model_quota_exhausted,
-    provider_pool_key_model_quota_hard_blocked, provider_pool_key_quota_hard_blocked,
-    provider_pool_key_runtime_quota_blocked, provider_pool_key_scheduling_label,
-    provider_pool_key_supports_discovered_model, provider_pool_key_weekly_quota_reserve_reached,
-    provider_pool_member_quota_snapshot, provider_pool_quota_metadata_provider_type,
-    provider_pool_quota_metadata_updated_at, provider_pool_quota_snapshot_updated_at,
-    provider_pool_reset_deadline_elapsed, resolve_provider_pool_key_thinking_model,
+    antigravity_discovered_model_ids, antigravity_quota_group_key,
+    provider_pool_codex_metadata_has_account_quota, provider_pool_key_account_quota_exhausted,
+    provider_pool_key_balance_below_minimum, provider_pool_key_minimum_quota_reached,
+    provider_pool_key_model_quota_exhausted, provider_pool_key_model_quota_hard_blocked,
+    provider_pool_key_quota_hard_blocked, provider_pool_key_runtime_quota_blocked,
+    provider_pool_key_scheduling_label, provider_pool_key_supports_discovered_model,
+    provider_pool_key_weekly_quota_reserve_reached, provider_pool_member_quota_snapshot,
+    provider_pool_quota_metadata_provider_type, provider_pool_quota_metadata_updated_at,
+    provider_pool_quota_snapshot_updated_at, provider_pool_reset_deadline_elapsed,
+    resolve_provider_pool_key_thinking_model,
 };
 pub use quota_refresh::{
     official_balance_backoff_secs, official_balance_backoff_with_jitter_secs,
@@ -2881,6 +2882,29 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn antigravity_discovered_ids_require_enabled_account_evidence() {
+        assert!(antigravity_discovered_model_ids(&sample_key(None)).is_none());
+        let empty = sample_key(Some(json!({"antigravity": {
+            "quota_by_model": {}, "models": {"gemini-a-low": {}}
+        }})));
+        assert!(antigravity_discovered_model_ids(&empty)
+            .unwrap()
+            .next()
+            .is_none());
+
+        let a = antigravity_thinking_key(json!({
+            " Gemini-A-medium ": {}, "gemini-a-low": {"disabled": true}, " ": {}
+        }));
+        let b = antigravity_thinking_key(json!({"gemini-a-low": {}}));
+        assert!(antigravity_discovered_model_ids(&a)
+            .unwrap()
+            .eq(["Gemini-A-medium"]));
+        assert!(antigravity_discovered_model_ids(&b)
+            .unwrap()
+            .eq(["gemini-a-low"]));
+    }
+
     fn antigravity_thinking_key(models: Value) -> StoredProviderCatalogKey {
         sample_key(Some(json!({
             "antigravity": { "quota_by_model": models }
@@ -4430,20 +4454,22 @@ mod antigravity_joint_quota_tests {
     use serde_json::json;
 
     #[test]
-    fn antigravity_automatic_group_requires_all_enabled_windows_available() {
+    fn antigravity_automatic_group_requires_all_applicable_windows_available() {
         let future = 4_102_444_800u64;
         let past = 1u64;
-        for (short, weekly, short_reset, weekly_reset, short_disabled, blocked) in [
-            (1.0, 0.0, future, future, false, true),
-            (0.0, 1.0, future, future, false, true),
-            (0.0, 0.0, past, future, false, true),
-            (0.0, 1.0, past, future, false, false),
-            (0.0, 1.0, future, future, true, false),
-            (1.0, 1.0, future, future, false, false),
+        for (short, weekly, short_reset, weekly_reset, short_disabled, weekly_included, blocked) in [
+            (1.0, 0.0, future, future, false, true, true),
+            (0.0, 1.0, future, future, false, true, true),
+            (0.0, 0.0, past, future, false, true, true),
+            (0.0, 1.0, past, future, false, true, false),
+            (0.0, 1.0, future, future, true, true, true),
+            (1.0, 1.0, past, future, true, true, true),
+            (1.0, 1.0, future, past, false, false, true),
+            (1.0, 1.0, future, future, false, true, false),
         ] {
             let group = json!({"display_name":"Gemini Models", "buckets":[
-                {"bucket_id":"opaque-short", "remaining_fraction":short, "reset_time":short_reset, "disabled":short_disabled},
-                {"bucket_id":"opaque-week", "remaining_fraction":weekly, "reset_time":weekly_reset}
+                {"bucket_id":"opaque-short", "window":"5h", "remaining_fraction":short, "reset_time":short_reset, "disabled":short_disabled},
+                {"bucket_id":"opaque-week", "window":"weekly", "remaining_fraction":weekly, "reset_time":weekly_reset, "is_included":weekly_included}
             ]});
             let mut key =
                 aether_data_contracts::repository::provider_catalog::StoredProviderCatalogKey::new(
@@ -4479,6 +4505,15 @@ mod antigravity_joint_quota_tests {
             );
             key.upstream_metadata.as_mut().unwrap()["antigravity"]["quota_by_model"]
                 ["gemini-exact-medium"] = json!({"remaining_fraction":1.0});
+            key.upstream_metadata.as_mut().unwrap()["antigravity"]["quota_groups"][0]["buckets"] = json!([
+                {"bucket_id":"opaque-short", "window":"5h", "remaining_fraction":1.0},
+                {"bucket_id":"opaque-week", "window":"weekly", "is_included":true, "remaining_fraction":1.0}
+            ]);
+            assert!(!provider_pool_key_model_quota_hard_blocked(
+                &key,
+                "antigravity",
+                "gemini-exact-medium"
+            ));
             key.upstream_metadata.as_mut().unwrap()["antigravity"]["quota_groups"] = json!([]);
             assert_eq!(
                 provider_pool_key_model_quota_exhausted(&key, "antigravity", "gemini-exact-medium"),

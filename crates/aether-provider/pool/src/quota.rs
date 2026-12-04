@@ -130,6 +130,18 @@ pub fn provider_pool_key_model_quota_hard_blocked(
     })
 }
 
+/// 当前账号发现并启用的上游 ID。缺失映射返回 `None`；权威空映射返回空迭代器。
+/// 发布前还须按服务路径对同一账号和解析后的模型检查权限和额度。
+pub fn antigravity_discovered_model_ids(
+    key: &StoredProviderCatalogKey,
+) -> Option<impl Iterator<Item = &str>> {
+    let models = provider_pool_authoritative_antigravity_model_map(key)?;
+    Some(models.iter().filter_map(|(name, entry)| {
+        let name = name.trim();
+        (!name.is_empty() && !provider_pool_model_entry_disabled(entry)).then_some(name)
+    }))
+}
+
 /// 判断 Antigravity Key 的已发现模型是否包含指定上游模型。
 ///
 /// 该判断只补充账号级模型发现事实，不替代 scheduler 现有的 allowlist 与映射规则。
@@ -146,25 +158,21 @@ pub fn provider_pool_key_supports_discovered_model(
     if !provider_type.trim().eq_ignore_ascii_case("antigravity") {
         return true;
     }
-    let Some(bucket) = key
-        .upstream_metadata
-        .as_ref()
-        .and_then(Value::as_object)
-        .and_then(|metadata| metadata.get("antigravity"))
-        .and_then(Value::as_object)
-    else {
-        return true;
-    };
-    let Some(models) = provider_pool_authoritative_model_maps(bucket, true).next() else {
-        return true;
-    };
-    let requested = provider_model_name.trim();
-    models.iter().any(|(model_name, entry)| {
-        let model_name = model_name.trim();
-        !model_name.is_empty()
-            && model_name.eq_ignore_ascii_case(requested)
-            && !provider_pool_model_entry_disabled(entry)
+    antigravity_discovered_model_ids(key).is_none_or(|mut ids| {
+        let requested = provider_model_name.trim();
+        ids.any(|id| id.eq_ignore_ascii_case(requested))
     })
+}
+
+fn provider_pool_authoritative_antigravity_model_map(
+    key: &StoredProviderCatalogKey,
+) -> Option<&Map<String, Value>> {
+    let bucket = key
+        .upstream_metadata
+        .as_ref()?
+        .get("antigravity")?
+        .as_object()?;
+    provider_pool_authoritative_model_maps(bucket, true).next()
 }
 
 fn provider_pool_model_entry_disabled(entry: &Value) -> bool {
@@ -224,12 +232,8 @@ fn provider_pool_resolve_thinking_model<'a>(
     if !provider_type.trim().eq_ignore_ascii_case("antigravity") {
         return Some(selected_provider_model);
     }
-    let Some(bucket) = provider_pool_metadata_bucket(key.upstream_metadata.as_ref(), provider_type)
-    else {
-        return Some(selected_provider_model);
-    };
     // 缺失或格式不正确的映射保留发现前的既有行为。
-    let Some(models) = provider_pool_authoritative_model_maps(bucket, true).next() else {
+    let Some(models) = provider_pool_authoritative_antigravity_model_map(key) else {
         return Some(selected_provider_model);
     };
 
