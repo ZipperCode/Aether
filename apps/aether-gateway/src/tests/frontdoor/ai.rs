@@ -3572,6 +3572,250 @@ async fn gateway_handles_public_gemini_models_without_hitting_fallback_probe() {
     fallback_probe_handle.abort();
 }
 
+#[test]
+fn gateway_antigravity_catalog_scopes_models_preference_and_quota_to_the_caller() {
+    super::run_frontdoor_async_test("antigravity-catalog", async {
+        use aether_data::repository::routing_profiles::InMemoryRoutingGroupRepository;
+        use aether_data_contracts::repository::routing_profiles::{
+            RoutingGroupBindingSubject, StoredRoutingGroup, StoredRoutingGroupBinding,
+        };
+
+        const FORMAT: &str = "gemini:generate_content";
+        const PROVIDER: &str = "provider-antigravity";
+        const LOW: &str = "gemini-4-argon-low";
+        const MEDIUM: &str = "gemini-4-argon-medium";
+        let mut provider = sample_provider(PROVIDER, "antigravity", 10);
+        provider.provider_type = "antigravity".into();
+        provider.config = Some(json!({"pool_advanced": {}}));
+        let endpoint = sample_endpoint(
+            "endpoint-provider-antigravity",
+            PROVIDER,
+            FORMAT,
+            "http://127.0.0.1:1",
+        );
+        let now = chrono::Utc::now().timestamp();
+        let mut rows = Vec::new();
+        let mut keys = Vec::new();
+        for (account, selected, discovered) in [
+            (
+                "low",
+                "gemini-4-argon",
+                json!({
+                    (LOW): {},
+                    "gemini-4-argon-high": {"remaining_fraction": 0.0, "reset_time": 4102444800_u64},
+                    "gemini-4-argon-max": {"disabled": true},
+                    "gemini-unroutable": {}
+                }),
+            ),
+            ("medium", "gemini-4-argon", json!({(MEDIUM): {}})),
+            (
+                "runtime-blocked",
+                "gemini-runtime-blocked",
+                json!({"gemini-runtime-blocked": {}}),
+            ),
+            (
+                "suspended",
+                "claude-account-blocked",
+                json!({"claude-account-blocked": {}}),
+            ),
+        ] {
+            let mut row =
+                sample_models_candidate_row(PROVIDER, "antigravity", FORMAT, selected, 10);
+            row.provider_type = "antigravity".into();
+            row.endpoint_api_family = Some("gemini".into());
+            row.endpoint_kind = Some("cli".into());
+            row.key_id = account.into();
+            row.key_auth_type = "oauth".into();
+            row.routing_facts.provider_pool_enabled = true;
+            if selected == "gemini-4-argon" {
+                // Serving selects the base model via the global mapping; only an exact,
+                // discovered effort variant on the same account can resolve this request.
+                row.global_model_mappings = Some(vec!["gemini-4-argon-.*".into()]);
+            }
+            let mut key = sample_key(account, PROVIDER, FORMAT, "upstream-test-token");
+            key.auth_type = "oauth".into();
+            let mut evidence = json!({"updated_at": now, "quota_by_model": discovered});
+            match account {
+                "medium" => {
+                    evidence["quota_groups_updated_at"] = json!(now);
+                    evidence["quota_groups"] = json!([{
+                        "group_id": "argon", "quota_group": "id:argon", "display_name": "Argon",
+                        "buckets": [{"bucket_id": "argon-weekly", "window": "weekly",
+                            "remaining_fraction": 0.35, "is_included": true,
+                            "reset_time": "2100-01-01T00:00:00Z"}]
+                    }]);
+                }
+                "runtime-blocked" => {
+                    key.status_snapshot = Some(json!({
+                        "scheduling": {"blocked": true, "code": "quota_exhausted"}
+                    }))
+                }
+                "suspended" => {
+                    key.oauth_invalid_reason = Some("[ACCOUNT_BLOCK] Account is suspended".into())
+                }
+                _ => {}
+            }
+            key.upstream_metadata = Some(json!({"antigravity": evidence}));
+            rows.push(row);
+            keys.push(key);
+        }
+        let auth = Arc::new(InMemoryAuthApiKeySnapshotRepository::seed(
+            ["all", "low", "medium"].map(|caller| {
+                (
+                    Some(hash_api_key(&format!("sk-ag-{caller}"))),
+                    unrestricted_models_snapshot(
+                        &format!("api-key-{caller}"),
+                        &format!("user-{caller}"),
+                    ),
+                )
+            }),
+        ));
+        let groups = Arc::new(InMemoryRoutingGroupRepository::seed(
+            ["all", "low", "medium"].map(|id| StoredRoutingGroup {
+                id: id.into(),
+                name: id.into(),
+                description: None,
+                enabled: true,
+                is_system_default: id == "all",
+                sort_order: 0,
+                config_json: if id == "all" {
+                    json!({})
+                } else {
+                    json!({"model_policies": [{"model": "*", "allowed_keys": [id]}]})
+                },
+                version: 1,
+                created_at: 1,
+                updated_at: 1,
+                published_at: Some(1),
+            }),
+            ["low", "medium"].map(|id| StoredRoutingGroupBinding {
+                id: format!("binding-{id}"),
+                group_id: id.into(),
+                subject_type: RoutingGroupBindingSubject::ApiKey,
+                subject_id: format!("api-key-{id}"),
+                is_default: true,
+                allow_explicit_select: false,
+                created_at: 1,
+                updated_at: 1,
+            }),
+            [],
+        ));
+        let data = GatewayDataState::with_minimal_candidate_selection_and_auth_for_tests(
+            candidate_repository(rows),
+            auth,
+        )
+        .attach_provider_catalog_repository_for_tests(Arc::new(
+            InMemoryProviderCatalogReadRepository::seed(vec![provider], vec![endpoint], keys),
+        ))
+        .with_routing_group_repository_for_tests(groups)
+        .with_encryption_key_for_tests(DEVELOPMENT_ENCRYPTION_KEY);
+        let gateway =
+            build_router_with_state(AppState::new().unwrap().with_data_state_for_tests(data));
+        let (url, gateway_handle) = start_server(gateway).await;
+        let client = reqwest::Client::new();
+        let post = |method: &str, caller: &str| {
+            client
+                .post(format!("{url}/v1internal:{method}"))
+                .header("x-api-key", format!("sk-ag-{caller}"))
+                .header("user-agent", "antigravity/cli/1.0.2 linux/arm64")
+                .json(&json!({"project": "aether-antigravity-local"}))
+                .send()
+        };
+
+        for (caller, expected) in [
+            ("all", &[LOW, MEDIUM][..]),
+            ("medium", &[MEDIUM][..]),
+            ("low", &[LOW][..]),
+        ] {
+            let response = post("fetchAvailableModels", caller).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{caller}");
+            let catalog: serde_json::Value = response.json().await.unwrap();
+            let models = catalog["models"].as_object().unwrap();
+            assert_eq!(models.len(), expected.len(), "{caller}: {catalog}");
+            for id in expected {
+                assert!(
+                    models.contains_key(*id),
+                    "{caller}: missing {id} in {catalog}"
+                );
+            }
+            assert_eq!(
+                catalog["agentModelSorts"][0]["groups"][0]["modelIds"],
+                json!(expected)
+            );
+            assert_eq!(catalog["defaultAgentModelId"], expected[0]);
+            for field in [
+                "audioTranscriptionModelIds",
+                "commandModelIds",
+                "commitMessageModelIds",
+                "imageGenerationModelIds",
+                "mqueryModelIds",
+                "tabModelIds",
+                "webSearchModelIds",
+            ] {
+                assert_eq!(
+                    catalog[field],
+                    json!([]),
+                    "no {field} evidence for {caller}"
+                );
+            }
+            assert_eq!(catalog["deprecatedModelIds"], json!({}));
+            assert!(catalog["tieredModelIds"]
+                .as_object()
+                .unwrap()
+                .values()
+                .all(|ids| ids == &json!([])));
+            let response = post("fetchUserInfo", caller).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let info: serde_json::Value = response.json().await.unwrap();
+            assert_eq!(
+                info["userSettings"]["preferredModelId"],
+                catalog["defaultAgentModelId"]
+            );
+
+            let response = post("retrieveUserQuotaSummary", caller).await.unwrap();
+            if caller == "medium" {
+                assert_eq!(response.status(), StatusCode::OK);
+                let summary: serde_json::Value = response.json().await.unwrap();
+                let groups = summary["groups"].as_array().unwrap();
+                assert_eq!(groups.len(), 1);
+                assert_eq!(groups[0]["groupId"], "argon");
+                assert_eq!(groups[0]["displayName"], "Argon");
+                let buckets = groups[0]["buckets"].as_array().unwrap();
+                assert_eq!(buckets.len(), 1);
+                assert_eq!(buckets[0]["bucketId"], "argon-weekly");
+                assert_eq!(buckets[0]["remainingFraction"], json!(0.35));
+                assert_eq!(buckets[0]["window"], "weekly");
+                assert_eq!(buckets[0]["resetTime"], "2100-01-01T00:00:00Z");
+            } else {
+                // Multiple eligible accounts (all), or no grouped snapshot (low).
+                assert_eq!(
+                    response.status(),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "{caller}"
+                );
+                let body: serde_json::Value = response.json().await.unwrap();
+                assert!(body.get("groups").is_none());
+            }
+        }
+        for method in [
+            "fetchAvailableModels",
+            "fetchUserInfo",
+            "retrieveUserQuotaSummary",
+        ] {
+            let response = post(method, "unknown").await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{method}");
+            let body = response.text().await.unwrap();
+            for private_value in [LOW, MEDIUM, "argon-weekly"] {
+                assert!(
+                    !body.contains(private_value),
+                    "{method} disclosed {private_value}"
+                );
+            }
+        }
+        gateway_handle.abort();
+    });
+}
+
 #[tokio::test]
 async fn gateway_handles_antigravity_v1internal_control_plane_without_proxying() {
     let fallback_probe_hits = Arc::new(Mutex::new(0usize));
@@ -3600,18 +3844,6 @@ async fn gateway_handles_antigravity_v1internal_control_plane_without_proxying()
         (
             "/v1internal:loadCodeAssist",
             json!({"metadata": {"ideType": "ANTIGRAVITY_CLI"}}),
-        ),
-        (
-            "/v1internal:fetchAvailableModels",
-            json!({"project": "aether-antigravity-local"}),
-        ),
-        (
-            "/v1internal:retrieveUserQuotaSummary",
-            json!({"project": "aether-antigravity-local"}),
-        ),
-        (
-            "/v1internal:fetchUserInfo",
-            json!({"project": "aether-antigravity-local"}),
         ),
         (
             "/v1internal:fetchAdminControls",
@@ -3674,112 +3906,6 @@ async fn gateway_handles_antigravity_v1internal_control_plane_without_proxying()
                     payload["upgradeSubscriptionUri"],
                     "https://codeassist.google.com/upgrade"
                 );
-            }
-            "/v1internal:fetchAvailableModels" => {
-                assert_eq!(payload["defaultAgentModelId"], "gemini-3.5-flash-low");
-                assert_eq!(
-                    payload["tieredModelIds"]["flash"],
-                    json!(["gemini-3-flash-agent"])
-                );
-                assert_eq!(
-                    payload["tieredModelIds"]["pro"],
-                    json!(["gemini-3.1-pro-low"])
-                );
-                assert_eq!(
-                    payload["models"]["gemini-3-flash-agent"]["displayName"],
-                    "Gemini 3.5 Flash (High)"
-                );
-                assert_eq!(
-                    payload["models"]["gemini-3.5-flash-low"]["displayName"],
-                    "Gemini 3.5 Flash (Medium)"
-                );
-                assert_eq!(
-                    payload["models"]["gemini-3.5-flash-extra-low"]["displayName"],
-                    "Gemini 3.5 Flash (Low)"
-                );
-                assert_eq!(
-                    payload["models"]["gemini-pro-agent"]["displayName"],
-                    "Gemini 3.1 Pro (High)"
-                );
-                assert_eq!(
-                    payload["models"]["claude-opus-4-6-thinking"]["displayName"],
-                    "Claude Opus 4.6 (Thinking)"
-                );
-                assert_eq!(
-                    payload["models"]["gpt-oss-120b-medium"]["displayName"],
-                    "GPT-OSS 120B (Medium)"
-                );
-                assert_eq!(
-                    payload["models"]["gemini-pro-agent"]["model"],
-                    "MODEL_PLACEHOLDER_M16"
-                );
-                assert_eq!(
-                    payload["models"]["gemini-3.1-pro-high"]["model"],
-                    "MODEL_PLACEHOLDER_M37"
-                );
-                assert_eq!(
-                    payload["models"]["gemini-3.5-flash-extra-low"]["model"],
-                    "MODEL_PLACEHOLDER_M187"
-                );
-                assert_eq!(
-                    payload["models"]["claude-sonnet-4-6"]["apiProvider"],
-                    "API_PROVIDER_ANTHROPIC_VERTEX"
-                );
-                assert_eq!(
-                    payload["models"]["gpt-oss-120b-medium"]["apiProvider"],
-                    "API_PROVIDER_OPENAI_VERTEX"
-                );
-                assert_eq!(
-                    payload["models"]["gemini-3.5-flash-low"]["apiProvider"],
-                    "API_PROVIDER_GOOGLE_GEMINI"
-                );
-                assert_eq!(
-                    payload["models"]["gemini-2.5-flash-lite"]["model"],
-                    "MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE"
-                );
-                assert_eq!(
-                    payload["agentModelSorts"][0]["groups"][0]["modelIds"],
-                    json!([
-                        "gemini-3.5-flash-low",
-                        "gemini-3-flash-agent",
-                        "gemini-3.5-flash-extra-low",
-                        "gemini-3.1-pro-low",
-                        "gemini-pro-agent",
-                        "claude-sonnet-4-6",
-                        "claude-opus-4-6-thinking",
-                        "gpt-oss-120b-medium"
-                    ])
-                );
-                assert_eq!(
-                    payload["deprecatedModelIds"]["gemini-3.1-pro-high"]["newModelId"],
-                    "gemini-pro-agent"
-                );
-                assert_eq!(payload["commandModelIds"], json!(["gemini-3-flash"]));
-                assert_eq!(
-                    payload["imageGenerationModelIds"],
-                    json!(["gemini-3.1-flash-image"])
-                );
-                assert_eq!(payload["tabModelIds"], json!(["chat_20706", "chat_23310"]));
-                assert_eq!(payload["mqueryModelIds"], json!(["gemini-3.1-flash-lite"]));
-                assert_eq!(
-                    payload["webSearchModelIds"],
-                    json!(["gemini-3.1-flash-lite"])
-                );
-                assert_eq!(
-                    payload["commitMessageModelIds"],
-                    json!(["gemini-3.1-flash-lite"])
-                );
-            }
-            "/v1internal:fetchUserInfo" => {
-                assert_eq!(payload["regionCode"], "US");
-                assert_eq!(
-                    payload["userSettings"]["preferredModelId"],
-                    "gemini-3.5-flash-low"
-                );
-            }
-            "/v1internal:retrieveUserQuotaSummary" => {
-                assert_eq!(payload["description"], "");
-                assert_eq!(payload["groups"], json!([]));
             }
             "/v1internal:fetchAdminControls" => {
                 assert_eq!(payload, json!({}));

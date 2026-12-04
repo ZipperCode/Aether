@@ -2027,6 +2027,7 @@ async fn proxy_request_inner(
     let local_ai_public_started_at = Instant::now();
     let local_ai_public_response = super::public::maybe_build_local_ai_public_response(
         &state,
+        &parts,
         &request_context,
         buffered_body.as_ref(),
     )
