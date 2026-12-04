@@ -7366,15 +7366,15 @@ async fn execute_stream_from_frame_stream_with_retry_scope(
             )
             .await;
         }
-        let tos_pool_paused = crate::orchestration::antigravity_pool_pause_stops_failover(
+        let tos_denied = crate::orchestration::antigravity_pool_pause_stops_failover(
             state,
             &plan,
             status_code,
             error_response_text.as_deref(),
         )
         .await;
-        let failover_decision = if tos_pool_paused {
-            LocalFailoverDecision::RetryNextCandidate
+        let failover_decision = if tos_denied {
+            LocalFailoverDecision::StopLocalFailover
         } else {
             failover_analysis.decision
         };
@@ -7401,14 +7401,14 @@ async fn execute_stream_from_frame_stream_with_retry_scope(
                 status_code,
             );
             if let Some(retry_scope) = retry_scope_out.as_deref_mut() {
-                *retry_scope = if tos_pool_paused || (crate::execution_runtime::antigravity_signature::is_antigravity_signature_plan(&plan, report_context.as_ref())
-                    && provider_body_json.as_ref().is_some_and(|body| aether_provider_transport::antigravity::classify_antigravity_thought_signature_rejection(status_code, body).is_some())) {
+                *retry_scope = if crate::execution_runtime::antigravity_signature::is_antigravity_signature_plan(&plan, report_context.as_ref())
+                    && provider_body_json.as_ref().is_some_and(|body| aether_provider_transport::antigravity::classify_antigravity_thought_signature_rejection(status_code, body).is_some()) {
                     AiAttemptRetryScope::Provider
                 } else {
                     ai_attempt_retry_scope_from_failure_disposition(failure_disposition)
                 };
             }
-            if tos_pool_paused || failure_disposition.preserve_upstream_error {
+            if failure_disposition.preserve_upstream_error {
                 if let Some(retry_fallback) = retry_fallback_out.as_deref_mut() {
                     let mut fallback_headers = headers.clone();
                     apply_endpoint_response_header_rules(

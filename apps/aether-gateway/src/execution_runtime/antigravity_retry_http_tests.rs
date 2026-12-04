@@ -472,17 +472,18 @@ async fn committed_output_zero_budget_and_auth_status_skip_before_waiting() {
 }
 
 #[test]
-fn antigravity_risk_terminals_preserve_upstream_error_across_candidates() {
+fn antigravity_risk_terminals_preserve_upstream_error_across_candidates_sync_and_stream() {
     run_http_test(async {
         for (stream, status, rpc_status, details) in [
             (false, 403, "PERMISSION_DENIED", json!([{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION"}])),
+            (true, 403, "PERMISSION_DENIED", json!([{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION"}])),
             (false, 409, "ABORTED", json!([])),
             (true, 409, "ABORTED", json!([])),
             (false, 429, "RESOURCE_EXHAUSTED", json!([])),
             (true, 429, "RESOURCE_EXHAUSTED", json!([{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"0s"},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"POLICY_VIOLATION"}])),
         ] {
             let body = json!({"error":{"code":status,"status":rpc_status,"message":"upstream risk detail","details":details}});
-            let server = signature_server_with_rejection(stream, vec![status, 200], body).await;
+            let server = signature_server_with_rejection(stream, vec![status, 200], body.clone()).await;
             let mut plans = make_plans(stream, &server.url, 2);
             normalize_request_identity(&mut plans);
             let state = test_state(&plans, true, 2000);
@@ -490,7 +491,7 @@ fn antigravity_risk_terminals_preserve_upstream_error_across_candidates() {
             let LocalExecutionRequestOutcome::Responded(response) = outcome else { panic!("expected upstream {status}") };
             assert_eq!(response.status().as_u16(), status);
             let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
-            assert!(std::str::from_utf8(&bytes).unwrap().contains("upstream risk detail"));
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), body);
             assert_eq!(server.requests.lock().unwrap().len(), 1);
         }
     });
