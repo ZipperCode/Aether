@@ -105,6 +105,7 @@ use crate::{usage::GatewaySyncReportRequest, AppState, GatewayError};
 
 #[path = "execution/gemini_image_batch.rs"]
 mod gemini_image_batch;
+pub(in crate::execution_runtime) use gemini_image_batch::execute_gemini_image_batch_stream;
 #[path = "execution/policy.rs"]
 mod policy;
 #[path = "execution/response.rs"]
@@ -400,6 +401,11 @@ async fn record_sync_attempt_forced_terminal_state(
     }
 
     let mut usage_data = build_usage_event_data_seed(&plan, report_context.as_ref());
+    if let Some(measured) = report_context.as_ref().and_then(|ctx| ctx.get("completed_gemini_image_usage")) {
+        usage_data.input_tokens = measured["promptTokenCount"].as_u64();
+        usage_data.output_tokens = measured["candidatesTokenCount"].as_u64();
+        usage_data.total_tokens = measured["totalTokenCount"].as_u64();
+    }
     usage_data.status_code = Some(status_code);
     usage_data.error_message = Some(error_message.clone());
     usage_data.error_category = Some(
@@ -1993,6 +1999,7 @@ fn build_openai_image_sync_json_heartbeat_response(
                 Some(progress_snapshot),
                 None,
                 None,
+                None,
             )
             .await,
         )
@@ -2199,6 +2206,7 @@ pub(crate) async fn execute_execution_runtime_sync(
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -2228,6 +2236,7 @@ pub(crate) async fn execute_execution_runtime_sync_with_retry_scope(
         report_context,
         true,
         None,
+        None,
         Some(&mut retry_scope),
         Some(&mut fallback_response),
     )
@@ -2255,6 +2264,7 @@ async fn execute_execution_runtime_sync_impl(
     mut report_context: Option<serde_json::Value>,
     allow_json_heartbeat: bool,
     progress_snapshot: Option<Arc<Mutex<OpenAiImageSyncProgressSnapshot>>>,
+    mut image_delivery: Option<&mut gemini_image_batch::ImageDelivery>,
     mut retry_scope_out: Option<&mut AiAttemptRetryScope>,
     mut retry_fallback_out: Option<&mut Option<Response<Body>>>,
 ) -> Result<Option<Response<Body>>, GatewayError> {
@@ -2896,24 +2906,42 @@ async fn execute_execution_runtime_sync_impl(
                 if response.get("error").is_some_and(|error| !error.is_null()) {
                     result.status_code = resolve_local_sync_error_status_code(result.status_code, &response);
                 } else {
-                    match batch.accept(&mut response, body_bytes.len()) {
-                        Ok(false) => {
-                            context["dimensions"]["image_count"] = json!(batch.candidates.len());
-                            context["dimensions"]["request_count"] = json!(batch.candidates.len());
-                            if let Some(id) = plan.body.json_body.as_mut().and_then(|body| body.get_mut("requestId")) {
-                                *id = json!(format!("{}-{}", trace_id, batch.candidates.len() + 1));
+                    match batch.accept(&mut response, body_bytes.len(), image_delivery.as_deref()) {
+                        Ok(event) => {
+                            let completed = batch.candidates.len();
+                            context["dimensions"]["image_count"] = json!(completed);
+                            context["dimensions"]["request_count"] = json!(completed);
+                            if let Some(guard_context) = terminal_guard.report_context.as_mut() {
+                                guard_context["dimensions"] = context["dimensions"].clone();
+                                guard_context["completed_gemini_image_usage"] = Value::Object(batch.usage.clone());
                             }
-                            result = crate::execution_runtime::execute_execution_runtime_sync_plan_with_report_context(
-                                state, Some(trace_id), &plan, Some(context),
-                            ).await?;
-                            if let Some(observation) = &result.response_observation {
-                                provider_response_observation = observation.clone();
+                            if let (Some(event), Some(delivery)) = (event, image_delivery.as_deref_mut()) {
+                                delivery.publish(event, completed == batch.requested).await?;
                             }
-                            continue;
-                        }
-                        Ok(true) => {
-                            context["dimensions"]["image_count"] = context["image_request"]["n"].clone();
-                            context["dimensions"]["request_count"] = context["image_request"]["n"].clone();
+                            if completed == batch.requested {
+                                batch.finish(&mut response);
+                            } else {
+                                if let Some(id) = plan.body.json_body.as_mut().and_then(|body| body.get_mut("requestId")) {
+                                    *id = json!(format!("{}-{}", trace_id, completed + 1));
+                                }
+                                result = match crate::execution_runtime::execute_execution_runtime_sync_plan_with_report_context(
+                                    state, Some(trace_id), &plan, Some(context),
+                                ).await {
+                                    Ok(result) => result,
+                                    Err(error) => ExecutionResult {
+                                        request_id: plan.request_id.clone(), candidate_id: plan.candidate_id.clone(),
+                                        status_code: 502, headers: BTreeMap::new(), response_observation: None,
+                                        telemetry: None, error: None,
+                                        body: Some(aether_contracts::ResponseBody { body_bytes_b64: None,
+                                            json_body: Some(json!({"error": {"code":502,"message":error.into_message()}})),
+                                        }),
+                                    },
+                                };
+                                if let Some(observation) = &result.response_observation {
+                                    provider_response_observation = observation.clone();
+                                }
+                                continue;
+                            }
                         }
                         Err(invalid) => {
                             result.status_code = invalid_gemini_provider_success_status(&invalid).as_u16();
@@ -2930,10 +2958,11 @@ async fn execute_execution_runtime_sync_impl(
         }
         // 在任何 HTTP 200 私有错误转换前识别真实 400；中间拒绝不进入终态效果分支。
         signature_rejected = signature_recovery.recognizes(result.status_code, body_json.as_ref());
-        let signature_retry = signature_recovery.prepare_retry(
+        let already_generated = image_batch.as_ref().is_some_and(|batch| !batch.candidates.is_empty());
+        let signature_retry = if already_generated { Ok(false) } else { signature_recovery.prepare_retry(
             &mut plan, &mut report_context, result.status_code, body_json.as_ref(),
             Some(&provider_response_observation),
-        );
+        ) };
         signature_recovery.apply_to_context(&mut report_context);
         if signature_rejected {
             signature_recovery.record_diagnostic(state, &plan, report_context.as_ref()).await;
@@ -3057,6 +3086,7 @@ async fn execute_execution_runtime_sync_impl(
 
         if result.status_code >= 400
             && !oauth_retry_attempted
+            && !already_generated
             && refresh_oauth_plan_auth_for_retry(
                 state,
                 &mut plan,
@@ -3128,7 +3158,7 @@ async fn execute_execution_runtime_sync_impl(
         }
 
         // 短等待只消费现有 Candidate 预算；不得先写 429 冷却再绕过调度器重发。
-        if !image_batch.as_ref().is_some_and(|batch| !batch.candidates.is_empty())
+        if !already_generated
             && retry_scope_out.is_some() && crate::execution_runtime::antigravity_retry::wait_for_short_retry(
             state,
             &plan,
@@ -3229,6 +3259,7 @@ async fn execute_execution_runtime_sync_impl(
             );
     }
     let endpoint_capability_mismatch = result.status_code >= 400
+        && !image_batch.as_ref().is_some_and(|batch| !batch.candidates.is_empty())
         && is_endpoint_capability_runtime_miss(&headers, NO_LOCAL_SYNC_PLANS_REASON);
     let result_transport_error = result
         .error

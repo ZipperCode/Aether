@@ -320,13 +320,25 @@ fn gateway_converts_openai_image_sync_to_gemini_image_provider() {
         "gateway_converts_openai_image_sync_to_gemini_image_provider",
         || async {
             for antigravity in [false, true] {
-                gateway_converts_openai_image_sync_to_gemini_image_provider_impl(antigravity).await;
+                for force_upstream_sse in [false, true] {
+                    gateway_converts_openai_image_sync_to_gemini_image_provider_impl(
+                        antigravity,
+                        force_upstream_sse,
+                    )
+                    .await;
+                }
             }
         },
     );
 }
 
-async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(antigravity: bool) {
+async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(
+    antigravity: bool,
+    force_upstream_sse: bool,
+) {
+    const RED_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+    const BLUE_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC";
+
     #[derive(Debug, Clone)]
     struct SeenExecutionRuntimeSyncRequest {
         trace_id: String,
@@ -485,15 +497,15 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(antigr
         .expect("key transport should build")
     }
 
-    let seen_execution_runtime = Arc::new(Mutex::new(None::<SeenExecutionRuntimeSyncRequest>));
+    let seen_execution_runtime = Arc::new(Mutex::new(Vec::<SeenExecutionRuntimeSyncRequest>::new()));
     let seen_execution_runtime_clone = Arc::clone(&seen_execution_runtime);
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let seen_calls = Arc::clone(&calls);
+    let first_image_received = Arc::new(tokio::sync::Notify::new());
+    let release_second_failure = Arc::clone(&first_image_received);
     let execution_runtime = Router::new().route(
         "/v1/execute/sync",
         any(move |request: Request| {
             let seen_execution_runtime_inner = Arc::clone(&seen_execution_runtime_clone);
-            let seen_calls = Arc::clone(&seen_calls);
+            let release_second_failure = Arc::clone(&release_second_failure);
             async move {
                 let (parts, body) = request.into_parts();
                 let raw_body = to_bytes(body, usize::MAX).await.expect("body should read");
@@ -502,7 +514,7 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(antigr
                 if payload["url"].as_str().is_some_and(|url| url.ends_with("/v1internal:loadCodeAssist")) {
                     return Json(json!({"request_id": payload["request_id"], "status_code": 200, "headers": {"content-type":"application/json"}, "body": {"json_body": {"cloudaicompanionProject":"image-project"}}}));
                 }
-                let call = seen_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let trace_id = parts.headers[TRACE_ID_HEADER].to_str().unwrap();
                 let body_json = payload
                     .get("body")
                     .and_then(|value| value.get("json_body"))
@@ -520,15 +532,8 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(antigr
                     assert!(payload["headers"]["user-agent"].as_str().unwrap().starts_with("antigravity/hub/2.32.1 "));
                     body_json["request"].clone()
                 } else { body_json };
-                *seen_execution_runtime_inner
-                    .lock()
-                    .expect("mutex should lock") = Some(SeenExecutionRuntimeSyncRequest {
-                    trace_id: parts
-                        .headers
-                        .get(TRACE_ID_HEADER)
-                        .and_then(|value| value.to_str().ok())
-                        .unwrap_or_default()
-                        .to_string(),
+                let seen = SeenExecutionRuntimeSyncRequest {
+                    trace_id: trace_id.to_owned(),
                     url: payload
                         .get("url")
                         .and_then(|value| value.as_str())
@@ -562,7 +567,26 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(antigr
                         })
                         .unwrap_or_default(),
                     image_config: body_json["generationConfig"]["imageConfig"].clone(),
-                });
+                };
+                let returns_sse = seen.url.contains(":streamGenerateContent");
+                let slot = {
+                    let mut requests = seen_execution_runtime_inner.lock().unwrap();
+                    let slot = requests.iter().filter(|r| r.trace_id == trace_id).count();
+                    requests.push(seen);
+                    slot
+                };
+                if slot == 1 && matches!(trace_id, "trace-image-partial" | "trace-image-sse-partial") {
+                    if trace_id == "trace-image-sse-partial" {
+                        // A buffered batch cannot deliver the first completion while slot 2 is pending.
+                        tokio::time::timeout(std::time::Duration::from_secs(3), release_second_failure.notified())
+                            .await.expect("first image must reach the client before the second send finishes");
+                    }
+                    return Json(json!({
+                        "request_id": payload["request_id"], "status_code": 400,
+                        "headers": {"content-type":"application/json"},
+                        "body": {"json_body": {"error": {"code":400, "status":"INVALID_ARGUMENT", "message":"second image rejected by provider"}}}
+                    }));
+                }
                 let mut result = json!({
                     "request_id": payload["request_id"],
                     "status_code": 200,
@@ -582,7 +606,7 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(antigr
                                     "role": "model",
                                     "parts": [
                                         {"text": "revised kite prompt"},
-                                        {"inlineData": {"mimeType": "image/png", "data": "aGVsbG8="}}
+                                        {"inlineData": {"mimeType": "image/png", "data": if slot == 0 { RED_PNG } else { BLUE_PNG }}}
                                     ]
                                 },
                                 "finishReason": "STOP"
@@ -596,15 +620,12 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(antigr
                 if antigravity {
                     let response = result["body"]["json_body"].take();
                     result["body"]["json_body"] = json!({"response": response, "traceId":"upstream-image"});
-                    if call == 2 {
-                        let event = result["body"]["json_body"].take();
-                        result["body"] = json!({"body_bytes_b64":base64::engine::general_purpose::STANDARD.encode(format!("data: {event}\n\n"))});
-                        result["headers"]["content-type"] = json!("text/event-stream");
-                    }
                 }
-                if parts.headers.get(TRACE_ID_HEADER).and_then(|v| v.to_str().ok()) == Some("trace-image-partial") && call == 5 {
-                    result["status_code"] = json!(400);
-                    result["body"]["json_body"] = json!({"error":{"code":400,"status":"INVALID_ARGUMENT","message":"second image rejected by provider"}});
+                // Preserve the original Antigravity mixed JSON/SSE success, even on generateContent.
+                if returns_sse || (antigravity && trace_id == "trace-openai-image-to-gemini-123" && slot == 1) {
+                    let event = result["body"]["json_body"].take();
+                    result["body"] = json!({"body_bytes_b64":base64::engine::general_purpose::STANDARD.encode(format!("data: {event}\n\n"))});
+                    result["headers"]["content-type"] = json!("text/event-stream");
                 }
                 Json(result)
             }
@@ -623,6 +644,9 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(antigr
     let mut provider = sample_provider_catalog_provider();
     let mut endpoint = sample_provider_catalog_endpoint();
     let mut key = sample_provider_catalog_key();
+    if force_upstream_sse {
+        endpoint.config = Some(json!({"upstream_stream_policy": "force_stream"}));
+    }
     if antigravity {
         row.provider_type = "antigravity".into();
         row.key_auth_type = "oauth".into();
@@ -676,6 +700,7 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(antigr
         .expect("request should succeed");
 
     let response_status = response.status();
+    assert_eq!(response.headers()[http::header::CONTENT_TYPE], "application/json");
     let response_body = response.text().await.expect("body should read");
     if response_status != StatusCode::OK {
         use aether_data_contracts::repository::candidates::RequestCandidateReadRepository;
@@ -687,13 +712,13 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(antigr
     }
     let response_json: serde_json::Value =
         serde_json::from_str(&response_body).expect("body should parse");
-    assert_eq!(response_json["data"][0]["b64_json"], "aGVsbG8=");
+    assert_eq!(response_json["data"][0]["b64_json"], RED_PNG);
+    assert_eq!(response_json["data"][1]["b64_json"], BLUE_PNG);
     assert_eq!(
         response_json["data"][0]["revised_prompt"],
         "revised kite prompt"
     );
     assert_eq!(response_json["model"], "gemini-2.5-flash-image-upstream");
-    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     assert_eq!(response_json["data"].as_array().unwrap().len(), 2);
     assert_eq!(response_json["usage"]["input_tokens"], 22);
     assert_eq!(response_json["usage"]["output_tokens"], 44);
@@ -714,22 +739,23 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(antigr
     assert_eq!(stored.total_tokens, 66);
     assert_eq!(stored.request_metadata.as_ref().unwrap()["dimensions"]["image_count"], 2);
 
-    let seen_execution_runtime_request = seen_execution_runtime
-        .lock()
-        .expect("mutex should lock")
-        .clone()
-        .expect("execution runtime sync should be captured");
+    let seen_execution_runtime_request = {
+        let requests = seen_execution_runtime.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let expected_url = match (antigravity, force_upstream_sse) {
+            (true, false) => "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
+            (true, true) => "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+            (false, false) => "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image-upstream:generateContent",
+            (false, true) => "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image-upstream:streamGenerateContent?alt=sse",
+        };
+        for request in requests.iter() {
+            assert_eq!(request.url, expected_url);
+        }
+        requests[1].clone()
+    };
     assert_eq!(
         seen_execution_runtime_request.trace_id,
         "trace-openai-image-to-gemini-123"
-    );
-    assert_eq!(
-        seen_execution_runtime_request.url,
-        if antigravity {
-            "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent"
-        } else {
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image-upstream:generateContent"
-        }
     );
     assert_eq!(
         seen_execution_runtime_request.auth_header_value,
@@ -746,7 +772,7 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(antigr
         vec!["TEXT".to_string(), "IMAGE".to_string()]
     );
     assert_eq!(seen_execution_runtime_request.image_config, json!({"imageSize":"1K","aspectRatio":"3:2"}));
-    if antigravity {
+    if antigravity && !force_upstream_sse {
         let multipart = concat!("--audio-image-boundary\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngpt-image-2\r\n",
             "--audio-image-boundary\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nDraw a red kite\r\n",
             "--audio-image-boundary\r\nContent-Disposition: form-data; name=\"image\"; filename=\"input.png\"\r\nContent-Type: image/png\r\n\r\nhello\r\n",
@@ -768,7 +794,7 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(antigr
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&body).unwrap()["data"][0]["b64_json"],
-            "aGVsbG8="
+            RED_PNG
         );
         let response = reqwest::Client::new()
             .post(format!("{gateway_url}/v1/images/generations"))
@@ -780,10 +806,62 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(antigr
         let body = response.text().await.unwrap();
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert!(body.contains("second image rejected by provider"), "{body}");
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 5);
+        assert_eq!(seen_execution_runtime.lock().unwrap().len(), 5);
         let stored = terminal_usage("trace-image-partial", "failed").await;
         assert_eq!(stored.total_tokens, 33);
         assert_eq!(stored.request_metadata.as_ref().unwrap()["dimensions"]["image_count"], 1);
+    }
+
+    if !force_upstream_sse {
+        for (trace_id, n) in [("trace-image-sse-success", 2), ("trace-image-sse-partial", 3)] {
+            let failing = n == 3;
+            let mut response = reqwest::Client::new()
+                .post(format!("{gateway_url}/v1/images/generations"))
+                .bearer_auth(client_api_key)
+                .header(TRACE_ID_HEADER, trace_id)
+                .json(&json!({"model":"gpt-image-2", "prompt":"Draw a red kite", "stream":true, "n":n, "response_format":"b64_json"}))
+                .send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[http::header::CONTENT_TYPE], "text/event-stream");
+            let mut bytes = Vec::new();
+            let mut released = false;
+            while let Some(chunk) = response.chunk().await.unwrap() {
+                bytes.extend_from_slice(&chunk);
+                if failing && !released && bytes.windows(RED_PNG.len()).any(|w| w == RED_PNG.as_bytes()) {
+                    first_image_received.notify_one();
+                    released = true;
+                }
+            }
+            let body = String::from_utf8(bytes).unwrap().replace("\r\n", "\n");
+            let mut events = Vec::new();
+            for block in body.split("\n\n") {
+                let Some(data) = block.lines().find_map(|l| l.strip_prefix("data:")) else { continue };
+                if data.trim() == "[DONE]" {
+                    assert!(!failing, "failed batch signaled success: {body}");
+                    continue;
+                }
+                let event: serde_json::Value = serde_json::from_str(data.trim()).unwrap();
+                let name = block.lines().find_map(|l| l.strip_prefix("event:")).unwrap().trim();
+                assert_eq!(event["type"], name);
+                events.push(event);
+            }
+            assert_eq!(events.len(), 2, "{body}");
+            for (slot, event) in events.iter().enumerate() {
+                if failing && slot == 1 {
+                    assert_eq!(event["type"], "image_generation.failed");
+                    assert!(event["error"]["message"].as_str().unwrap().contains("second image rejected by provider"), "{event}");
+                } else {
+                    assert_eq!(event["type"], "image_generation.completed");
+                    assert_eq!(event["partial_image_index"], slot);
+                    assert_eq!(event["b64_json"], if slot == 0 { RED_PNG } else { BLUE_PNG });
+                    assert_eq!(event["usage"]["total_tokens"], 33);
+                }
+            }
+            let stored = terminal_usage(trace_id, if failing { "failed" } else { "completed" }).await;
+            assert_eq!(stored.total_tokens, if failing { 33 } else { 66 });
+            assert_eq!(stored.request_metadata.as_ref().unwrap()["dimensions"]["image_count"], if failing { 1 } else { 2 });
+            assert_eq!(seen_execution_runtime.lock().unwrap().iter().filter(|r| r.trace_id == trace_id).count(), 2);
+        }
     }
 
     gateway_handle.abort();

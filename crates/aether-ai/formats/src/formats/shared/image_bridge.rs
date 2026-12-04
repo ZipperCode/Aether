@@ -913,6 +913,17 @@ pub fn is_gemini_inline_image_part(value: &Value) -> bool {
     extract_gemini_inline_image(value).is_some()
 }
 
+/// Emit the single accepted slot, using the Images wire index (not a Responses output index).
+pub fn gemini_batch_image_event(candidate: &Value, usage: Option<&Value>, index: usize, edit: bool) -> Option<Vec<u8>> {
+    let part = candidate.pointer("/content/parts")?.as_array()?.last()?;
+    let (_, image) = extract_gemini_inline_image(part)?;
+    let name = if edit { "image_edit.completed" } else { "image_generation.completed" };
+    crate::formats::shared::sse::encode_json_sse(Some(name), &json!({
+        "type": name, "b64_json": image, "partial_image_index": index,
+        "usage": gemini_usage_to_openai_image_usage(usage),
+    })).ok()
+}
+
 fn text_non_empty(value: &str) -> Option<String> {
     let value = value.trim();
     (!value.is_empty()).then(|| value.to_string())

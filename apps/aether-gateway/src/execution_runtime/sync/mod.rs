@@ -1,4 +1,5 @@
 mod execution;
+pub(in crate::execution_runtime) use execution::execute_gemini_image_batch_stream;
 
 pub(crate) use execution::{
     build_openai_image_sync_json_whitespace_heartbeat_stream,
