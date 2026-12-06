@@ -20,10 +20,10 @@ use crate::body_capture::{
 use crate::request_metadata::{
     attach_client_request_body_metadata, attach_provider_actual_service_tier_metadata,
     attach_provider_request_body_metadata, attach_provider_response_model_metadata,
-    build_usage_request_metadata_seed, merge_usage_request_metadata,
-    merge_usage_request_metadata_owned, refresh_provider_response_body_metadata,
-    refresh_provider_response_model_metadata, sanitize_usage_request_metadata,
-    sanitize_usage_request_metadata_ref,
+    attach_provider_response_model_value_metadata, build_usage_request_metadata_seed,
+    merge_usage_request_metadata, merge_usage_request_metadata_owned,
+    refresh_provider_response_body_metadata, refresh_provider_response_model_metadata,
+    sanitize_usage_request_metadata, sanitize_usage_request_metadata_ref,
 };
 use crate::{
     decode_internal_report_body_base64, map_usage_from_response, stream_capture_terminal_state,
@@ -185,6 +185,7 @@ pub struct StreamTerminalUsagePayloadSeed {
     pub client_response: Option<Value>,
     pub client_response_body_state: Option<UsageBodyCaptureState>,
     pub standardized_usage: Option<StandardizedUsage>,
+    pub provider_response_model: Option<String>,
     pub provider_actual_service_tier: Option<String>,
     pub observed_stream_finish: Option<bool>,
     pub terminal_error_message: Option<String>,
@@ -1023,6 +1024,10 @@ pub fn build_stream_terminal_usage_payload_seed(
             .terminal_summary
             .as_ref()
             .and_then(|summary| summary.standardized_usage.clone()),
+        provider_response_model: payload
+            .terminal_summary
+            .as_ref()
+            .and_then(|summary| summary.provider_response_model.clone()),
         provider_actual_service_tier: payload
             .terminal_summary
             .as_ref()
@@ -1179,6 +1184,7 @@ pub fn build_stream_terminal_usage_seed(
         mut client_response,
         mut client_response_body_state,
         standardized_usage,
+        provider_response_model,
         provider_actual_service_tier,
         observed_stream_finish,
         terminal_error_message,
@@ -1284,6 +1290,10 @@ pub fn build_stream_terminal_usage_seed(
     );
     // The parser's terminal summary is authoritative when a response body is truncated or the
     // body and summary disagree; attach it after the body refresh so it wins.
+    let request_metadata = attach_provider_response_model_value_metadata(
+        request_metadata,
+        provider_response_model.as_deref(),
+    );
     let request_metadata = attach_provider_actual_service_tier_metadata(
         request_metadata,
         provider_actual_service_tier.as_deref(),
@@ -5049,6 +5059,7 @@ mod tests {
                 finish_reason: Some("stop".to_string()),
                 response_id: Some("resp_summary_1".to_string()),
                 model: Some("gpt-5.4".to_string()),
+                provider_response_model: Some("gpt-5.4-2026-08-01".to_string()),
                 provider_actual_service_tier: Some("Default".to_string()),
                 observed_finish: true,
                 unknown_event_count: 0,
@@ -5079,6 +5090,15 @@ mod tests {
                 .and_then(|metadata| metadata.get("provider_actual_service_tier"))
                 .and_then(Value::as_str),
             Some("default")
+        );
+        assert_eq!(
+            event
+                .data
+                .request_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get("provider_response_model"))
+                .and_then(Value::as_str),
+            Some("gpt-5.4-2026-08-01")
         );
     }
 

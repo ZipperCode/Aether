@@ -282,9 +282,11 @@ export function getModelTooltip(record: UsageRecord): string {
   const requestModel = record.model.trim()
   const mappingModel = record.target_model?.trim()
   const responseModel = record.response_model?.trim()
+  const hasMapping = Boolean(mappingModel && mappingModel !== requestModel)
+  const showResponseModel = Boolean(responseModel && (responseModel !== requestModel || hasMapping))
   return [
     requestModel,
-    mappingModel && mappingModel !== requestModel ? `映射模型: ${mappingModel}` : null,
-    responseModel && responseModel !== requestModel ? `响应模型: ${responseModel}` : null,
+    hasMapping ? `映射模型: ${mappingModel}` : null,
+    showResponseModel ? `响应模型: ${responseModel}` : null,
   ].filter((line): line is string => Boolean(line)).join('\n') + suffix
 }

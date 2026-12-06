@@ -69,6 +69,7 @@ pub struct OpenAiImageStreamTerminalState {
     buffered_data_bytes: usize,
     response_id: Option<String>,
     model: Option<String>,
+    observed_response_model: Option<String>,
     image_count: u64,
     image_keys: BTreeSet<String>,
     usage: Option<Value>,
@@ -753,6 +754,7 @@ impl OpenAiImageStreamTerminalState {
             .filter(|value| !value.is_empty())
         {
             self.model = Some(model.to_string());
+            self.observed_response_model = Some(model.to_string());
         }
     }
 
@@ -778,6 +780,7 @@ impl OpenAiImageStreamTerminalState {
                 .model
                 .clone()
                 .or_else(|| image_bridge_model(Some(report_context))),
+            provider_response_model: self.observed_response_model.clone(),
             provider_actual_service_tier: None,
             observed_finish: self.observed_finish,
             unknown_event_count: 0,

@@ -1122,6 +1122,7 @@ fn finalize_stream_usage_observer(
     };
     let mut fallback_usage = buffer.fallback.finish(report_context);
     let fallback_tier = buffer.fallback.take_service_tier();
+    let fallback_response_model = buffer.fallback.take_response_model();
     if let Some(summary) = summary.as_mut() {
         if (summary.parser_error.is_some() || summary.observation_error.is_some())
             && fallback_usage.is_some()
@@ -1135,9 +1136,16 @@ fn finalize_stream_usage_observer(
         if summary.provider_actual_service_tier.is_none() {
             summary.provider_actual_service_tier = fallback_tier.clone();
         }
+        if summary.provider_response_model.is_none() {
+            summary.provider_response_model = fallback_response_model.clone();
+        }
     }
     let fallback = fallback_usage.map(|usage| ExecutionStreamTerminalSummary {
         standardized_usage: Some(usage),
+        provider_response_model: summary
+            .is_none()
+            .then_some(fallback_response_model)
+            .flatten(),
         provider_actual_service_tier: summary.is_none().then_some(fallback_tier).flatten(),
         ..ExecutionStreamTerminalSummary::default()
     });
@@ -1190,6 +1198,9 @@ fn merge_stream_terminal_summary(
     }
     if current_summary.model.is_none() {
         current_summary.model = observed.model;
+    }
+    if observed.provider_response_model.is_some() {
+        current_summary.provider_response_model = observed.provider_response_model;
     }
     if observed.provider_actual_service_tier.is_some() {
         current_summary.provider_actual_service_tier = observed.provider_actual_service_tier;
@@ -4193,12 +4204,25 @@ async fn execute_execution_runtime_stream_inner(
     if plan_kind == OPENAI_IMAGE_STREAM_PLAN_KIND
         && plan.client_api_format == "openai:image"
         && plan.provider_api_format == "gemini:generate_content"
-        && report_context.as_ref().and_then(|ctx| ctx.pointer("/image_request/n"))
-            .and_then(Value::as_u64).is_some_and(|n| (2..=crate::image_capabilities::openai_image_gateway_max_generation_count()).contains(&n))
+        && report_context
+            .as_ref()
+            .and_then(|ctx| ctx.pointer("/image_request/n"))
+            .and_then(Value::as_u64)
+            .is_some_and(|n| {
+                (2..=crate::image_capabilities::openai_image_gateway_max_generation_count())
+                    .contains(&n)
+            })
     {
         return crate::execution_runtime::sync::execute_gemini_image_batch_stream(
-            state, plan, trace_id, decision, report_context, retry_scope_out, retry_fallback_out,
-        ).await;
+            state,
+            plan,
+            trace_id,
+            decision,
+            report_context,
+            retry_scope_out,
+            retry_fallback_out,
+        )
+        .await;
     }
     let stream_started_at = Instant::now();
     let mut stage_trace = RequestStageTrace::from_env();
@@ -7647,8 +7671,12 @@ async fn execute_stream_from_frame_stream_with_retry_scope(
     if is_openai_responses_family_format(&plan.client_api_format) {
         let context = normalized_stream_report_context.get_or_insert_with(|| json!({}));
         if let Some(fields) = context.as_object_mut() {
-            fields.entry("provider_api_format").or_insert_with(|| json!(plan.provider_api_format));
-            fields.entry("client_api_format").or_insert_with(|| json!(plan.client_api_format));
+            fields
+                .entry("provider_api_format")
+                .or_insert_with(|| json!(plan.provider_api_format));
+            fields
+                .entry("client_api_format")
+                .or_insert_with(|| json!(plan.client_api_format));
         }
     }
     // Observers follow the live protocol stream across prefetch and transfer.
@@ -10844,15 +10872,35 @@ pub(crate) mod tests {
                 payload:StreamFramePayload::Data { chunk_b64:None,
                     text:Some("data: {\"type\":\"response.output_text.delta\",\"response_id\":\"resp_cut\",\"delta\":\"partial\"}\n\n".into()) } }));
         }.boxed();
-        let response = execute_stream_from_frame_stream(&state, plan, request_id, &test_decision(),
-            OPENAI_RESPONSES_STREAM_PLAN_KIND, Some("openai_responses_stream_success".into()),
-            Some(context), crate::clock::current_unix_ms(), Instant::now(), RequestStageTrace::from_env(),
-            false, frames, None).await.unwrap().unwrap();
+        let response = execute_stream_from_frame_stream(
+            &state,
+            plan,
+            request_id,
+            &test_decision(),
+            OPENAI_RESPONSES_STREAM_PLAN_KIND,
+            Some("openai_responses_stream_success".into()),
+            Some(context),
+            crate::clock::current_unix_ms(),
+            Instant::now(),
+            RequestStageTrace::from_env(),
+            false,
+            frames,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body = std::str::from_utf8(&body).unwrap();
-        let data: Vec<_> = body.lines().filter_map(|line| line.strip_prefix("data: ")).collect();
+        let data: Vec<_> = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .collect();
         assert_eq!(data.len(), 3, "{body}");
-        assert_eq!(serde_json::from_str::<Value>(data[0]).unwrap()["delta"], "partial");
+        assert_eq!(
+            serde_json::from_str::<Value>(data[0]).unwrap()["delta"],
+            "partial"
+        );
         let failure: Value = serde_json::from_str(data[1]).unwrap();
         assert_eq!(failure["type"], "response.failed");
         assert_eq!(failure["response"]["id"], "resp_cut");
@@ -10861,13 +10909,21 @@ pub(crate) mod tests {
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 let trace = candidates.list_by_request_id(request_id).await.unwrap();
-                if trace.len() == 1 && trace[0].status == RequestCandidateStatus::Failed
-                    && usage.find_by_request_id(request_id).await.unwrap().is_some_and(|row| row.status == "failed") {
+                if trace.len() == 1
+                    && trace[0].status == RequestCandidateStatus::Failed
+                    && usage
+                        .find_by_request_id(request_id)
+                        .await
+                        .unwrap()
+                        .is_some_and(|row| row.status == "failed")
+                {
                     break;
                 }
                 tokio::task::yield_now().await;
             }
-        }).await.expect("both terminal records must settle as failed");
+        })
+        .await
+        .expect("both terminal records must settle as failed");
     }
 
     #[tokio::test]

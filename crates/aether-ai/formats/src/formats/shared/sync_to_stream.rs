@@ -112,9 +112,14 @@ pub fn maybe_bridge_standard_sync_json_to_stream(
         provider_body_json,
         provider_api_format.as_str(),
     );
+    let provider_response_model = provider_response_model_from_sync_response(
+        provider_body_json,
+        provider_api_format.as_str(),
+    );
     let terminal_summary = build_terminal_summary_from_openai_responses_response(
         &openai_responses_response,
         provider_actual_service_tier.clone(),
+        provider_response_model,
     );
     let response_history_record =
         record_converted_response_history(&bridge_context, &openai_responses_response);
@@ -188,6 +193,7 @@ fn bridge_openai_responses_same_family_sync_json_to_stream(
         terminal_summary: build_terminal_summary_from_openai_responses_response(
             response,
             provider_actual_service_tier_from_sync_response(response, provider_api_format),
+            provider_response_model_from_sync_response(response, provider_api_format),
         ),
         response_history_record: None,
     }))
@@ -565,6 +571,12 @@ fn openai_image_terminal_summary(
             .and_then(Value::as_str)
             .map(ToOwned::to_owned)
             .or_else(|| image_bridge_model(report_context)),
+        provider_response_model: response
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned),
         provider_actual_service_tier: None,
         observed_finish: true,
         unknown_event_count: 0,
@@ -1251,6 +1263,7 @@ fn emit_with_gemini_emitter(
 fn build_terminal_summary_from_openai_responses_response(
     openai_responses_response: &Value,
     provider_actual_service_tier: Option<String>,
+    provider_response_model: Option<String>,
 ) -> Option<ExecutionStreamTerminalSummary> {
     let response = openai_responses_response.as_object()?;
     let response_id = response
@@ -1274,11 +1287,43 @@ fn build_terminal_summary_from_openai_responses_response(
         finish_reason,
         response_id,
         model,
+        provider_response_model,
         provider_actual_service_tier,
         observed_finish: true,
         unknown_event_count: 0,
         ..ExecutionStreamTerminalSummary::default()
     })
+}
+
+fn provider_response_model_from_sync_response(
+    provider_response: &Value,
+    provider_api_format: &str,
+) -> Option<String> {
+    let keys: &[&str] = match normalize_api_format(provider_api_format).as_str() {
+        "gemini:generate_content" => &["modelVersion", "model_version", "model"],
+        "gemini:embedding" => &[
+            "model",
+            "modelVersion",
+            "model_version",
+            "deployedModelId",
+            "deployed_model_id",
+        ],
+        "gemini:interactions" => &["model", "modelVersion", "model_version", "agent"],
+        _ => &["model"],
+    };
+    let read_from_object = |object: &Value| {
+        let map = object.as_object()?;
+        keys.iter().find_map(|key| {
+            map.get(*key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty() && value.len() <= 256)
+                .map(ToOwned::to_owned)
+        })
+    };
+    read_from_object(provider_response)
+        .or_else(|| provider_response.get("response").and_then(read_from_object))
+        .or_else(|| provider_response.get("message").and_then(read_from_object))
 }
 
 fn provider_actual_service_tier_from_sync_response(

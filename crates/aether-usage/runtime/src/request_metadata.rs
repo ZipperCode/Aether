@@ -2,8 +2,8 @@ use aether_contracts::ExecutionPlan;
 use aether_data_contracts::repository::usage::{
     extract_provider_actual_service_tier_from_response,
     extract_provider_reasoning_effort_from_body, extract_provider_response_model_from_bodies,
-    extract_provider_service_tier_from_body, normalize_provider_service_tier,
-    resolve_provider_cache_ttl_minutes,
+    extract_provider_service_tier_from_body, normalize_provider_response_model,
+    normalize_provider_service_tier, resolve_provider_cache_ttl_minutes,
     sanitize_usage_request_metadata as project_usage_request_metadata,
     sanitize_usage_request_metadata_object as project_usage_request_metadata_object,
     sanitize_usage_request_metadata_ref as project_usage_request_metadata_ref,
@@ -260,6 +260,24 @@ pub(crate) fn attach_provider_response_body_metadata(
     attach_provider_actual_service_tier_metadata(metadata, actual_service_tier.as_deref())
 }
 
+pub(crate) fn attach_provider_response_model_value_metadata(
+    metadata: Option<Value>,
+    response_model: Option<&str>,
+) -> Option<Value> {
+    let Some(response_model) = response_model.and_then(normalize_provider_response_model) else {
+        return metadata;
+    };
+    let mut object = match metadata {
+        Some(Value::Object(object)) => object,
+        _ => Map::new(),
+    };
+    object.insert(
+        PROVIDER_RESPONSE_MODEL_METADATA_KEY.to_string(),
+        Value::String(response_model),
+    );
+    Some(Value::Object(object))
+}
+
 pub(crate) fn attach_provider_response_model_metadata(
     metadata: Option<Value>,
     request_body: Option<&Value>,
@@ -269,9 +287,8 @@ pub(crate) fn attach_provider_response_model_metadata(
     response_body_state: Option<UsageBodyCaptureState>,
     provider_api_format: Option<&str>,
 ) -> Option<Value> {
-    let both_bodies_are_authoritative =
-        usage_body_capture_is_authoritative(request_body, request_body_state)
-            && usage_body_capture_is_authoritative(response_body, response_body_state);
+    let response_body_is_authoritative =
+        usage_body_capture_is_authoritative(response_body, response_body_state);
     let response_model = extract_provider_response_model_from_bodies(
         request_body,
         request_body_state,
@@ -280,7 +297,7 @@ pub(crate) fn attach_provider_response_model_metadata(
         response_body_state,
         provider_api_format,
     );
-    if !both_bodies_are_authoritative && response_model.is_none() {
+    if !response_body_is_authoritative && response_model.is_none() {
         return metadata;
     }
 
@@ -288,8 +305,8 @@ pub(crate) fn attach_provider_response_model_metadata(
         Some(Value::Object(object)) => object,
         _ => Map::new(),
     };
-    // 完整终态 body 是最终候选的权威事实；相同、无效或缺失模型都要清除旧候选值。
-    if both_bodies_are_authoritative {
+    // 完整终态响应体是最终候选的权威事实；无效或缺失模型都要清除旧候选值。
+    if response_body_is_authoritative {
         object.remove(PROVIDER_RESPONSE_MODEL_METADATA_KEY);
     }
     if let Some(response_model) = response_model {
@@ -301,7 +318,7 @@ pub(crate) fn attach_provider_response_model_metadata(
     (!object.is_empty()).then_some(Value::Object(object))
 }
 
-/// 终态候选无法完成比较时，显式清除旧响应模型，避免重试/故障转移残留。
+/// 终态候选刷新响应模型：显式清除旧候选残留，再从完整响应体提取（流式场景后续由 terminal_summary 覆盖）。
 pub(crate) fn refresh_provider_response_model_metadata(
     metadata: Option<Value>,
     request_body: Option<&Value>,
@@ -317,9 +334,7 @@ pub(crate) fn refresh_provider_response_model_metadata(
     };
     object.remove(PROVIDER_RESPONSE_MODEL_METADATA_KEY);
 
-    if usage_body_capture_is_authoritative(request_body, request_body_state)
-        && usage_body_capture_is_authoritative(response_body, response_body_state)
-    {
+    if usage_body_capture_is_authoritative(response_body, response_body_state) {
         if let Some(response_model) = extract_provider_response_model_from_bodies(
             request_body,
             request_body_state,
@@ -997,6 +1012,7 @@ mod tests {
         assert_eq!(metadata["provider_response_model"], "gpt-5.1");
         assert_eq!(metadata["trace_id"], "trace-1");
 
+        // Same model as request is retained as factual response metadata.
         let metadata = refresh_provider_response_model_metadata(
             Some(json!({"provider_response_model": "gpt-5.1"})),
             Some(&json!({"model": "gpt-5"})),
@@ -1005,9 +1021,11 @@ mod tests {
             Some(&json!({"model": "gpt-5"})),
             Some(UsageBodyCaptureState::Inline),
             Some("openai:chat"),
-        );
-        assert!(metadata.is_none());
+        )
+        .expect("same-name response model should be retained");
+        assert_eq!(metadata["provider_response_model"], "gpt-5");
 
+        // Disabled request body does not block extracting from an authoritative response body.
         let metadata = refresh_provider_response_model_metadata(
             Some(json!({"provider_response_model": "gpt-5.1"})),
             None,
@@ -1015,6 +1033,19 @@ mod tests {
             Some("openai:chat"),
             Some(&json!({"model": "gpt-5.2"})),
             Some(UsageBodyCaptureState::Inline),
+            Some("openai:chat"),
+        )
+        .expect("authoritative response body should populate response model");
+        assert_eq!(metadata["provider_response_model"], "gpt-5.2");
+
+        // Truncated/disabled response body clears stale candidate values until terminal summary attaches.
+        let metadata = refresh_provider_response_model_metadata(
+            Some(json!({"provider_response_model": "gpt-5.1"})),
+            Some(&json!({"model": "gpt-5"})),
+            Some(UsageBodyCaptureState::Inline),
+            Some("openai:chat"),
+            None,
+            Some(UsageBodyCaptureState::Truncated),
             Some("openai:chat"),
         );
         assert!(metadata.is_none());

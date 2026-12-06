@@ -1,6 +1,8 @@
 use crate::ai_serving::SseRecordReader;
 use aether_contracts::StandardizedUsage;
-use aether_data_contracts::repository::usage::extract_provider_actual_service_tier_from_response;
+use aether_data_contracts::repository::usage::{
+    extract_provider_actual_service_tier_from_response, extract_provider_model_from_response_body,
+};
 use aether_usage_runtime::{map_usage, map_usage_from_response};
 use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -17,6 +19,7 @@ pub(super) struct StreamUsageFallback {
     json_body: Option<bool>,
     latest_usage: Option<StandardizedUsage>,
     latest_service_tier: Option<String>,
+    latest_response_model: Option<String>,
     claude_usage: Value,
     claude_usage_observed: bool,
     #[cfg(test)]
@@ -32,6 +35,7 @@ impl StreamUsageFallback {
             json_body: None,
             latest_usage: None,
             latest_service_tier: None,
+            latest_response_model: None,
             claude_usage: Value::Object(serde_json::Map::new()),
             claude_usage_observed: false,
             #[cfg(test)]
@@ -129,6 +133,10 @@ impl StreamUsageFallback {
         self.latest_service_tier.take()
     }
 
+    pub(super) fn take_response_model(&mut self) -> Option<String> {
+        self.latest_response_model.take()
+    }
+
     fn append_record(&mut self, bytes: &[u8]) {
         #[cfg(test)]
         {
@@ -203,6 +211,12 @@ impl StreamUsageFallback {
         let envelope = envelope.into_value();
         if let Some(tier) = extract_provider_actual_service_tier_from_response(Some(&envelope)) {
             self.latest_service_tier = Some(tier);
+        }
+        if let Some(model) = extract_provider_model_from_response_body(
+            &envelope,
+            (!provider_format.is_empty()).then_some(provider_format),
+        ) {
+            self.latest_response_model = Some(model);
         }
         // Anthropic alone sends partial usage. Keep only fields the mapper reads;
         // unknown fields must not accumulate across the lifetime of the stream.
@@ -320,6 +334,14 @@ struct UsageEnvelope {
     usage_metadata: Option<Value>,
     service_tier: Option<Value>,
     speed: Option<Value>,
+    model: Option<Value>,
+    #[serde(rename = "modelVersion")]
+    model_version_camel: Option<Value>,
+    model_version: Option<Value>,
+    #[serde(rename = "deployedModelId")]
+    deployed_model_id_camel: Option<Value>,
+    deployed_model_id: Option<Value>,
+    agent: Option<Value>,
     #[serde(deserialize_with = "deserialize_nested_usage")]
     response: Option<Box<UsageEnvelope>>,
     #[serde(deserialize_with = "deserialize_nested_usage")]
@@ -533,6 +555,12 @@ impl UsageEnvelope {
             && self.usage_metadata.is_none()
             && self.service_tier.is_none()
             && self.speed.is_none()
+            && self.model.is_none()
+            && self.model_version_camel.is_none()
+            && self.model_version.is_none()
+            && self.deployed_model_id_camel.is_none()
+            && self.deployed_model_id.is_none()
+            && self.agent.is_none()
             && [&self.response, &self.message, &self.item]
                 .into_iter()
                 .all(|value| value.as_ref().is_none_or(|value| value.is_empty()))
@@ -553,6 +581,12 @@ impl UsageEnvelope {
             ("usageMetadata", self.usage_metadata),
             ("service_tier", self.service_tier),
             ("speed", self.speed),
+            ("model", self.model),
+            ("modelVersion", self.model_version_camel),
+            ("model_version", self.model_version),
+            ("deployedModelId", self.deployed_model_id_camel),
+            ("deployed_model_id", self.deployed_model_id),
+            ("agent", self.agent),
         ] {
             if let Some(value) = value {
                 object.insert(key.to_string(), value);
@@ -1194,5 +1228,30 @@ mod tests {
         assert_eq!(fallback.finish(&context).unwrap(), expected);
         assert_eq!(expected.input_tokens, 0);
         assert_eq!(expected.output_tokens, 0);
+    }
+
+    #[test]
+    fn stream_capture_fallback_extracts_response_model_across_claude_and_gemini_streams() {
+        let claude_ctx = json!({"provider_api_format": "claude:messages"});
+        let mut claude_fallback = StreamUsageFallback::new(1024);
+        claude_fallback.observe(
+            &claude_ctx,
+            b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4-6-20250514\",\"usage\":{\"input_tokens\":10}}}\n\n",
+        );
+        assert_eq!(
+            claude_fallback.take_response_model().as_deref(),
+            Some("claude-sonnet-4-6-20250514")
+        );
+
+        let gemini_ctx = json!({"provider_api_format": "gemini:generate_content"});
+        let mut gemini_fallback = StreamUsageFallback::new(1024);
+        gemini_fallback.observe(
+            &gemini_ctx,
+            b"data: {\"response\":{\"modelVersion\":\"gemini-2.5-pro-001\",\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":3}}}\n\n",
+        );
+        assert_eq!(
+            gemini_fallback.take_response_model().as_deref(),
+            Some("gemini-2.5-pro-001")
+        );
     }
 }

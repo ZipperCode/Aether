@@ -452,11 +452,17 @@ impl StreamingStandardTerminalObserver {
             TerminalStreamParser::Standard(provider) => {
                 let frames = provider.push_line(report_context, line)?;
                 let actual_service_tier = provider.actual_service_tier().map(ToOwned::to_owned);
+                let response_model = provider.response_model().map(ToOwned::to_owned);
                 self.observe_frames(frames);
                 if let Some(actual_service_tier) = actual_service_tier {
                     self.latest_summary
                         .get_or_insert_with(ExecutionStreamTerminalSummary::default)
                         .provider_actual_service_tier = Some(actual_service_tier);
+                }
+                if let Some(response_model) = response_model {
+                    self.latest_summary
+                        .get_or_insert_with(ExecutionStreamTerminalSummary::default)
+                        .provider_response_model = Some(response_model);
                 }
             }
             TerminalStreamParser::OpenAIImage(provider) => {
@@ -490,11 +496,17 @@ impl StreamingStandardTerminalObserver {
             TerminalStreamParser::Standard(provider) => {
                 let frames = provider.push_event(report_context, event)?;
                 let actual_service_tier = provider.actual_service_tier().map(ToOwned::to_owned);
+                let response_model = provider.response_model().map(ToOwned::to_owned);
                 self.observe_frames(frames);
                 if let Some(actual_service_tier) = actual_service_tier {
                     self.latest_summary
                         .get_or_insert_with(ExecutionStreamTerminalSummary::default)
                         .provider_actual_service_tier = Some(actual_service_tier);
+                }
+                if let Some(response_model) = response_model {
+                    self.latest_summary
+                        .get_or_insert_with(ExecutionStreamTerminalSummary::default)
+                        .provider_response_model = Some(response_model);
                 }
             }
             TerminalStreamParser::OpenAIImage(_) => {
@@ -797,6 +809,15 @@ impl ProviderStreamParser {
             ProviderStreamParser::OpenAIChat(state) => state.actual_service_tier(),
             ProviderStreamParser::OpenAIResponses(state) => state.actual_service_tier(),
             ProviderStreamParser::Claude(_) | ProviderStreamParser::Gemini(_) => None,
+        }
+    }
+
+    fn response_model(&self) -> Option<&str> {
+        match self {
+            ProviderStreamParser::OpenAIChat(state) => state.response_model(),
+            ProviderStreamParser::OpenAIResponses(state) => state.response_model(),
+            ProviderStreamParser::Claude(state) => state.response_model(),
+            ProviderStreamParser::Gemini(state) => state.response_model(),
         }
     }
 
@@ -3630,6 +3651,12 @@ mod tests {
                 .and_then(|summary| summary.provider_actual_service_tier.as_deref()),
             Some("default")
         );
+        assert_eq!(
+            chat_observer
+                .latest_summary()
+                .and_then(|summary| summary.provider_response_model.as_deref()),
+            Some("gpt-5.6")
+        );
         let chat_summary = chat_observer
             .latest_summary()
             .expect("Chat summary should exist");
@@ -3672,11 +3699,76 @@ mod tests {
             .expect("Responses summary should exist");
         assert!(responses_summary.observed_finish);
         assert_eq!(
+            responses_summary.provider_response_model.as_deref(),
+            Some("gpt-5.6")
+        );
+        assert_eq!(
             responses_summary
                 .standardized_usage
                 .as_ref()
                 .map(|usage| (usage.input_tokens, usage.output_tokens)),
             Some((10, 2))
+        );
+
+        let claude_context = report_context("claude:messages", "claude:messages");
+        let mut claude_observer = StreamingStandardTerminalObserver::default();
+        claude_observer
+            .push_line(
+                &claude_context,
+                data_line(json!({
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_model_1",
+                        "model": "claude-sonnet-4-6-20250514",
+                        "usage": {"input_tokens": 5}
+                    }
+                })),
+            )
+            .expect("Claude message_start should be observed");
+        assert_eq!(
+            claude_observer
+                .latest_summary()
+                .and_then(|summary| summary.provider_response_model.as_deref()),
+            Some("claude-sonnet-4-6-20250514")
+        );
+
+        let gemini_context = report_context("gemini:generate_content", "gemini:generate_content");
+        let mut gemini_observer = StreamingStandardTerminalObserver::default();
+        gemini_observer
+            .push_line(
+                &gemini_context,
+                data_line(json!({
+                    "response": {
+                        "modelVersion": "gemini-2.5-pro-001",
+                        "candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP"}]
+                    }
+                })),
+            )
+            .expect("Gemini modelVersion should be observed");
+        assert_eq!(
+            gemini_observer
+                .latest_summary()
+                .and_then(|summary| summary.provider_response_model.as_deref()),
+            Some("gemini-2.5-pro-001")
+        );
+
+        // When upstream omits model, provider_response_model stays None instead of echoing mapped_model.
+        let mut omitted_model_observer = StreamingStandardTerminalObserver::default();
+        omitted_model_observer
+            .push_line(
+                &chat_context,
+                data_line(json!({
+                    "id": "chatcmpl_no_model",
+                    "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": "stop"}]
+                })),
+            )
+            .expect("Chat chunk without model should be observed");
+        assert_eq!(
+            omitted_model_observer
+                .latest_summary()
+                .and_then(|summary| summary.provider_response_model.as_deref()),
+            None
         );
     }
 

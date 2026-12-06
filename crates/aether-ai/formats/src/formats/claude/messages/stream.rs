@@ -35,6 +35,13 @@ pub struct ClaudeProviderState {
 }
 
 impl ClaudeProviderState {
+    pub(crate) fn response_model(&self) -> Option<&str> {
+        self.model
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    }
+
     fn identity(&self, report_context: &Value) -> (String, String) {
         resolve_identity(
             self.message_id.as_deref(),

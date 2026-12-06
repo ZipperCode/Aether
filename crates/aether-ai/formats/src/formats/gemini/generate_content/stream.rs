@@ -103,6 +103,13 @@ impl GeminiProviderState {
         self.known_usage.clone()
     }
 
+    pub(crate) fn response_model(&self) -> Option<&str> {
+        self.model
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    }
+
     fn ensure_started(&mut self, report_context: &Value, out: &mut Vec<CanonicalStreamFrame>) {
         if self.started {
             return;
@@ -193,7 +200,28 @@ impl GeminiProviderState {
         {
             self.response_id = Some(id.to_string());
         }
-        if let Some(version) = event_object.get("modelVersion").and_then(Value::as_str) {
+        if let Some(version) = event_object
+            .get("modelVersion")
+            .or_else(|| event_object.get("model_version"))
+            .or_else(|| event_object.get("model"))
+            .or_else(|| {
+                raw_event_object
+                    .get("response")
+                    .and_then(Value::as_object)
+                    .and_then(|response| {
+                        response
+                            .get("modelVersion")
+                            .or_else(|| response.get("model_version"))
+                            .or_else(|| response.get("model"))
+                    })
+            })
+            .or_else(|| raw_event_object.get("modelVersion"))
+            .or_else(|| raw_event_object.get("model_version"))
+            .or_else(|| raw_event_object.get("model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
             self.model = Some(version.to_string());
         }
         // usageMetadata 在事件解析前记录（含 terminal observation 模式），
@@ -262,7 +290,9 @@ impl GeminiProviderState {
                     .and_then(Value::as_object)
                     .is_some_and(|counts| counts.values().all(Value::is_u64))
                 && matches!(
-                    report_context["client_api_format"].as_str().and_then(FormatId::parse),
+                    report_context["client_api_format"]
+                        .as_str()
+                        .and_then(FormatId::parse),
                     Some(FormatId::OpenAiResponses | FormatId::OpenAiResponsesCompact)
                 )
             {

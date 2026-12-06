@@ -664,13 +664,24 @@ describe('UsageRecordsTable', () => {
     expect(root.textContent).not.toContain('->')
   })
 
-  it('hides a response model when it matches the request model', () => {
+  it('hides a response model when it matches the request model without mapping', () => {
     const root = mountUsageRecordsTable([buildRecord({
       response_model: 'gpt-5',
       target_model: null,
     })])
 
     expect(root.querySelector('[data-usage-model-response]')).toBeNull()
+  })
+
+  it('shows a response model even when it matches the request model if a mapping occurred', () => {
+    const root = mountUsageRecordsTable([buildRecord({
+      model: 'gpt-5',
+      target_model: 'gpt-5.1',
+      response_model: 'gpt-5',
+    })])
+
+    expect(root.querySelector('[data-usage-model-mapping]')?.textContent).toContain('gpt-5.1')
+    expect(root.querySelector('[data-usage-model-response]')?.textContent).toContain('gpt-5')
   })
 
   it('stacks three model badges even without a model mapping', () => {

@@ -136,7 +136,10 @@ const mappingModel = computed(() => {
 
 const responseModel = computed(() => {
   const response = normalizeText(props.record.response_model)
-  if (response && response !== normalizeText(props.record.model)) return response
+  if (!response) return null
+  if (response !== normalizeText(props.record.model) || mappingModel.value !== null) {
+    return response
+  }
   return null
 })
 

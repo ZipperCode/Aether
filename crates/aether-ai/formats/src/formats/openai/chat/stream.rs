@@ -181,6 +181,13 @@ impl OpenAIChatProviderState {
         self.actual_service_tier.as_deref()
     }
 
+    pub(crate) fn response_model(&self) -> Option<&str> {
+        self.model
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    }
+
     /// 已解析 chunk 中观察到的 usage；失败终态由矩阵读取，无需再次解码。
     pub(crate) fn known_usage(&self) -> Option<CanonicalUsage> {
         self.known_usage.clone()
@@ -355,7 +362,9 @@ impl OpenAIChatProviderState {
                     )
                 )
             {
-                return Ok(vec![self.unknown_frame(report_context, chunk_choice.clone())]);
+                return Ok(vec![
+                    self.unknown_frame(report_context, chunk_choice.clone())
+                ]);
             }
             let finish_reason_key_present = choice_object.contains_key("finish_reason");
             self.observed_end |= choice_object
@@ -627,6 +636,13 @@ impl OpenAIResponsesProviderState {
 
     pub(crate) fn actual_service_tier(&self) -> Option<&str> {
         self.actual_service_tier.as_deref()
+    }
+
+    pub(crate) fn response_model(&self) -> Option<&str> {
+        self.model
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
     }
 
     /// 已解析 response 对象中观察到的 usage。
@@ -4843,7 +4859,9 @@ impl OpenAIResponsesClientEmitter {
                 "response": response,
             }),
         )?;
-        if error_body.pointer("/error/code").and_then(Value::as_str) == Some("stream_missing_terminal_event") {
+        if error_body.pointer("/error/code").and_then(Value::as_str)
+            == Some("stream_missing_terminal_event")
+        {
             bytes.extend_from_slice(b"data: [DONE]\n\n");
         }
         Ok(bytes)
@@ -5342,20 +5360,29 @@ mod tests {
         use crate::formats::shared::sync_products::aggregate_standard_chat_stream_sync_response;
 
         let chunks = [(0, "first"), (1, "second")].map(|(index, name)| {
-            data_line(json!({"choices": [{"index": index, "delta": {"tool_calls": [{
-                "index": 0, "id": name, "type": "function",
-                "function": {"name": name, "arguments": "{}"}
-            }]}}]}))
+            data_line(
+                json!({"choices": [{"index": index, "delta": {"tool_calls": [{
+                    "index": 0, "id": name, "type": "function",
+                    "function": {"name": name, "arguments": "{}"}
+                }]}}]}),
+            )
         });
-        for target in ["openai:responses", "claude:messages", "gemini:generate_content"] {
-            let context = json!({"provider_api_format": "openai:chat", "client_api_format": target});
+        for target in [
+            "openai:responses",
+            "claude:messages",
+            "gemini:generate_content",
+        ] {
+            let context =
+                json!({"provider_api_format": "openai:chat", "client_api_format": target});
             let mut matrix = StreamingStandardFormatMatrix::default();
             matrix.transform_line(&context, chunks[0].clone()).unwrap();
-            let rejection = String::from_utf8(
-                matrix.transform_line(&context, chunks[1].clone()).unwrap(),
-            )
-            .unwrap();
-            assert!(rejection.contains("cannot be converted losslessly"), "{target}: {rejection}");
+            let rejection =
+                String::from_utf8(matrix.transform_line(&context, chunks[1].clone()).unwrap())
+                    .unwrap();
+            assert!(
+                rejection.contains("cannot be converted losslessly"),
+                "{target}: {rejection}"
+            );
             assert!(!rejection.contains("second"), "{target}: {rejection}");
             assert!(matrix.finish(&context).unwrap().is_empty());
         }

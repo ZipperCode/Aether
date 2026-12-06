@@ -154,6 +154,9 @@ pub struct ExecutionStreamTerminalSummary {
     pub response_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Upstream provider response model observed directly from provider wire events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_response_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_actual_service_tier: Option<String>,
     #[serde(default)]

@@ -251,46 +251,39 @@ fn extract_model_from_known_response_wrappers(
     response_body: &Value,
     paths: &[&[&str]],
 ) -> Option<String> {
-    // 只展开协议中已知的 response/chunks 包装，避免在候选内容、工具参数等任意嵌套
+    // 只展开协议中已知的 response/message/chunks 包装，避免在候选内容、工具参数等任意嵌套
     // 对象中搜索同名字段，误把 role="model" 一类内容当成响应模型。
-    extract_model_at_paths(response_body, paths)
-        .or_else(|| {
-            response_body
-                .get("response")
-                .and_then(|response| extract_model_at_paths(response, paths))
-        })
+    let extract_event_model = |event: &Value| {
+        extract_model_at_paths(event, paths)
+            .or_else(|| {
+                event
+                    .get("response")
+                    .and_then(|response| extract_model_at_paths(response, paths))
+            })
+            .or_else(|| {
+                event
+                    .get("message")
+                    .and_then(|message| extract_model_at_paths(message, paths))
+            })
+    };
+
+    extract_event_model(response_body)
         .or_else(|| {
             response_body
                 .get("chunks")
                 .and_then(Value::as_array)
-                .and_then(|chunks| {
-                    chunks.iter().rev().find_map(|chunk| {
-                        extract_model_at_paths(chunk, paths).or_else(|| {
-                            chunk
-                                .get("response")
-                                .and_then(|response| extract_model_at_paths(response, paths))
-                        })
-                    })
-                })
+                .and_then(|chunks| chunks.iter().rev().find_map(extract_event_model))
         })
         .or_else(|| {
             response_body
                 .get("response")
                 .and_then(|response| response.get("chunks"))
                 .and_then(Value::as_array)
-                .and_then(|chunks| {
-                    chunks.iter().rev().find_map(|chunk| {
-                        extract_model_at_paths(chunk, paths).or_else(|| {
-                            chunk
-                                .get("response")
-                                .and_then(|response| extract_model_at_paths(response, paths))
-                        })
-                    })
-                })
+                .and_then(|chunks| chunks.iter().rev().find_map(extract_event_model))
         })
 }
 
-fn extract_provider_model_from_response_body(
+pub fn extract_provider_model_from_response_body(
     response_body: &Value,
     provider_api_format: Option<&str>,
 ) -> Option<String> {
@@ -300,39 +293,20 @@ fn extract_provider_model_from_response_body(
     )
 }
 
-fn extract_provider_model_from_request_body(
-    request_body: &Value,
-    request_api_format: Option<&str>,
-) -> Option<String> {
-    let paths: &[&[&str]] =
-        match normalize_api_format_alias(request_api_format.unwrap_or_default()).as_str() {
-            "gemini:interactions" => &[&["model"], &["agent"]],
-            _ => &[&["model"]],
-        };
-    extract_model_at_paths(request_body, paths)
-}
-
-/// 只有请求体和响应体都可作为完整事实时，才计算响应模型，避免用截断内容猜测。
+/// 仅当响应体为完整权威捕获时从响应体提取上游返回的真实模型，不依赖客户端请求体结构或同名过滤。
 pub fn extract_provider_response_model_from_bodies(
-    request_body: Option<&Value>,
-    request_body_state: Option<UsageBodyCaptureState>,
-    request_api_format: Option<&str>,
+    _request_body: Option<&Value>,
+    _request_body_state: Option<UsageBodyCaptureState>,
+    _request_api_format: Option<&str>,
     response_body: Option<&Value>,
     response_body_state: Option<UsageBodyCaptureState>,
     provider_api_format: Option<&str>,
 ) -> Option<String> {
-    if !usage_body_capture_is_authoritative(request_body, request_body_state)
-        || !usage_body_capture_is_authoritative(response_body, response_body_state)
-    {
+    if !usage_body_capture_is_authoritative(response_body, response_body_state) {
         return None;
     }
 
-    let request_model =
-        extract_provider_model_from_request_body(request_body?, request_api_format)?;
-    let response_model =
-        extract_provider_model_from_response_body(response_body?, provider_api_format)?;
-
-    (request_model != response_model).then_some(response_model)
+    extract_provider_model_from_response_body(response_body?, provider_api_format)
 }
 
 /// Resolves a provider processing tier exclusively from the final upstream request.
@@ -961,6 +935,16 @@ impl StoredRequestUsageAudit {
     pub fn provider_response_model(&self) -> Option<String> {
         self.request_metadata_string(PROVIDER_RESPONSE_MODEL_METADATA_KEY)
             .and_then(normalize_provider_response_model)
+            .or_else(|| {
+                self.response_body.as_ref().and_then(|body| {
+                    extract_provider_model_from_response_body(
+                        body,
+                        self.endpoint_api_format
+                            .as_deref()
+                            .or(self.api_format.as_deref()),
+                    )
+                })
+            })
     }
 
     pub fn provider_cache_ttl_minutes(&self) -> Option<i64> {
@@ -3090,7 +3074,7 @@ mod tests {
     }
 
     #[test]
-    fn response_model_requires_authoritative_different_top_level_models() {
+    fn response_model_requires_authoritative_response_and_preserves_same_model() {
         let request = json!({"model": " gpt-5 "});
         let response = json!({"model": " gpt-5.1 "});
         assert_eq!(
@@ -3104,6 +3088,7 @@ mod tests {
             ),
             Some("gpt-5.1".to_string())
         );
+        // Same model as request is preserved so mapped requests that echo the original model are visible.
         assert_eq!(
             extract_provider_response_model_from_bodies(
                 Some(&request),
@@ -3113,15 +3098,28 @@ mod tests {
                 Some(UsageBodyCaptureState::Inline),
                 Some("openai:responses"),
             ),
-            None
+            Some("gpt-5".to_string())
         );
+        // Missing/truncated request body (or URL-routed Gemini requests without body.model) still extract response model.
+        assert_eq!(
+            extract_provider_response_model_from_bodies(
+                None,
+                Some(UsageBodyCaptureState::Truncated),
+                Some("gemini:generate_content"),
+                Some(&json!({"modelVersion": "gemini-2.5-pro-001"})),
+                Some(UsageBodyCaptureState::Inline),
+                Some("gemini:generate_content"),
+            ),
+            Some("gemini-2.5-pro-001".to_string())
+        );
+        // Truncated response body itself is not authoritative.
         assert_eq!(
             extract_provider_response_model_from_bodies(
                 Some(&request),
-                Some(UsageBodyCaptureState::Truncated),
+                Some(UsageBodyCaptureState::Inline),
                 Some("openai:chat"),
                 Some(&response),
-                Some(UsageBodyCaptureState::Inline),
+                Some(UsageBodyCaptureState::Truncated),
                 Some("openai:chat"),
             ),
             None
@@ -3186,6 +3184,25 @@ mod tests {
                 Some("gemini:generate_content"),
             ),
             Some("gemini-final".to_string())
+        );
+
+        let claude_stream_chunks = json!({
+            "stream": true,
+            "chunks": [
+                {"type": "message_start", "message": {"id": "msg_1", "model": "claude-sonnet-4-6-20250514"}},
+                {"type": "message_delta", "usage": {"output_tokens": 12}}
+            ]
+        });
+        assert_eq!(
+            extract_provider_response_model_from_bodies(
+                None,
+                Some(UsageBodyCaptureState::Disabled),
+                Some("claude:messages"),
+                Some(&claude_stream_chunks),
+                Some(UsageBodyCaptureState::Inline),
+                Some("claude:messages"),
+            ),
+            Some("claude-sonnet-4-6-20250514".to_string())
         );
 
         let ambiguous = json!({
