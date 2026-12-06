@@ -9,11 +9,11 @@ use axum::http::Response;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::ai_serving::api::OPENAI_IMAGE_SYNC_FINALIZE_REPORT_KIND;
+use crate::ai_serving::{gemini_batch_image_event, is_gemini_inline_image_part};
 use crate::api::response::{attach_control_metadata_headers, build_client_response_from_parts};
 use crate::control::GatewayControlDecision;
 use crate::{AppState, GatewayError};
 
-use aether_ai_formats::formats::shared::image_bridge::is_gemini_inline_image_part;
 use serde_json::{json, Map, Value};
 
 use super::{classify_invalid_gemini_provider_success, InvalidGeminiProviderSuccess};
@@ -64,7 +64,7 @@ impl GeminiImageBatch {
         }
         let event = delivery
             .map(|delivery| {
-                aether_ai_formats::formats::shared::image_bridge::gemini_batch_image_event(
+                gemini_batch_image_event(
                     &candidate,
                     response.get("usageMetadata"),
                     self.candidates.len(),

@@ -104,7 +104,8 @@ pub use crate::formats::shared::image_bridge::{
     build_openai_image_provider_body_from_response_stream_sync_body,
     build_openai_image_request_body_from_gemini_image_request,
     build_openai_image_response_from_gemini_response,
-    build_openai_image_response_from_response_stream_sync_body, gemini_request_is_image_generation,
+    build_openai_image_response_from_response_stream_sync_body, gemini_batch_image_event,
+    gemini_request_is_image_generation, is_gemini_inline_image_part,
     resolve_requested_gemini_image_model_for_request, GeminiImageRequestForOpenAi,
     OpenAiImageRequestForGemini,
 };
