@@ -5,8 +5,7 @@ use crate::handlers::admin::provider::write::normalize::{
     normalize_api_format_json_object_keys, normalize_api_format_list, normalize_auth_type,
     normalize_auth_type_by_format, normalize_max_probe_interval_minutes,
     normalize_rate_multipliers, normalize_weekly_quota_reserve_percent,
-    reconcile_allow_auth_channel_mismatch_formats,
-    validate_vertex_api_formats,
+    reconcile_allow_auth_channel_mismatch_formats, validate_vertex_api_formats,
 };
 use crate::handlers::admin::request::AdminAppState;
 use crate::handlers::admin::shared::{

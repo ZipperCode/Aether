@@ -497,7 +497,8 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(
         .expect("key transport should build")
     }
 
-    let seen_execution_runtime = Arc::new(Mutex::new(Vec::<SeenExecutionRuntimeSyncRequest>::new()));
+    let seen_execution_runtime =
+        Arc::new(Mutex::new(Vec::<SeenExecutionRuntimeSyncRequest>::new()));
     let seen_execution_runtime_clone = Arc::clone(&seen_execution_runtime);
     let first_image_received = Arc::new(tokio::sync::Notify::new());
     let release_second_failure = Arc::clone(&first_image_received);
@@ -700,7 +701,10 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(
         .expect("request should succeed");
 
     let response_status = response.status();
-    assert_eq!(response.headers()[http::header::CONTENT_TYPE], "application/json");
+    assert_eq!(
+        response.headers()[http::header::CONTENT_TYPE],
+        "application/json"
+    );
     let response_body = response.text().await.expect("body should read");
     if response_status != StatusCode::OK {
         use aether_data_contracts::repository::candidates::RequestCandidateReadRepository;
@@ -727,17 +731,26 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(
         async move {
             tokio::time::timeout(std::time::Duration::from_secs(3), async {
                 loop {
-                    if let Some(stored) = usage_repository.find_by_request_id(trace_id).await.unwrap() {
-                        if stored.status == status { break stored; }
+                    if let Some(stored) =
+                        usage_repository.find_by_request_id(trace_id).await.unwrap()
+                    {
+                        if stored.status == status {
+                            break stored;
+                        }
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
-            }).await.expect("terminal image usage")
+            })
+            .await
+            .expect("terminal image usage")
         }
     };
     let stored = terminal_usage("trace-openai-image-to-gemini-123", "completed").await;
     assert_eq!(stored.total_tokens, 66);
-    assert_eq!(stored.request_metadata.as_ref().unwrap()["dimensions"]["image_count"], 2);
+    assert_eq!(
+        stored.request_metadata.as_ref().unwrap()["dimensions"]["image_count"],
+        2
+    );
 
     let seen_execution_runtime_request = {
         let requests = seen_execution_runtime.lock().unwrap();
@@ -771,7 +784,10 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(
         seen_execution_runtime_request.response_modalities,
         vec!["TEXT".to_string(), "IMAGE".to_string()]
     );
-    assert_eq!(seen_execution_runtime_request.image_config, json!({"imageSize":"1K","aspectRatio":"3:2"}));
+    assert_eq!(
+        seen_execution_runtime_request.image_config,
+        json!({"imageSize":"1K","aspectRatio":"3:2"})
+    );
     if antigravity && !force_upstream_sse {
         let multipart = concat!("--audio-image-boundary\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngpt-image-2\r\n",
             "--audio-image-boundary\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nDraw a red kite\r\n",
@@ -801,7 +817,9 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(
             .bearer_auth(client_api_key)
             .header(TRACE_ID_HEADER, "trace-image-partial")
             .json(&json!({"model":"gpt-image-2","prompt":"Draw a red kite","n":3}))
-            .send().await.unwrap();
+            .send()
+            .await
+            .unwrap();
         let status = response.status();
         let body = response.text().await.unwrap();
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
@@ -809,11 +827,17 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(
         assert_eq!(seen_execution_runtime.lock().unwrap().len(), 5);
         let stored = terminal_usage("trace-image-partial", "failed").await;
         assert_eq!(stored.total_tokens, 33);
-        assert_eq!(stored.request_metadata.as_ref().unwrap()["dimensions"]["image_count"], 1);
+        assert_eq!(
+            stored.request_metadata.as_ref().unwrap()["dimensions"]["image_count"],
+            1
+        );
     }
 
     if !force_upstream_sse {
-        for (trace_id, n) in [("trace-image-sse-success", 2), ("trace-image-sse-partial", 3)] {
+        for (trace_id, n) in [
+            ("trace-image-sse-success", 2),
+            ("trace-image-sse-partial", 3),
+        ] {
             let failing = n == 3;
             let mut response = reqwest::Client::new()
                 .post(format!("{gateway_url}/v1/images/generations"))
@@ -822,12 +846,20 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(
                 .json(&json!({"model":"gpt-image-2", "prompt":"Draw a red kite", "stream":true, "n":n, "response_format":"b64_json"}))
                 .send().await.unwrap();
             assert_eq!(response.status(), StatusCode::OK);
-            assert_eq!(response.headers()[http::header::CONTENT_TYPE], "text/event-stream");
+            assert_eq!(
+                response.headers()[http::header::CONTENT_TYPE],
+                "text/event-stream"
+            );
             let mut bytes = Vec::new();
             let mut released = false;
             while let Some(chunk) = response.chunk().await.unwrap() {
                 bytes.extend_from_slice(&chunk);
-                if failing && !released && bytes.windows(RED_PNG.len()).any(|w| w == RED_PNG.as_bytes()) {
+                if failing
+                    && !released
+                    && bytes
+                        .windows(RED_PNG.len())
+                        .any(|w| w == RED_PNG.as_bytes())
+                {
                     first_image_received.notify_one();
                     released = true;
                 }
@@ -835,13 +867,19 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(
             let body = String::from_utf8(bytes).unwrap().replace("\r\n", "\n");
             let mut events = Vec::new();
             for block in body.split("\n\n") {
-                let Some(data) = block.lines().find_map(|l| l.strip_prefix("data:")) else { continue };
+                let Some(data) = block.lines().find_map(|l| l.strip_prefix("data:")) else {
+                    continue;
+                };
                 if data.trim() == "[DONE]" {
                     assert!(!failing, "failed batch signaled success: {body}");
                     continue;
                 }
                 let event: serde_json::Value = serde_json::from_str(data.trim()).unwrap();
-                let name = block.lines().find_map(|l| l.strip_prefix("event:")).unwrap().trim();
+                let name = block
+                    .lines()
+                    .find_map(|l| l.strip_prefix("event:"))
+                    .unwrap()
+                    .trim();
                 assert_eq!(event["type"], name);
                 events.push(event);
             }
@@ -849,18 +887,39 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(
             for (slot, event) in events.iter().enumerate() {
                 if failing && slot == 1 {
                     assert_eq!(event["type"], "image_generation.failed");
-                    assert!(event["error"]["message"].as_str().unwrap().contains("second image rejected by provider"), "{event}");
+                    assert!(
+                        event["error"]["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains("second image rejected by provider"),
+                        "{event}"
+                    );
                 } else {
                     assert_eq!(event["type"], "image_generation.completed");
                     assert_eq!(event["partial_image_index"], slot);
-                    assert_eq!(event["b64_json"], if slot == 0 { RED_PNG } else { BLUE_PNG });
+                    assert_eq!(
+                        event["b64_json"],
+                        if slot == 0 { RED_PNG } else { BLUE_PNG }
+                    );
                     assert_eq!(event["usage"]["total_tokens"], 33);
                 }
             }
-            let stored = terminal_usage(trace_id, if failing { "failed" } else { "completed" }).await;
+            let stored =
+                terminal_usage(trace_id, if failing { "failed" } else { "completed" }).await;
             assert_eq!(stored.total_tokens, if failing { 33 } else { 66 });
-            assert_eq!(stored.request_metadata.as_ref().unwrap()["dimensions"]["image_count"], if failing { 1 } else { 2 });
-            assert_eq!(seen_execution_runtime.lock().unwrap().iter().filter(|r| r.trace_id == trace_id).count(), 2);
+            assert_eq!(
+                stored.request_metadata.as_ref().unwrap()["dimensions"]["image_count"],
+                if failing { 1 } else { 2 }
+            );
+            assert_eq!(
+                seen_execution_runtime
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|r| r.trace_id == trace_id)
+                    .count(),
+                2
+            );
         }
     }
 

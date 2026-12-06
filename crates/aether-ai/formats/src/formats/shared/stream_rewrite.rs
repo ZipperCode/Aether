@@ -943,7 +943,10 @@ impl ResponsesCompatState {
         let item_done = kind == Some("response.output_item.done");
         let completed = matches!(kind, Some("response.completed" | "response.done"));
         let terminal = completed
-            || matches!(kind, Some("response.incomplete" | "response.failed" | "error"))
+            || matches!(
+                kind,
+                Some("response.incomplete" | "response.failed" | "error")
+            )
             || openai_stream_payload_is_terminal_error(&value);
         if terminal {
             if self.terminal_seen {
@@ -1034,7 +1037,10 @@ impl ResponsesCompatState {
         }
         self.terminal_seen = true;
         self.done_seen = true;
-        let model = self.model.as_deref().or_else(|| context.get("model").and_then(Value::as_str));
+        let model = self
+            .model
+            .as_deref()
+            .or_else(|| context.get("model").and_then(Value::as_str));
         let mut response = json!({
             "id": self.response_id.as_deref().unwrap_or("resp-local-stream"),
             "object": "response",
@@ -1627,26 +1633,47 @@ data: {\"type\":\"response.output_item.added\",\"response_id\":\"resp_123\",\"ou
     #[test]
     fn responses_compat_conversion_observes_chat_and_gemini_finish_on_third_party_routes() {
         for (source, delta, finish, usage) in [
-            ("openai:chat", json!({"choices":[{"delta":{"content":"partial"}}]}),
+            (
+                "openai:chat",
+                json!({"choices":[{"delta":{"content":"partial"}}]}),
                 json!({"choices":[{"delta":{},"finish_reason":"length"}]}),
-                json!({"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":3}})),
-            ("gemini:generate_content", json!({"candidates":[{"content":{"parts":[{"text":"partial"}]}}]}),
+                json!({"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":3}}),
+            ),
+            (
+                "gemini:generate_content",
+                json!({"candidates":[{"content":{"parts":[{"text":"partial"}]}}]}),
                 json!({"candidates":[{"finishReason":"MAX_TOKENS"}]}),
-                json!({"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":3}})),
+                json!({"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":3}}),
+            ),
         ] {
             let context = json!({"client_api_format":"openai:responses", "provider_api_format":source,
                 "upstream_url":"https://proxy.example/v1", "needs_conversion":true});
             for has_finish in [false, true] {
                 let mut rewriter = maybe_build_ai_surface_stream_rewriter(Some(&context)).unwrap();
                 let mut output = Vec::new();
-                for event in std::iter::once(&delta).chain(has_finish.then_some(&finish)).chain([&usage]) {
-                    output.extend(rewriter.push_chunk(&super::encode_json_sse(None, event).unwrap()).unwrap());
+                for event in std::iter::once(&delta)
+                    .chain(has_finish.then_some(&finish))
+                    .chain([&usage])
+                {
+                    output.extend(
+                        rewriter
+                            .push_chunk(&super::encode_json_sse(None, event).unwrap())
+                            .unwrap(),
+                    );
                 }
                 output.extend(rewriter.finish().unwrap());
                 let wire = std::str::from_utf8(&output).unwrap();
                 assert!(wire.contains("partial"));
-                assert_eq!(wire.matches("event: response.failed\n").count(), usize::from(!has_finish), "{wire}");
-                assert_eq!(wire.matches("event: response.incomplete\n").count(), usize::from(has_finish), "{wire}");
+                assert_eq!(
+                    wire.matches("event: response.failed\n").count(),
+                    usize::from(!has_finish),
+                    "{wire}"
+                );
+                assert_eq!(
+                    wire.matches("event: response.incomplete\n").count(),
+                    usize::from(has_finish),
+                    "{wire}"
+                );
                 assert!(!wire.contains("event: response.completed\n"));
                 if !has_finish {
                     assert!(wire.contains("stream_missing_terminal_event"), "{wire}");
@@ -1665,9 +1692,13 @@ data: {\"type\":\"response.output_item.added\",\"response_id\":\"resp_123\",\"ou
         for (status, output) in [("completed", None), ("incomplete", Some(json!([])))] {
             let mut rewriter = maybe_build_ai_surface_stream_rewriter(Some(&context)).unwrap();
             for (index, item) in [(1, &message), (0, &reasoning)] {
-                let event = super::encode_json_sse(Some("response.output_item.done"), &json!({
-                    "output_index":index, "item":item
-                })).unwrap();
+                let event = super::encode_json_sse(
+                    Some("response.output_item.done"),
+                    &json!({
+                        "output_index":index, "item":item
+                    }),
+                )
+                .unwrap();
                 assert_eq!(rewriter.push_chunk(&event).unwrap(), event);
             }
             let mut response = json!({"status":status});
@@ -1676,7 +1707,8 @@ data: {\"type\":\"response.output_item.added\",\"response_id\":\"resp_123\",\"ou
                 response["incomplete_details"] = json!({"reason":"max_output_tokens"});
             }
             let event_type = format!("response.{status}");
-            let event = super::encode_json_sse(Some(&event_type), &json!({"response":response})).unwrap();
+            let event =
+                super::encode_json_sse(Some(&event_type), &json!({"response":response})).unwrap();
             let mut rewriter = rewriter.into_owned();
             let raw = rewriter.push_chunk(&event).unwrap();
             assert!(rewriter.finish().unwrap().is_empty());
@@ -1684,7 +1716,10 @@ data: {\"type\":\"response.output_item.added\",\"response_id\":\"resp_123\",\"ou
             assert_eq!(result["type"], event_type);
             assert_eq!(result["response"]["output"], json!([reasoning, message]));
             assert_eq!(result["response"]["output_text"], "answer");
-            assert_eq!(result["response"]["incomplete_details"], response["incomplete_details"]);
+            assert_eq!(
+                result["response"]["incomplete_details"],
+                response["incomplete_details"]
+            );
         }
     }
 
@@ -1697,7 +1732,10 @@ data: {\"type\":\"response.output_item.added\",\"response_id\":\"resp_123\",\"ou
             "event: response.completed\ndata: {\"response\":{\"status\":\"completed\",\"created_at\":1,\"completed_at\":2,\"output_text\":\"\",\"output\":[{\"id\":\"final\"}]}}\n\n",
             "data: [DONE]\n\n"
         );
-        assert_eq!(rewriter.push_chunk(wire.as_bytes()).unwrap(), wire.as_bytes());
+        assert_eq!(
+            rewriter.push_chunk(wire.as_bytes()).unwrap(),
+            wire.as_bytes()
+        );
         assert!(rewriter.finish().unwrap().is_empty());
     }
 
@@ -1709,13 +1747,21 @@ data: {\"type\":\"response.output_item.added\",\"response_id\":\"resp_123\",\"ou
             let mut rewriter = maybe_build_ai_surface_stream_rewriter(Some(&context)).unwrap();
             let created = b"event: response.created\ndata: {\"response\":{\"id\":\"r\",\"model\":\"gpt\",\"created_at\":123}}\n\n";
             assert_eq!(rewriter.push_chunk(created).unwrap(), created.as_slice());
-            let done_item = super::encode_json_sse(Some("response.output_item.done"), &json!({
-                "item": item, "output_index":0, "sequence_number":7
-            })).unwrap();
+            let done_item = super::encode_json_sse(
+                Some("response.output_item.done"),
+                &json!({
+                    "item": item, "output_index":0, "sequence_number":7
+                }),
+            )
+            .unwrap();
             let mut wire = rewriter.push_chunk(&done_item).unwrap();
             wire.extend(rewriter.push_chunk(b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"more\",\"sequence_number\":8}").unwrap());
             if early_done {
-                wire.extend(rewriter.push_chunk(b"\n\ndata: [DONE]\n\ndata: [DONE]\n\n").unwrap());
+                wire.extend(
+                    rewriter
+                        .push_chunk(b"\n\ndata: [DONE]\n\ndata: [DONE]\n\n")
+                        .unwrap(),
+                );
             }
             wire.extend(rewriter.finish().unwrap());
             assert!(rewriter.finish().unwrap().is_empty());

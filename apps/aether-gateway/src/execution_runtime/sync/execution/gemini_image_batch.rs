@@ -62,11 +62,18 @@ impl GeminiImageBatch {
         if self.bytes > crate::headers::max_internal_buffered_body_bytes() {
             return Err(InvalidGeminiProviderSuccess::MissingVisibleOutput);
         }
-        let event = delivery.map(|delivery| {
-            aether_ai_formats::formats::shared::image_bridge::gemini_batch_image_event(
-                &candidate, response.get("usageMetadata"), self.candidates.len(), delivery.edit,
-            ).map(Bytes::from).ok_or(InvalidGeminiProviderSuccess::MissingVisibleOutput)
-        }).transpose()?;
+        let event = delivery
+            .map(|delivery| {
+                aether_ai_formats::formats::shared::image_bridge::gemini_batch_image_event(
+                    &candidate,
+                    response.get("usageMetadata"),
+                    self.candidates.len(),
+                    delivery.edit,
+                )
+                .map(Bytes::from)
+                .ok_or(InvalidGeminiProviderSuccess::MissingVisibleOutput)
+            })
+            .transpose()?;
         self.candidates.push(candidate);
         if let Some(usage) = response.get("usageMetadata").and_then(Value::as_object) {
             for (name, value) in usage {
@@ -105,8 +112,12 @@ impl ImageDelivery {
             self.last = Some(event);
         } else {
             let (resume, wait) = oneshot::channel();
-            self.tx.send((event, resume)).await.map_err(|_| GatewayError::Internal("image response closed".into()))?;
-            wait.await.map_err(|_| GatewayError::Internal("image response closed".into()))?;
+            self.tx
+                .send((event, resume))
+                .await
+                .map_err(|_| GatewayError::Internal("image response closed".into()))?;
+            wait.await
+                .map_err(|_| GatewayError::Internal("image response closed".into()))?;
         }
         Ok(())
     }
@@ -121,22 +132,49 @@ pub(in crate::execution_runtime) async fn execute_gemini_image_batch_stream(
     retry_scope: Option<&mut AiAttemptRetryScope>,
     retry_fallback: Option<&mut Option<Response<Body>>>,
 ) -> Result<Option<Response<Body>>, GatewayError> {
-    let edit = context.as_ref().and_then(|v| v.pointer("/image_request/operation")).and_then(Value::as_str) == Some("edit");
+    let edit = context
+        .as_ref()
+        .and_then(|v| v.pointer("/image_request/operation"))
+        .and_then(Value::as_str)
+        == Some("edit");
     let request_id = plan.request_id.clone();
     let candidate_id = plan.candidate_id.clone();
     let (tx, mut rx) = mpsc::channel(1);
     let owned = (state.clone(), trace_id.to_owned(), decision.clone());
     let mut execution = Box::pin(async move {
         let (state, trace_id, decision) = owned;
-        let mut delivery = ImageDelivery { tx, edit, last: None };
+        let mut delivery = ImageDelivery {
+            tx,
+            edit,
+            last: None,
+        };
         let mut scope = AiAttemptRetryScope::Candidate;
         let mut fallback = None;
-        let path = context.as_ref().and_then(|v| v["request_path"].as_str()).unwrap_or(if edit { "/v1/images/edits" } else { "/v1/images/generations" }).to_owned();
+        let path = context
+            .as_ref()
+            .and_then(|v| v["request_path"].as_str())
+            .unwrap_or(if edit {
+                "/v1/images/edits"
+            } else {
+                "/v1/images/generations"
+            })
+            .to_owned();
         let result = super::execute_execution_runtime_sync_impl(
-            &state, &path, plan, &trace_id, &decision, super::OPENAI_IMAGE_SYNC_PLAN_KIND,
-            Some(OPENAI_IMAGE_SYNC_FINALIZE_REPORT_KIND.into()), context, false, None,
-            Some(&mut delivery), Some(&mut scope), Some(&mut fallback),
-        ).await;
+            &state,
+            &path,
+            plan,
+            &trace_id,
+            &decision,
+            super::OPENAI_IMAGE_SYNC_PLAN_KIND,
+            Some(OPENAI_IMAGE_SYNC_FINALIZE_REPORT_KIND.into()),
+            context,
+            false,
+            None,
+            Some(&mut delivery),
+            Some(&mut scope),
+            Some(&mut fallback),
+        )
+        .await;
         (result, delivery.last, scope, fallback)
     });
 
@@ -179,6 +217,12 @@ pub(in crate::execution_runtime) async fn execute_gemini_image_batch_stream(
         yield Ok(Bytes::from(format!("event: {name}\ndata: {}\n\n", json!({"type":name,"error":error}))));
     };
     let headers = BTreeMap::from([("content-type".into(), "text/event-stream".into())]);
-    let response = build_client_response_from_parts(200, &headers, Body::from_stream(body), trace_id, Some(decision))?;
+    let response = build_client_response_from_parts(
+        200,
+        &headers,
+        Body::from_stream(body),
+        trace_id,
+        Some(decision),
+    )?;
     attach_control_metadata_headers(response, Some(&request_id), candidate_id.as_deref()).map(Some)
 }

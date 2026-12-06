@@ -12,7 +12,10 @@ pub(crate) fn required_stream_end(format: &str, context: &Value) -> Option<&'sta
         FormatId::ClaudeMessages => Some("Anthropic stop_reason or message_stop"),
         FormatId::OpenAiChat | FormatId::GeminiGenerateContent => {
             if matches!(
-                context.get("client_api_format").and_then(Value::as_str).and_then(FormatId::parse),
+                context
+                    .get("client_api_format")
+                    .and_then(Value::as_str)
+                    .and_then(FormatId::parse),
                 Some(FormatId::OpenAiResponses | FormatId::OpenAiResponsesCompact)
             ) {
                 return Some(if format == FormatId::OpenAiChat {

@@ -1019,11 +1019,20 @@ async fn pause_blocks_attempt<Attempt: AiExecutionAttempt>(
 ) -> bool {
     let plan = attempt.execution_plan();
     match crate::orchestration::antigravity_pool_pause_blocks_plan(
-        state, plan, attempt.report_context_ref(),
-    ).await {
+        state,
+        plan,
+        attempt.report_context_ref(),
+    )
+    .await
+    {
         Ok(paused) => paused,
         Err(error) => {
-            let changing_key = tracker.state.lock().await.by_provider.get(&plan.provider_id)
+            let changing_key = tracker
+                .state
+                .lock()
+                .await
+                .by_provider
+                .get(&plan.provider_id)
                 .is_some_and(|previous| previous.last_key_id != plan.key_id);
             warn!(event_name = "antigravity_pause_read_unavailable", provider_id = %plan.provider_id,
                 skip_key_transfer = changing_key, ?error,
@@ -3268,10 +3277,14 @@ mod tests {
         let state = AppState::new().unwrap(); // No transport snapshot for this materialized plan.
         let tracker = ProviderTransferTracker::default();
         let mut attempt = TransferTestAttempt {
-            label: "first", plan: test_plan(None),
+            label: "first",
+            plan: test_plan(None),
             report_context: json!({"envelope_name":"antigravity:v1internal"}),
         };
-        for report in [attempt.report_context.clone(), json!({"local_failover_policy":{"provider_type":"antigravity", "max_retries":99}})] {
+        for report in [
+            attempt.report_context.clone(),
+            json!({"local_failover_policy":{"provider_type":"antigravity", "max_retries":99}}),
+        ] {
             let policy = resolve_local_failover_policy(&state, &attempt.plan, Some(&report)).await;
             assert_eq!(policy.provider_type, "antigravity");
             assert_eq!(policy.max_retries, None);

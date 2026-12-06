@@ -276,16 +276,6 @@ pub(crate) fn internal_finalize_report_kind_is_supported(report_kind: &str) -> b
     )
 }
 
-#[cfg(test)]
-mod decisions_tests {
-    #[test]
-    fn accepts_decisions_sync_finalize() {
-        assert!(super::internal_finalize_report_kind_is_supported(
-            "gemini_decisions_sync_finalize"
-        ));
-    }
-}
-
 pub(crate) async fn maybe_build_internal_finalize_video_response(
     state: &AppState,
     trace_id: &str,
@@ -532,4 +522,14 @@ pub(crate) fn build_management_token_payload(
         payload["user"] = build_management_token_user_payload(user);
     }
     payload
+}
+
+#[cfg(test)]
+mod decisions_tests {
+    #[test]
+    fn accepts_decisions_sync_finalize() {
+        assert!(super::internal_finalize_report_kind_is_supported(
+            "gemini_decisions_sync_finalize"
+        ));
+    }
 }

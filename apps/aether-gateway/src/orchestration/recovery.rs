@@ -72,8 +72,13 @@ fn antigravity_request_stop(
         match detail.get("@type").and_then(Value::as_str) {
             Some("type.googleapis.com/google.rpc.ErrorInfo") => {
                 match detail.get("reason").and_then(Value::as_str) {
-                    Some("POLICY_VIOLATION" | "TOS_VIOLATION" | "ACCOUNT_DISABLED"
-                        | "ACCOUNT_SUSPENDED" | "VALIDATION_REQUIRED") => {
+                    Some(
+                        "POLICY_VIOLATION"
+                        | "TOS_VIOLATION"
+                        | "ACCOUNT_DISABLED"
+                        | "ACCOUNT_SUSPENDED"
+                        | "VALIDATION_REQUIRED",
+                    ) => {
                         return Some(LocalFailoverClassification::StopErrorPattern);
                     }
                     Some("RATE_LIMIT_EXCEEDED") => rate_limit = true,
@@ -115,7 +120,9 @@ pub(crate) fn analyze_local_failover(
     if matches!(input.status_code, 400 | 403 | 409 | 429)
         && policy.provider_type.eq_ignore_ascii_case("antigravity")
     {
-        let body = input.response_text.and_then(|text| serde_json::from_str(text).ok());
+        let body = input
+            .response_text
+            .and_then(|text| serde_json::from_str(text).ok());
         if let Some(classification) = antigravity_request_stop(
             input.status_code,
             body.as_ref(),
@@ -280,10 +287,24 @@ mod tests {
                 &LocalFailoverPolicy::default(),
                 LocalFailoverInput::new(
                     400,
-                    Some("{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long\"}}")
+                    Some("{\"error\":{\"message\":\"Unsupported parameter: max_tokens is not supported with this model\"}}")
                 )
             ),
             LocalFailoverDecision::RetryNextCandidate
+        );
+    }
+
+    #[test]
+    fn recovery_stops_context_overflow_failover() {
+        assert_eq!(
+            recover_local_failover_decision(
+                &LocalFailoverPolicy::default(),
+                LocalFailoverInput::new(
+                    400,
+                    Some("{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long\"}}")
+                )
+            ),
+            LocalFailoverDecision::StopLocalFailover
         );
     }
 

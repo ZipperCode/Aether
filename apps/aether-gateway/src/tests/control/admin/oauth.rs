@@ -10865,16 +10865,18 @@ async fn gateway_antigravity_initialize_project_onboards_when_no_project_impl() 
     assert_eq!(payload["onboarded"], true);
 
     // 验证实际执行计划与请求体字段
-    let plans = execution_plans.lock().expect("mutex");
-    let onboard_plans = plans
-        .iter()
-        .filter(|p| p.url.ends_with("/v1internal:onboardUser"))
-        .collect::<Vec<_>>();
-    assert_eq!(onboard_plans.len(), 2);
-    let first_body = onboard_plans[0].body.json_body.as_ref().expect("body json");
-    assert_eq!(first_body["tier_id"], "free-tier");
-    assert_eq!(first_body["metadata"]["ide_type"], "ANTIGRAVITY");
-    assert_eq!(first_body["metadata"]["ide_name"], "antigravity");
+    {
+        let plans = execution_plans.lock().expect("mutex");
+        let onboard_plans = plans
+            .iter()
+            .filter(|p| p.url.ends_with("/v1internal:onboardUser"))
+            .collect::<Vec<_>>();
+        assert_eq!(onboard_plans.len(), 2);
+        let first_body = onboard_plans[0].body.json_body.as_ref().expect("body json");
+        assert_eq!(first_body["tier_id"], "free-tier");
+        assert_eq!(first_body["metadata"]["ide_type"], "ANTIGRAVITY");
+        assert_eq!(first_body["metadata"]["ide_name"], "antigravity");
+    }
 
     // 验证仓储持久化状态：project_id 与 status 均落盘
     let stored_key = provider_catalog_repository
@@ -10988,10 +10990,12 @@ async fn gateway_antigravity_initialize_project_is_idempotent_with_existing_proj
     assert_eq!(payload["onboarded"], false);
 
     // Existing project MUST NOT call onboardUser
-    let plans = execution_plans.lock().expect("mutex");
-    assert!(!plans
-        .iter()
-        .any(|p| p.url.ends_with("/v1internal:onboardUser")));
+    {
+        let plans = execution_plans.lock().expect("mutex");
+        assert!(!plans
+            .iter()
+            .any(|p| p.url.ends_with("/v1internal:onboardUser")));
+    }
     let stored_key = provider_catalog_repository
         .list_keys_by_ids(&["key-antigravity-existing".to_string()])
         .await

@@ -401,7 +401,10 @@ async fn record_sync_attempt_forced_terminal_state(
     }
 
     let mut usage_data = build_usage_event_data_seed(&plan, report_context.as_ref());
-    if let Some(measured) = report_context.as_ref().and_then(|ctx| ctx.get("completed_gemini_image_usage")) {
+    if let Some(measured) = report_context
+        .as_ref()
+        .and_then(|ctx| ctx.get("completed_gemini_image_usage"))
+    {
         usage_data.input_tokens = measured["promptTokenCount"].as_u64();
         usage_data.output_tokens = measured["candidatesTokenCount"].as_u64();
         usage_data.total_tokens = measured["totalTokenCount"].as_u64();
@@ -713,11 +716,22 @@ async fn record_sync_terminal_usage(
         .filter(|_| payload.status_code >= 400)
         .and_then(|ctx| ctx.get("completed_gemini_image_usage"))
     {
-        let mut seed = aether_usage_runtime::build_sync_terminal_usage_seed(context_seed, payload_seed);
-        seed.standardized_usage = Some(aether_usage_runtime::map_usage(measured, "gemini:generate_content"));
+        let mut seed =
+            aether_usage_runtime::build_sync_terminal_usage_seed(context_seed, payload_seed);
+        seed.standardized_usage = Some(aether_usage_runtime::map_usage(
+            measured,
+            "gemini:generate_content",
+        ));
         match aether_usage_runtime::build_terminal_usage_event_from_seed(seed) {
-            Ok(event) => state.usage_runtime.submit_terminal_event(state.usage_lifecycle_data_state().as_ref(), event).await,
-            Err(error) => warn!(%error, request_id = %plan.request_id, "cannot record partial Gemini image usage"),
+            Ok(event) => {
+                state
+                    .usage_runtime
+                    .submit_terminal_event(state.usage_lifecycle_data_state().as_ref(), event)
+                    .await
+            }
+            Err(error) => {
+                warn!(%error, request_id = %plan.request_id, "cannot record partial Gemini image usage")
+            }
         }
         return;
     }

@@ -2070,39 +2070,42 @@ mod tests {
         assert_eq!(summary.failed, 0);
         assert_eq!(summary.blocked, 0);
 
-        let plans = seen_plans.lock().expect("mutex should lock");
-        assert!(plans.iter().any(|plan| plan.url.contains("wham/usage")));
-        assert!(plans
-            .iter()
-            .any(|plan| plan.url.contains("fetchAvailableModels")));
-        let urls = plans
-            .iter()
-            .map(|plan| plan.url.as_str())
-            .collect::<Vec<_>>();
-        assert!(
-            plans.iter().all(|plan| {
-                plan.url.contains("wham/usage")
-                    || plan.url.contains("wham/rate-limit-reset-credits")
-                    || plan.url.contains("loadCodeAssist")
-                    || plan.url.contains("fetchAvailableModels")
-                    || plan.url.contains("retrieveUserQuota")
-            }),
-            "unexpected quota refresh urls: {urls:?}"
-        );
-        let auth_headers = plans
-            .iter()
-            .filter_map(|plan| {
-                plan.headers
-                    .iter()
-                    .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-                    .map(|(_, value)| value.as_str())
-            })
-            .collect::<Vec<_>>();
-        assert!(auth_headers.contains(&"Bearer ya29.key-codex-runtime"));
-        assert!(auth_headers.contains(&"Bearer ya29.key-ant-runtime"));
-        assert!(auth_headers.iter().all(|header| {
-            *header == "Bearer ya29.key-codex-runtime" || *header == "Bearer ya29.key-ant-runtime"
-        }));
+        {
+            let plans = seen_plans.lock().expect("mutex should lock");
+            assert!(plans.iter().any(|plan| plan.url.contains("wham/usage")));
+            assert!(plans
+                .iter()
+                .any(|plan| plan.url.contains("fetchAvailableModels")));
+            let urls = plans
+                .iter()
+                .map(|plan| plan.url.as_str())
+                .collect::<Vec<_>>();
+            assert!(
+                plans.iter().all(|plan| {
+                    plan.url.contains("wham/usage")
+                        || plan.url.contains("wham/rate-limit-reset-credits")
+                        || plan.url.contains("loadCodeAssist")
+                        || plan.url.contains("fetchAvailableModels")
+                        || plan.url.contains("retrieveUserQuota")
+                }),
+                "unexpected quota refresh urls: {urls:?}"
+            );
+            let auth_headers = plans
+                .iter()
+                .filter_map(|plan| {
+                    plan.headers
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                        .map(|(_, value)| value.as_str())
+                })
+                .collect::<Vec<_>>();
+            assert!(auth_headers.contains(&"Bearer ya29.key-codex-runtime"));
+            assert!(auth_headers.contains(&"Bearer ya29.key-ant-runtime"));
+            assert!(auth_headers.iter().all(|header| {
+                *header == "Bearer ya29.key-codex-runtime"
+                    || *header == "Bearer ya29.key-ant-runtime"
+            }));
+        }
 
         let stored_scores = state
             .data

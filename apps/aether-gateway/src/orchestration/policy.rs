@@ -60,7 +60,11 @@ pub(crate) struct LocalFailoverRegexRule {
 
 pub(super) fn materialized_antigravity(report: Option<&Value>) -> bool {
     let Some(report) = report else { return false };
-    if let Some(provider_type) = report.pointer("/local_failover_policy/provider_type").and_then(Value::as_str).filter(|ty| !ty.trim().is_empty()) {
+    if let Some(provider_type) = report
+        .pointer("/local_failover_policy/provider_type")
+        .and_then(Value::as_str)
+        .filter(|ty| !ty.trim().is_empty())
+    {
         return provider_type.trim().eq_ignore_ascii_case("antigravity");
     }
     report.get("envelope_name").and_then(Value::as_str) == Some("antigravity:v1internal")

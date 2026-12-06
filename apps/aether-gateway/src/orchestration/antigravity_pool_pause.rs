@@ -181,8 +181,11 @@ async fn antigravity_pool_pause_blocks_provider(
     };
     let record = serde_json::from_str::<AntigravityPoolPauseRecord>(&value)
         .map_err(|_| GatewayError::Internal("invalid Antigravity pause record".to_string()))?;
-    if record.version != ANTIGRAVITY_POOL_PAUSE_RECORD_VERSION || record.provider_id != provider_id {
-        return Err(GatewayError::Internal("unrecognized Antigravity pause record".to_string()));
+    if record.version != ANTIGRAVITY_POOL_PAUSE_RECORD_VERSION || record.provider_id != provider_id
+    {
+        return Err(GatewayError::Internal(
+            "unrecognized Antigravity pause record".to_string(),
+        ));
     }
     let blocks = record.deadline_unix_secs > now_unix_secs;
     if !blocks {
@@ -201,22 +204,35 @@ pub(crate) async fn antigravity_pool_pause_blocks_plan(
     plan: &ExecutionPlan,
     report: Option<&Value>,
 ) -> Result<bool, GatewayError> {
-    let budget = state.frontdoor_runtime_guards.local_execution_planning_timeout;
-    let snapshot = tokio::time::timeout(budget, state.read_provider_transport_snapshot(
-        &plan.provider_id, &plan.endpoint_id, &plan.key_id,
-    )).await;
+    let budget = state
+        .frontdoor_runtime_guards
+        .local_execution_planning_timeout;
+    let snapshot = tokio::time::timeout(
+        budget,
+        state.read_provider_transport_snapshot(&plan.provider_id, &plan.endpoint_id, &plan.key_id),
+    )
+    .await;
     let transport = match snapshot {
         Ok(Ok(Some(transport))) => transport,
         _ if !super::policy::materialized_antigravity(report) => return Ok(false),
-        _ => return Err(GatewayError::Internal("Antigravity pause config unavailable".to_string())),
+        _ => {
+            return Err(GatewayError::Internal(
+                "Antigravity pause config unavailable".to_string(),
+            ))
+        }
     };
-    tokio::time::timeout(budget, antigravity_pool_pause_blocks_provider(
-        state.runtime_state.as_ref(),
-        &transport.provider.id,
-        &transport.provider.provider_type,
-        transport.provider.config.as_ref(),
-        current_unix_secs(),
-    )).await.map_err(|err| GatewayError::Internal(err.to_string()))?
+    tokio::time::timeout(
+        budget,
+        antigravity_pool_pause_blocks_provider(
+            state.runtime_state.as_ref(),
+            &transport.provider.id,
+            &transport.provider.provider_type,
+            transport.provider.config.as_ref(),
+            current_unix_secs(),
+        ),
+    )
+    .await
+    .map_err(|err| GatewayError::Internal(err.to_string()))?
 }
 
 /// Stops the triggering request itself, before another already-materialized plan runs.
@@ -230,9 +246,13 @@ pub(crate) async fn antigravity_pool_pause_stops_failover(
         return false;
     }
     let transport = match tokio::time::timeout(
-        state.frontdoor_runtime_guards.local_execution_planning_timeout,
+        state
+            .frontdoor_runtime_guards
+            .local_execution_planning_timeout,
         state.read_provider_transport_snapshot(&plan.provider_id, &plan.endpoint_id, &plan.key_id),
-    ).await {
+    )
+    .await
+    {
         Ok(Ok(Some(transport))) => transport,
         Ok(Ok(None)) => return false,
         _ => {
@@ -252,7 +272,9 @@ pub(crate) async fn antigravity_pool_pause_stops_failover(
         return false;
     }
     if let Err(err) = tokio::time::timeout(
-        state.frontdoor_runtime_guards.local_execution_planning_timeout,
+        state
+            .frontdoor_runtime_guards
+            .local_execution_planning_timeout,
         record_antigravity_pool_pause_response(state, &transport),
     )
     .await

@@ -1022,7 +1022,7 @@ impl AntigravityHttpHarness {
                 "antigravity",
                 None,
                 now_unix_secs,
-                pool_config.score_rules.clone(),
+                pool_config.score_rules,
             );
             self.pool_score_repository
                 .upsert_pool_member_score(score)
@@ -1222,12 +1222,21 @@ fn antigravity_generation_plan_supported(
         body_json.get("project").and_then(serde_json::Value::as_str),
         Some(expected_project)
     );
-    assert_eq!(
-        body_json
-            .pointer("/request/generationConfig/temperature")
-            .and_then(serde_json::Value::as_f64),
-        Some(0.2)
-    );
+    let temperature = body_json
+        .pointer("/request/generationConfig/temperature")
+        .and_then(serde_json::Value::as_f64);
+    if (plan_model == "gemini-3.8-flash" || plan_model.starts_with("gemini-4-"))
+        && body_json
+            .pointer("/request/x_aether_effort_probe")
+            .is_none()
+    {
+        assert!(
+            matches!(temperature, None | Some(0.2)),
+            "unexpected temperature {temperature:?} on {plan_model}"
+        );
+    } else {
+        assert_eq!(temperature, Some(0.2));
+    }
     (plan_model, supported)
 }
 
@@ -3829,17 +3838,94 @@ fn gateway_antigravity_generic_rate_limit_remains_account_scoped() {
     );
 }
 
-// 没有 Retry-After、模型标识或额度证据的 429 只能触发临时冷却，不能标为额度耗尽。
+// 没有 Retry-After、RATE_LIMIT_EXCEEDED 或额度证据的裸 429 RESOURCE_EXHAUSTED 按单次风险响应停止候选切换，
+// 直接透传上游 429，且不能标为持久封禁或模型额度耗尽。
 #[test]
 fn gateway_antigravity_bare_resource_exhausted_remains_transient() {
     run_gemini_cli_sync_test(
         "gateway_antigravity_bare_resource_exhausted_remains_transient",
-        || {
-            gateway_antigravity_generic_rate_limit_remains_account_scoped_impl(
-                AntigravityUpstreamErrorKind::BareResourceExhausted,
-            )
-        },
+        gateway_antigravity_bare_resource_exhausted_stops_failover_without_quota_exhaustion_impl,
     );
+}
+
+async fn gateway_antigravity_bare_resource_exhausted_stops_failover_without_quota_exhaustion_impl()
+{
+    let mode_label = "pool";
+    let primary_model = ANTIGRAVITY_RUNTIME_PRIMARY_MODEL;
+    let secondary_model = ANTIGRAVITY_RUNTIME_SECONDARY_MODEL;
+    let primary_global_model = ANTIGRAVITY_RUNTIME_PRIMARY_GLOBAL_MODEL;
+    let harness =
+        start_antigravity_http_harness(antigravity_runtime_quota_http_config(mode_label, true))
+            .await;
+    let key_a_id = harness.key_a_id.clone();
+    harness.materialize_pool_scores().await;
+    let counts = || harness.model_generation_counts(primary_model, secondary_model);
+
+    assert_gemini_model_completion(
+        harness
+            .send_generate_model_with_thinking_level(
+                primary_global_model,
+                "high",
+                "step1-primary-warmup",
+            )
+            .await,
+        mode_label,
+        "step1-primary-warmup",
+        primary_model,
+    )
+    .await;
+    let baseline = counts();
+    assert_eq!(baseline, (1, 0, 0, 0));
+
+    harness.set_generation_rate_limit_error(
+        true,
+        primary_model,
+        1,
+        AntigravityUpstreamErrorKind::BareResourceExhausted,
+    );
+    let response = harness
+        .send_generate_model_with_thinking_level(
+            primary_global_model,
+            "high",
+            "step2-bare-resource-exhausted",
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let after = counts();
+    assert_eq!(
+        after,
+        (2, 0, 0, 0),
+        "{mode_label}/step2-bare-resource-exhausted: bare RESOURCE_EXHAUSTED must stop without switching to account B"
+    );
+    let penalty = harness.read_penalty_snapshot(&key_a_id).await;
+    assert!(
+        penalty
+            .pool_hard_states
+            .contains(&PoolMemberHardState::Cooldown),
+        "{mode_label}/step2-bare-resource-exhausted: bare RESOURCE_EXHAUSTED must keep transient cooldown, got {:?}",
+        penalty.pool_hard_states
+    );
+    assert!(
+        !penalty
+            .pool_hard_states
+            .contains(&PoolMemberHardState::QuotaExhausted),
+        "{mode_label}/step2-bare-resource-exhausted: bare RESOURCE_EXHAUSTED must not mark model quota exhausted"
+    );
+
+    assert_gemini_model_completion(
+        harness
+            .send_generate_model_with_thinking_level(
+                primary_global_model,
+                "high",
+                "step3-next-request-routes-to-b",
+            )
+            .await,
+        mode_label,
+        "step3-next-request-routes-to-b",
+        primary_model,
+    )
+    .await;
+    assert_eq!(counts(), (2, 0, 1, 0));
 }
 
 async fn gateway_antigravity_generic_rate_limit_remains_account_scoped_impl(
@@ -3932,8 +4018,7 @@ async fn gateway_antigravity_generic_rate_limit_remains_account_scoped_impl(
     assert!(
         penalty
             .pool_hard_states
-            .iter()
-            .any(|state| *state == PoolMemberHardState::Cooldown),
+            .contains(&PoolMemberHardState::Cooldown),
         "{mode_label}/step2-account-rate-limit: a genuine rate limit must keep the account Pool member in Cooldown, got {:?}",
         penalty.pool_hard_states
     );
@@ -4958,7 +5043,7 @@ async fn gateway_antigravity_joint_group_quota_restores_serving_impl() {
             (1, b_count),
         )
         .await;
-        // 仍为 0 的短窗口已禁用，不能阻挡有正周额度的 A。
+        // 显式禁用的短窗口按族阻断调度；后续新观测恢复包含且重置期限已过时重新放行。
         harness
             .mock_state
             .lock()
@@ -4978,8 +5063,8 @@ async fn gateway_antigravity_joint_group_quota_restores_serving_impl() {
             ANTIGRAVITY_RUNTIME_PRIMARY_MODEL,
             &body,
             false,
-            StatusCode::OK,
-            (2, b_count),
+            StatusCode::SERVICE_UNAVAILABLE,
+            (1, b_count),
         )
         .await;
         harness
@@ -5002,7 +5087,7 @@ async fn gateway_antigravity_joint_group_quota_restores_serving_impl() {
             &body,
             false,
             StatusCode::OK,
-            (3, b_count),
+            (2, b_count),
         )
         .await;
     }

@@ -841,9 +841,11 @@ pub(super) async fn maybe_build_local_models_route_response(
                             .await
                             .unwrap_or_default()
                             .contains(&model_id);
-                    let Some(configs) =
-                        load_gemini_model_configs(state, std::slice::from_ref(&row.global_model_name))
-                            .await
+                    let Some(configs) = load_gemini_model_configs(
+                        state,
+                        std::slice::from_ref(&row.global_model_name),
+                    )
+                    .await
                     else {
                         return Some(build_models_read_fallback_response(
                             request_context,

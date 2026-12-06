@@ -178,11 +178,19 @@ fn assert_plan_selection(
         Some(expected_level),
         "{mode_label}/{step}: upstream envelope must carry the canonical thinking level"
     );
+    let expected_temperature = if (expected_model == "gemini-3.8-flash"
+        || expected_model.starts_with("gemini-4-"))
+        && plan.pointer("/request/x_aether_effort_probe").is_none()
+    {
+        None
+    } else {
+        Some(0.2)
+    };
     assert_eq!(
         plan.pointer("/request/generationConfig/temperature")
             .and_then(Value::as_f64),
-        Some(0.2),
-        "{mode_label}/{step}: numeric temperature must survive into the upstream envelope"
+        expected_temperature,
+        "{mode_label}/{step}: temperature handling mismatch for {expected_model}"
     );
 }
 

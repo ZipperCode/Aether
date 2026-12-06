@@ -19,6 +19,7 @@ pub enum StreamFrameType {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum StreamFramePayload {
     Headers {
         status_code: u16,
