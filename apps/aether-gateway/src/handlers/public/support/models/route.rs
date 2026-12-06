@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::future::Future;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -92,6 +92,31 @@ fn build_models_read_fallback_response(
         }
         _ => build_empty_models_list_response(api_format),
     }
+}
+
+async fn load_gemini_model_configs(
+    state: &AppState,
+    model_names: &[String],
+) -> Option<BTreeMap<String, Value>> {
+    if !state.has_global_model_data_reader() {
+        return Some(BTreeMap::new());
+    }
+    let models = await_models_route_read(
+        "gemini_model_configs",
+        futures_util::future::try_join_all(
+            model_names
+                .iter()
+                .map(|name| state.get_public_global_model_by_name(name)),
+        ),
+    )
+    .await?;
+    Some(
+        models
+            .into_iter()
+            .flatten()
+            .filter_map(|model| model.config.map(|config| (model.name, config)))
+            .collect(),
+    )
 }
 
 /// 按稳定调度字段排序 Codex 候选，确保目录投影在节点间可复现。
@@ -377,6 +402,7 @@ fn build_claude_catalog_model_detail_response(row: &StoredModelCatalogEntry) -> 
 fn build_gemini_catalog_models_list_response(
     model_names: &[String],
     count_tokens_models: &BTreeSet<String>,
+    configs: &BTreeMap<String, Value>,
     page_size: usize,
     page_token: Option<&str>,
 ) -> Response<Body> {
@@ -389,7 +415,11 @@ fn build_gemini_catalog_models_list_response(
         .skip(start_idx)
         .take(page_size)
         .map(|model_name| {
-            project_gemini_model_value(model_name, count_tokens_models.contains(model_name))
+            project_gemini_model_value(
+                model_name,
+                count_tokens_models.contains(model_name),
+                configs.get(model_name),
+            )
         })
         .collect::<Vec<_>>();
     let mut payload = json!({ "models": window });
@@ -402,10 +432,12 @@ fn build_gemini_catalog_models_list_response(
 fn build_gemini_catalog_model_detail_response(
     row: &StoredModelCatalogEntry,
     supports_count_tokens: bool,
+    config: Option<&Value>,
 ) -> Response<Body> {
     Json(project_gemini_model_value(
         &row.global_model_name,
         supports_count_tokens,
+        config,
     ))
     .into_response()
 }
@@ -736,9 +768,25 @@ pub(super) async fn maybe_build_local_models_route_response(
                         request_context.request_query_string.as_deref(),
                         "pageToken",
                     );
+                    let start_idx = page_token
+                        .as_deref()
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let page_names = &published.model_names[start_idx
+                        .min(published.model_names.len())
+                        ..start_idx
+                            .saturating_add(page_size)
+                            .min(published.model_names.len())];
+                    let Some(configs) = load_gemini_model_configs(state, page_names).await else {
+                        return Some(build_models_read_fallback_response(
+                            request_context,
+                            api_format,
+                        ));
+                    };
                     build_gemini_catalog_models_list_response(
                         &published.model_names,
                         &published.gemini_count_tokens_models,
+                        &configs,
                         page_size,
                         page_token.as_deref(),
                     )
@@ -793,7 +841,20 @@ pub(super) async fn maybe_build_local_models_route_response(
                             .await
                             .unwrap_or_default()
                             .contains(&model_id);
-                    build_gemini_catalog_model_detail_response(row, supports_count_tokens)
+                    let Some(configs) =
+                        load_gemini_model_configs(state, std::slice::from_ref(&row.global_model_name))
+                            .await
+                    else {
+                        return Some(build_models_read_fallback_response(
+                            request_context,
+                            api_format,
+                        ));
+                    };
+                    build_gemini_catalog_model_detail_response(
+                        row,
+                        supports_count_tokens,
+                        configs.get(&row.global_model_name),
+                    )
                 }
                 _ => build_openai_catalog_model_detail_response(&row.global_model_name),
             };

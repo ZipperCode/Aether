@@ -35,6 +35,14 @@ pub(crate) fn provider_conversion_endpoint_has_official_origin(
             .any(|official| host.eq_ignore_ascii_case(official))
 }
 
+pub(crate) fn normalize_allowed_models(values: Option<Vec<String>>) -> Option<serde_json::Value> {
+    values.map(|values| {
+        serde_json::json!(
+            crate::handlers::admin::shared::normalize_string_list(Some(values)).unwrap_or_default()
+        )
+    })
+}
+
 pub(crate) fn normalize_provider_type_input(value: &str) -> Result<String, String> {
     let normalized = value.trim().to_ascii_lowercase();
     match normalized.as_str() {
@@ -380,7 +388,11 @@ pub(crate) fn validate_vertex_api_formats(
 
     let allowed = match auth_type {
         "api_key" => &["gemini:generate_content", "gemini:embedding"][..],
-        "service_account" | "vertex_ai" => &["gemini:generate_content", "gemini:embedding"][..],
+        "service_account" | "vertex_ai" => &[
+            "gemini:generate_content",
+            "gemini:embedding",
+            "gemini:interactions",
+        ][..],
         _ => return Ok(()),
     };
     let invalid = api_formats
@@ -425,6 +437,23 @@ mod tests {
         validate_vertex_api_formats,
     };
     use serde_json::json;
+
+    #[test]
+    fn allowed_models_preserves_unrestricted_empty_and_explicit_permissions() {
+        assert_eq!(super::normalize_allowed_models(None), None);
+        assert_eq!(
+            super::normalize_allowed_models(Some(vec![])),
+            Some(json!([]))
+        );
+        assert_eq!(
+            super::normalize_allowed_models(Some(vec![
+                " model-a ".into(),
+                "model-a".into(),
+                "".into()
+            ])),
+            Some(json!(["model-a"]))
+        );
+    }
 
     #[test]
     fn normalize_pool_advanced_preserves_empty_object() {

@@ -3650,6 +3650,17 @@ fn empty_to_none(value: Option<String>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn total_tokens_does_not_count_reasoning_twice() {
+        let usage = aether_contracts::StandardizedUsage {
+            input_tokens: 35,
+            output_tokens: 70,
+            reasoning_tokens: 65,
+            ..aether_contracts::StandardizedUsage::new()
+        };
+        assert_eq!(super::standardized_usage_total_tokens(&usage), 105);
+    }
+
     use super::{
         build_pending_usage_event_from_owned_seed, build_pending_usage_record,
         build_pending_usage_record_from_seed, build_stream_terminal_usage_event,
@@ -3688,6 +3699,32 @@ mod tests {
         .expect("tokens should exist");
 
         assert_eq!(tokens, (3, 5, 8));
+    }
+
+    #[test]
+    fn extracts_openai_usage_without_counting_reasoning_twice() {
+        let tokens = extract_token_counts_from_json(&json!({
+            "usage": {
+                "input_tokens": 3,
+                "output_tokens": 5,
+                "output_tokens_details": { "reasoning_tokens": 2 }
+            }
+        }))
+        .unwrap();
+        assert_eq!(tokens, (3, 5, 8));
+    }
+
+    #[test]
+    fn extracts_gemini_usage_with_thoughts_in_output() {
+        let tokens = extract_token_counts_from_json(&json!({
+            "usageMetadata": {
+                "promptTokenCount": 3,
+                "candidatesTokenCount": 5,
+                "thoughtsTokenCount": 2
+            }
+        }))
+        .unwrap();
+        assert_eq!(tokens, (3, 7, 10));
     }
 
     #[test]

@@ -27,7 +27,7 @@ use aether_data_contracts::repository::candidate_selection::{
     StoredRequestedModelCandidateRowsQuery,
 };
 use aether_data_contracts::repository::global_models::{
-    StoredAdminGlobalModel, UpdateAdminGlobalModelRecord,
+    StoredAdminGlobalModel, StoredPublicGlobalModel, UpdateAdminGlobalModelRecord,
 };
 use aether_data_contracts::repository::model_catalog::{
     ModelCatalogReadRepository, StoredModelCatalogEntry,
@@ -3814,6 +3814,136 @@ fn gateway_antigravity_catalog_scopes_models_preference_and_quota_to_the_caller(
         }
         gateway_handle.abort();
     });
+}
+
+#[tokio::test]
+async fn gateway_gemini_model_cards_use_configured_limits() {
+    let auth_repository = Arc::new(InMemoryAuthApiKeySnapshotRepository::seed(vec![(
+        Some(hash_api_key("sk-gemini-model-cards")),
+        unrestricted_models_snapshot("key-gemini-cards", "user-gemini-cards"),
+    )]));
+    let candidate_repository = Arc::new(InMemoryMinimalCandidateSelectionReadRepository::seed(
+        ["gemini-4-hydrogen", "gemini-2.5-flash", "gemini-decision-1"]
+            .into_iter()
+            .map(|model| {
+                sample_models_candidate_row(
+                    "provider-gemini",
+                    "gemini",
+                    "gemini:generate_content",
+                    model,
+                    10,
+                )
+            }),
+    ));
+    let model_catalog_repository = Arc::new(InMemoryModelCatalogReadRepository::new(vec![
+        sample_model_catalog_entry(
+            "provider-gemini",
+            "gemini",
+            "gemini:generate_content",
+            "gemini-4-hydrogen",
+        ),
+        sample_model_catalog_entry(
+            "provider-gemini",
+            "gemini",
+            "gemini:generate_content",
+            "gemini-2.5-flash",
+        ),
+        sample_model_catalog_entry(
+            "provider-gemini",
+            "gemini",
+            "gemini:generate_content",
+            "gemini-decision-1",
+        ),
+    ]));
+    let global_model_repository = Arc::new(InMemoryGlobalModelReadRepository::seed(vec![
+        StoredPublicGlobalModel::new(
+            "global-hydrogen".to_string(),
+            "gemini-4-hydrogen".to_string(),
+            None,
+            true,
+            None,
+            None,
+            None,
+            Some(json!({"context_limit": 1048576, "output_limit": 65536})),
+            0,
+        )
+        .expect("global model should build"),
+        StoredPublicGlobalModel::new(
+            "global-flash".to_string(),
+            "gemini-2.5-flash".to_string(),
+            None,
+            true,
+            None,
+            None,
+            None,
+            None,
+            0,
+        )
+        .expect("global model should build"),
+        StoredPublicGlobalModel::new(
+            "global-decision".to_string(),
+            "gemini-decision-1".to_string(),
+            None,
+            true,
+            None,
+            None,
+            None,
+            None,
+            0,
+        )
+        .expect("global model should build"),
+    ]));
+    let gateway = build_router_with_state(
+        AppState::new()
+            .expect("gateway should build")
+            .with_data_state_for_tests(
+                GatewayDataState::with_minimal_candidate_selection_and_auth_for_tests(
+                    candidate_repository,
+                    auth_repository,
+                )
+                .with_model_catalog_reader(model_catalog_repository)
+                .with_global_model_repository_for_tests(global_model_repository),
+            ),
+    );
+    let (gateway_url, gateway_handle) = start_server(gateway).await;
+    let client = reqwest::Client::new();
+    let response = client
+        .get(format!("{gateway_url}/v1beta/models"))
+        .header("x-goog-api-key", "sk-gemini-model-cards")
+        .send()
+        .await
+        .expect("list request should succeed");
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: serde_json::Value = response.json().await.expect("json body should parse");
+    let models = payload["models"]
+        .as_array()
+        .expect("models should be an array");
+    assert_eq!(models.len(), 3);
+    for (model, input, output) in [
+        ("gemini-4-hydrogen", Some(1048576u64), Some(65536u64)),
+        ("gemini-2.5-flash", None, None),
+        ("gemini-decision-1", Some(262144u64), Some(1u64)),
+    ] {
+        let card = models
+            .iter()
+            .find(|card| card["name"] == format!("models/{model}"))
+            .expect("model should be listed");
+        assert_eq!(card.get("inputTokenLimit").and_then(|v| v.as_u64()), input);
+        assert_eq!(
+            card.get("outputTokenLimit").and_then(|v| v.as_u64()),
+            output
+        );
+        let response = client
+            .get(format!("{gateway_url}/v1beta/models/{model}"))
+            .header("x-goog-api-key", "sk-gemini-model-cards")
+            .send()
+            .await
+            .expect("detail request should succeed");
+        assert_eq!(response.status(), StatusCode::OK);
+        let detail: serde_json::Value = response.json().await.expect("json body should parse");
+        assert_eq!(detail, *card);
+    }
+    gateway_handle.abort();
 }
 
 #[tokio::test]

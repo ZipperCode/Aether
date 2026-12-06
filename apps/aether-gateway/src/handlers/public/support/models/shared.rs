@@ -13,10 +13,25 @@ use super::GatewayPublicRequestContext;
 
 /// 生成 Gemini 公共模型目录投影。
 ///
-/// 目录只发布 Aether 能从当前路由数据确认的身份与操作能力；不再为
-/// token 限额或采样参数填充没有事实来源的固定数值。GenerateContent 的
-/// 同步与流式入口都由现有标准矩阵提供，因此流式方法始终随生成能力发布。
-pub(super) fn project_gemini_model_value(model_name: &str, supports_count_tokens: bool) -> Value {
+/// 目录只发布 Aether 能从当前路由数据确认的身份与操作能力；若全局模型配置显式声明了
+/// `context_limit` / `output_limit`，则投影对应 token 限额，不再填充没有事实来源的固定数值。
+/// GenerateContent 的同步与流式入口都由现有标准矩阵提供，因此流式方法始终随生成能力发布。
+pub(super) fn project_gemini_model_value(
+    model_name: &str,
+    supports_count_tokens: bool,
+    config: Option<&Value>,
+) -> Value {
+    if model_name.trim_start_matches("models/") == "gemini-decision-1" {
+        return json!({
+            "name": format!("models/{model_name}"),
+            "baseModelId": model_name,
+            "displayName": model_name,
+            "description": format!("Model {model_name}"),
+            "inputTokenLimit": 262144,
+            "outputTokenLimit": 1,
+            "supportedGenerationMethods": ["createDecision"],
+        });
+    }
     let mut methods = vec![
         Value::String("generateContent".to_string()),
         Value::String("streamGenerateContent".to_string()),
@@ -24,13 +39,26 @@ pub(super) fn project_gemini_model_value(model_name: &str, supports_count_tokens
     if supports_count_tokens {
         methods.push(Value::String("countTokens".to_string()));
     }
-    json!({
+    let mut card = json!({
         "name": format!("models/{model_name}"),
         "baseModelId": model_name,
         "displayName": model_name,
         "description": format!("Model {model_name}"),
         "supportedGenerationMethods": methods,
-    })
+    });
+    if let Some(input_limit) = config
+        .and_then(|value| value.get("context_limit"))
+        .and_then(Value::as_u64)
+    {
+        card["inputTokenLimit"] = json!(input_limit);
+    }
+    if let Some(output_limit) = config
+        .and_then(|value| value.get("output_limit"))
+        .and_then(Value::as_u64)
+    {
+        card["outputTokenLimit"] = json!(output_limit);
+    }
+    card
 }
 
 /// Gemini CLI 与 Antigravity 使用私有流适配器，明确不支持原生 countTokens。
@@ -58,6 +86,7 @@ pub(crate) fn models_api_format(request_context: &GatewayPublicRequestContext) -
         "openai:rerank" => Some("openai:rerank"),
         "claude:messages" => Some("claude:messages"),
         "gemini:generate_content" => Some("gemini:generate_content"),
+        "gemini:decisions" => Some("gemini:decisions"),
         "gemini:embedding" => Some("gemini:embedding"),
         "jina:embedding" => Some("jina:embedding"),
         "jina:rerank" => Some("jina:rerank"),
@@ -74,6 +103,7 @@ const MODELS_CROSS_FORMAT_QUERY_API_FORMATS: &[&str] = &[
     "openai:image",
     "claude:messages",
     "gemini:generate_content",
+    "gemini:decisions",
 ];
 const MODELS_EMBEDDING_QUERY_API_FORMATS: &[&str] = &[
     "openai:embedding",
@@ -95,6 +125,7 @@ pub(super) fn models_query_api_formats(api_format: &str) -> &'static [&'static s
         | "claude:messages"
         | "gemini:generate_content" => MODELS_CROSS_FORMAT_QUERY_API_FORMATS,
         "openai:image" => &["openai:image"],
+        "gemini:decisions" => &["gemini:decisions"],
         "openai:embedding"
         | "jina:embedding"
         | "gemini:embedding"
