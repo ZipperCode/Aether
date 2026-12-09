@@ -5293,6 +5293,7 @@ fn preserve_provider_response_facts(event: &mut UsageEvent) {
         event.data.api_format.as_deref(),
         event.data.response_body.as_ref(),
         event.data.response_body_state,
+        event.data.response_headers.as_ref(),
         event.data.endpoint_api_format.as_deref(),
     );
 }

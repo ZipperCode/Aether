@@ -1,19 +1,19 @@
 use aether_contracts::ExecutionPlan;
 use aether_data_contracts::repository::usage::{
     extract_provider_actual_service_tier_from_response,
-    extract_provider_reasoning_effort_from_body, extract_provider_response_model_from_bodies,
-    extract_provider_service_tier_from_body, normalize_provider_response_model,
-    normalize_provider_service_tier, resolve_provider_cache_ttl_minutes,
+    extract_provider_model_from_response_headers, extract_provider_reasoning_effort_from_body,
+    extract_provider_response_model_from_bodies, extract_provider_service_tier_from_body,
+    normalize_provider_response_model, normalize_provider_service_tier,
+    resolve_provider_cache_ttl_minutes,
     sanitize_usage_request_metadata as project_usage_request_metadata,
     sanitize_usage_request_metadata_object as project_usage_request_metadata_object,
     sanitize_usage_request_metadata_ref as project_usage_request_metadata_ref,
-    usage_body_capture_is_authoritative, UsageBodyCaptureState,
-    BILLING_MULTIPLIER_SNAPSHOT_METADATA_KEY, CHAT_PII_REDACTION_METADATA_KEY,
-    PROVIDER_ACTUAL_SERVICE_TIER_METADATA_KEY, PROVIDER_CACHE_TTL_MINUTES_METADATA_KEY,
-    PROVIDER_REASONING_EFFORT_METADATA_KEY, PROVIDER_RESPONSE_MODEL_METADATA_KEY,
-    PROVIDER_SERVICE_TIER_METADATA_KEY, REQUESTED_REASONING_EFFORT_METADATA_KEY,
-    ROUTING_GROUP_BILLING_MULTIPLIER_METADATA_KEY, ROUTING_GROUP_ID_METADATA_KEY,
-    ROUTING_GROUP_NAME_METADATA_KEY,
+    UsageBodyCaptureState, BILLING_MULTIPLIER_SNAPSHOT_METADATA_KEY,
+    CHAT_PII_REDACTION_METADATA_KEY, PROVIDER_ACTUAL_SERVICE_TIER_METADATA_KEY,
+    PROVIDER_CACHE_TTL_MINUTES_METADATA_KEY, PROVIDER_REASONING_EFFORT_METADATA_KEY,
+    PROVIDER_RESPONSE_MODEL_METADATA_KEY, PROVIDER_SERVICE_TIER_METADATA_KEY,
+    REQUESTED_REASONING_EFFORT_METADATA_KEY, ROUTING_GROUP_BILLING_MULTIPLIER_METADATA_KEY,
+    ROUTING_GROUP_ID_METADATA_KEY, ROUTING_GROUP_NAME_METADATA_KEY,
 };
 use serde_json::{Map, Value};
 
@@ -285,11 +285,10 @@ pub(crate) fn attach_provider_response_model_metadata(
     request_api_format: Option<&str>,
     response_body: Option<&Value>,
     response_body_state: Option<UsageBodyCaptureState>,
+    response_headers: Option<&Value>,
     provider_api_format: Option<&str>,
 ) -> Option<Value> {
-    let response_body_is_authoritative =
-        usage_body_capture_is_authoritative(response_body, response_body_state);
-    let response_model = extract_provider_response_model_from_bodies(
+    let body_response_model = extract_provider_response_model_from_bodies(
         request_body,
         request_body_state,
         request_api_format,
@@ -297,7 +296,12 @@ pub(crate) fn attach_provider_response_model_metadata(
         response_body_state,
         provider_api_format,
     );
-    if !response_body_is_authoritative && response_model.is_none() {
+    let header_response_model = if body_response_model.is_none() {
+        extract_provider_model_from_response_headers(response_headers, provider_api_format)
+    } else {
+        None
+    };
+    if body_response_model.is_none() && header_response_model.is_none() {
         return metadata;
     }
 
@@ -305,20 +309,24 @@ pub(crate) fn attach_provider_response_model_metadata(
         Some(Value::Object(object)) => object,
         _ => Map::new(),
     };
-    // 完整终态响应体是最终候选的权威事实；无效或缺失模型都要清除旧候选值。
-    if response_body_is_authoritative {
-        object.remove(PROVIDER_RESPONSE_MODEL_METADATA_KEY);
-    }
-    if let Some(response_model) = response_model {
+    if let Some(response_model) = body_response_model {
         object.insert(
             PROVIDER_RESPONSE_MODEL_METADATA_KEY.to_string(),
             Value::String(response_model),
         );
+    } else if !object.contains_key(PROVIDER_RESPONSE_MODEL_METADATA_KEY) {
+        if let Some(response_model) = header_response_model {
+            object.insert(
+                PROVIDER_RESPONSE_MODEL_METADATA_KEY.to_string(),
+                Value::String(response_model),
+            );
+        }
     }
     (!object.is_empty()).then_some(Value::Object(object))
 }
 
-/// 终态候选刷新响应模型：显式清除旧候选残留，再从完整响应体提取（流式场景后续由 terminal_summary 覆盖）。
+/// 终态候选刷新响应模型：显式清除旧候选残留，再依次从完整响应体与上游响应头提取
+/// （流式场景后续由 terminal_summary 覆盖）。
 pub(crate) fn refresh_provider_response_model_metadata(
     metadata: Option<Value>,
     request_body: Option<&Value>,
@@ -326,6 +334,7 @@ pub(crate) fn refresh_provider_response_model_metadata(
     request_api_format: Option<&str>,
     response_body: Option<&Value>,
     response_body_state: Option<UsageBodyCaptureState>,
+    response_headers: Option<&Value>,
     provider_api_format: Option<&str>,
 ) -> Option<Value> {
     let mut object = match metadata {
@@ -334,20 +343,22 @@ pub(crate) fn refresh_provider_response_model_metadata(
     };
     object.remove(PROVIDER_RESPONSE_MODEL_METADATA_KEY);
 
-    if usage_body_capture_is_authoritative(response_body, response_body_state) {
-        if let Some(response_model) = extract_provider_response_model_from_bodies(
-            request_body,
-            request_body_state,
-            request_api_format,
-            response_body,
-            response_body_state,
-            provider_api_format,
-        ) {
-            object.insert(
-                PROVIDER_RESPONSE_MODEL_METADATA_KEY.to_string(),
-                Value::String(response_model),
-            );
-        }
+    let response_model = extract_provider_response_model_from_bodies(
+        request_body,
+        request_body_state,
+        request_api_format,
+        response_body,
+        response_body_state,
+        provider_api_format,
+    )
+    .or_else(|| {
+        extract_provider_model_from_response_headers(response_headers, provider_api_format)
+    });
+    if let Some(response_model) = response_model {
+        object.insert(
+            PROVIDER_RESPONSE_MODEL_METADATA_KEY.to_string(),
+            Value::String(response_model),
+        );
     }
     (!object.is_empty()).then_some(Value::Object(object))
 }
@@ -1006,6 +1017,7 @@ mod tests {
             Some("openai:chat"),
             Some(&json!({"model": "gpt-5.1"})),
             Some(UsageBodyCaptureState::Inline),
+            None,
             Some("openai:chat"),
         )
         .expect("response model should be attached");
@@ -1020,6 +1032,7 @@ mod tests {
             Some("openai:chat"),
             Some(&json!({"model": "gpt-5"})),
             Some(UsageBodyCaptureState::Inline),
+            None,
             Some("openai:chat"),
         )
         .expect("same-name response model should be retained");
@@ -1033,6 +1046,7 @@ mod tests {
             Some("openai:chat"),
             Some(&json!({"model": "gpt-5.2"})),
             Some(UsageBodyCaptureState::Inline),
+            None,
             Some("openai:chat"),
         )
         .expect("authoritative response body should populate response model");
@@ -1046,9 +1060,38 @@ mod tests {
             Some("openai:chat"),
             None,
             Some(UsageBodyCaptureState::Truncated),
+            None,
             Some("openai:chat"),
         );
         assert!(metadata.is_none());
+
+        // Codex response headers serve as fallback when body omits model, without overriding body/summary.
+        let metadata = refresh_provider_response_model_metadata(
+            Some(json!({"provider_response_model": "old-model"})),
+            Some(&json!({"model": "gpt-6.1-sol"})),
+            Some(UsageBodyCaptureState::Inline),
+            Some("openai:responses"),
+            Some(&json!({"id": "resp_1"})),
+            Some(UsageBodyCaptureState::Inline),
+            Some(&json!({"x-codex-safety-buffering-faster-model": "gpt-6-luna"})),
+            Some("openai:responses"),
+        )
+        .expect("header fallback should populate response model");
+        assert_eq!(metadata["provider_response_model"], "gpt-6-luna");
+
+        // Existing terminal-summary model must not be overwritten by weaker header fallback.
+        let metadata = attach_provider_response_model_metadata(
+            Some(json!({"provider_response_model": "gpt-6-luna"})),
+            None,
+            Some(UsageBodyCaptureState::Disabled),
+            Some("openai:responses"),
+            None,
+            Some(UsageBodyCaptureState::Truncated),
+            Some(&json!({"openai-model": "gpt-6.1-sol"})),
+            Some("openai:responses"),
+        )
+        .expect("existing response model should be preserved");
+        assert_eq!(metadata["provider_response_model"], "gpt-6-luna");
     }
 
     #[test]

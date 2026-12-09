@@ -243,16 +243,78 @@ fn response_model_paths(provider_api_format: Option<&str>) -> &'static [&'static
                 &["agent"],
             ]
         }
+        "gemini:decisions" => &[&["model"], &["modelVersion"], &["model_version"]],
         _ => &[&["model"]],
     }
+}
+
+fn extract_header_model_value(headers: &Value, target_name: &str) -> Option<String> {
+    let object = headers.as_object()?;
+    object.iter().find_map(|(name, value)| {
+        if !name.eq_ignore_ascii_case(target_name) {
+            return None;
+        }
+        match value {
+            Value::String(text) => normalize_provider_response_model(text),
+            Value::Array(items) => items
+                .iter()
+                .filter_map(Value::as_str)
+                .find_map(normalize_provider_response_model),
+            _ => None,
+        }
+    })
+}
+
+/// 从上游响应头兜底提取实际响应模型（仅在响应体/流事件未提供模型时使用）。
+///
+/// 优先级：`openai-model` > `x-codex-safety-buffering-faster-model`。
+pub fn extract_provider_model_from_response_headers(
+    response_headers: Option<&Value>,
+    provider_api_format: Option<&str>,
+) -> Option<String> {
+    let headers = response_headers?;
+    let normalized_format = provider_api_format
+        .map(normalize_api_format_alias)
+        .filter(|format| !format.is_empty());
+    let allow_openai_model = normalized_format
+        .as_deref()
+        .is_none_or(|format| format.starts_with("openai:"));
+    let allow_codex_buffering_model = normalized_format
+        .as_deref()
+        .is_none_or(|format| matches!(format, "openai:responses" | "openai:responses:compact"));
+
+    if allow_openai_model {
+        if let Some(model) = extract_header_model_value(headers, "openai-model") {
+            return Some(model);
+        }
+    }
+    if allow_codex_buffering_model {
+        if let Some(model) =
+            extract_header_model_value(headers, "x-codex-safety-buffering-faster-model")
+        {
+            return Some(model);
+        }
+    }
+    None
+}
+
+fn extract_codex_metadata_event_model(
+    event: &Value,
+    provider_api_format: Option<&str>,
+) -> Option<String> {
+    if event.get("type").and_then(Value::as_str) != Some("codex.response.metadata") {
+        return None;
+    }
+    extract_provider_model_from_response_headers(event.get("headers"), provider_api_format)
 }
 
 fn extract_model_from_known_response_wrappers(
     response_body: &Value,
     paths: &[&[&str]],
+    provider_api_format: Option<&str>,
 ) -> Option<String> {
-    // 只展开协议中已知的 response/message/chunks 包装，避免在候选内容、工具参数等任意嵌套
-    // 对象中搜索同名字段，误把 role="model" 一类内容当成响应模型。
+    // 只展开协议中已知的 response/message/interaction/chunks 包装，避免在候选内容、工具参数等
+    // 任意嵌套对象中搜索同名字段，误把 role="model" 一类内容当成响应模型。
     let extract_event_model = |event: &Value| {
         extract_model_at_paths(event, paths)
             .or_else(|| {
@@ -264,6 +326,11 @@ fn extract_model_from_known_response_wrappers(
                 event
                     .get("message")
                     .and_then(|message| extract_model_at_paths(message, paths))
+            })
+            .or_else(|| {
+                event
+                    .get("interaction")
+                    .and_then(|interaction| extract_model_at_paths(interaction, paths))
             })
     };
 
@@ -281,6 +348,18 @@ fn extract_model_from_known_response_wrappers(
                 .and_then(Value::as_array)
                 .and_then(|chunks| chunks.iter().rev().find_map(extract_event_model))
         })
+        // Codex WebSocket 私有 metadata 事件（codex.response.metadata）只在无正文模型时兜底。
+        .or_else(|| extract_codex_metadata_event_model(response_body, provider_api_format))
+        .or_else(|| {
+            response_body
+                .get("chunks")
+                .and_then(Value::as_array)
+                .and_then(|chunks| {
+                    chunks.iter().rev().find_map(|event| {
+                        extract_codex_metadata_event_model(event, provider_api_format)
+                    })
+                })
+        })
 }
 
 pub fn extract_provider_model_from_response_body(
@@ -290,6 +369,7 @@ pub fn extract_provider_model_from_response_body(
     extract_model_from_known_response_wrappers(
         response_body,
         response_model_paths(provider_api_format),
+        provider_api_format,
     )
 }
 
@@ -936,14 +1016,21 @@ impl StoredRequestUsageAudit {
         self.request_metadata_string(PROVIDER_RESPONSE_MODEL_METADATA_KEY)
             .and_then(normalize_provider_response_model)
             .or_else(|| {
-                self.response_body.as_ref().and_then(|body| {
-                    extract_provider_model_from_response_body(
-                        body,
-                        self.endpoint_api_format
-                            .as_deref()
-                            .or(self.api_format.as_deref()),
-                    )
-                })
+                let provider_api_format = self
+                    .endpoint_api_format
+                    .as_deref()
+                    .or(self.api_format.as_deref());
+                self.response_body
+                    .as_ref()
+                    .and_then(|body| {
+                        extract_provider_model_from_response_body(body, provider_api_format)
+                    })
+                    .or_else(|| {
+                        extract_provider_model_from_response_headers(
+                            self.response_headers.as_ref(),
+                            provider_api_format,
+                        )
+                    })
             })
     }
 
@@ -3071,6 +3158,7 @@ fn parse_timestamp(value: i64, field_name: &str) -> Result<u64, crate::DataLayer
 mod tests {
     use super::{
         canonical_usage_body_ref_for, extract_provider_actual_service_tier_from_response,
+        extract_provider_model_from_response_body, extract_provider_model_from_response_headers,
         extract_provider_response_model_from_bodies, extract_provider_service_tier_from_body,
         normalize_provider_reasoning_effort, normalize_provider_response_model,
         normalize_provider_service_tier, resolve_provider_cache_ttl_minutes, usage_body_ref,
@@ -3244,6 +3332,101 @@ mod tests {
                 Some("gemini:generate_content"),
             ),
             None
+        );
+    }
+
+    #[test]
+    fn response_model_extracts_gemini_interaction_wrapper_and_codex_header_fallbacks() {
+        let interaction_event = json!({
+            "event_type": "interaction.completed",
+            "interaction": {
+                "model": "gemini-2.5-pro-001",
+                "usage": {"total_input_tokens": 10}
+            }
+        });
+        assert_eq!(
+            extract_provider_model_from_response_body(
+                &interaction_event,
+                Some("gemini:interactions"),
+            ),
+            Some("gemini-2.5-pro-001".to_string())
+        );
+
+        let interaction_agent_chunks = json!({
+            "chunks": [
+                {"event_type": "interaction.start", "interaction": {"agent": "deep-research-pro"}},
+                {"event_type": "interaction.completed", "interaction": {"usage": {"total_input_tokens": 10}}}
+            ]
+        });
+        assert_eq!(
+            extract_provider_model_from_response_body(
+                &interaction_agent_chunks,
+                Some("gemini:interactions"),
+            ),
+            Some("deep-research-pro".to_string())
+        );
+
+        // openai-model takes precedence over x-codex-safety-buffering-faster-model.
+        let both_headers = json!({
+            "OpenAI-Model": "gpt-6.1-sol",
+            "x-codex-safety-buffering-enabled": "true",
+            "x-codex-safety-buffering-faster-model": "gpt-6-luna"
+        });
+        assert_eq!(
+            extract_provider_model_from_response_headers(
+                Some(&both_headers),
+                Some("openai:responses"),
+            ),
+            Some("gpt-6.1-sol".to_string())
+        );
+
+        let buffering_only_headers = json!({
+            "x-codex-safety-buffering-enabled": "true",
+            "x-codex-safety-buffering-faster-model": "gpt-6-luna"
+        });
+        assert_eq!(
+            extract_provider_model_from_response_headers(
+                Some(&buffering_only_headers),
+                Some("openai:responses"),
+            ),
+            Some("gpt-6-luna".to_string())
+        );
+        // Non-OpenAI formats ignore OpenAI/Codex response headers.
+        assert_eq!(
+            extract_provider_model_from_response_headers(
+                Some(&both_headers),
+                Some("gemini:generate_content"),
+            ),
+            None
+        );
+
+        // Captured WS chunks: body response.model beats codex.response.metadata headers regardless of order.
+        let ws_body_beats_metadata = json!({
+            "chunks": [
+                {"type": "response.created", "response": {"model": "gpt-6-luna"}},
+                {"type": "codex.response.metadata", "headers": {"openai-model": "gpt-6.1-sol"}}
+            ]
+        });
+        assert_eq!(
+            extract_provider_model_from_response_body(
+                &ws_body_beats_metadata,
+                Some("openai:responses"),
+            ),
+            Some("gpt-6-luna".to_string())
+        );
+
+        let ws_metadata_fallback = json!({
+            "chunks": [
+                {"type": "codex.response.metadata", "headers": {"x-codex-safety-buffering-faster-model": "gpt-6-luna"}},
+                {"type": "response.completed", "response": {"id": "resp_1"}}
+            ]
+        });
+        assert_eq!(
+            extract_provider_model_from_response_body(
+                &ws_metadata_fallback,
+                Some("openai:responses"),
+            ),
+            Some("gpt-6-luna".to_string())
         );
     }
 

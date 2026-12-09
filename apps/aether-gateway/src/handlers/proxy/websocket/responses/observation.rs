@@ -21,6 +21,7 @@ use serde_json::Value;
 
 use crate::ai_serving::api::StreamingStandardTerminalObserver;
 use aether_contracts::ExecutionStreamTerminalSummary;
+use aether_data_contracts::repository::usage::extract_provider_model_from_response_headers;
 
 /// 包一层 [`StreamingStandardTerminalObserver`]，只暴露结构化入口。
 ///
@@ -29,6 +30,7 @@ use aether_contracts::ExecutionStreamTerminalSummary;
 #[derive(Default)]
 pub(super) struct ResponsesStructuredTerminalObserver {
     inner: StreamingStandardTerminalObserver,
+    metadata_response_model: Option<String>,
 }
 
 impl ResponsesStructuredTerminalObserver {
@@ -37,11 +39,23 @@ impl ResponsesStructuredTerminalObserver {
     /// 第一个被拒绝的事件就停止推进并把摘要标成 parser_error：解析器的状态机是
     /// 有顺序的，跳过一个事件继续喂后面的只会得到更没意义的摘要。
     pub(super) fn observe_events(&mut self, report_context: &Value, events: &[&Value]) {
-        for event in events
-            .iter()
-            .copied()
-            .filter(|event| event_is_relevant_to_terminal_observation(event))
-        {
+        let provider_api_format = report_context
+            .get("provider_api_format")
+            .and_then(Value::as_str)
+            .or(Some("openai:responses"));
+        for event in events.iter().copied() {
+            if event.get("type").and_then(Value::as_str) == Some("codex.response.metadata") {
+                if let Some(model) = extract_provider_model_from_response_headers(
+                    event.get("headers"),
+                    provider_api_format,
+                ) {
+                    self.metadata_response_model = Some(model);
+                }
+                continue;
+            }
+            if !event_is_relevant_to_terminal_observation(event) {
+                continue;
+            }
             if let Err(error) = self.inner.push_event(report_context, event) {
                 self.inner.disable_with_error(error.to_string());
                 break;
@@ -54,14 +68,18 @@ impl ResponsesStructuredTerminalObserver {
     }
 
     pub(super) fn finish(&mut self, report_context: &Value) -> ExecutionStreamTerminalSummary {
-        match self.inner.finish(report_context) {
+        let mut summary = match self.inner.finish(report_context) {
             Ok(Some(summary)) => summary,
             Ok(None) => ExecutionStreamTerminalSummary::default(),
             Err(error) => {
                 self.inner.disable_with_error(error.to_string());
                 self.inner.latest_summary().cloned().unwrap_or_default()
             }
+        };
+        if summary.provider_response_model.is_none() {
+            summary.provider_response_model = self.metadata_response_model.take();
         }
+        summary
     }
 }
 
@@ -215,6 +233,67 @@ mod tests {
         assert_eq!(
             summary.parser_error.as_deref(),
             Some("upstream event was not valid JSON")
+        );
+    }
+
+    #[test]
+    fn codex_metadata_headers_act_as_fallback_without_overriding_response_model() {
+        let context = report_context();
+        let metadata = json!({
+            "type": "codex.response.metadata",
+            "headers": {
+                "openai-model": "gpt-6.1-sol",
+                "x-codex-safety-buffering-enabled": "true",
+                "x-codex-safety-buffering-faster-model": "gpt-6-luna",
+            },
+        });
+        let completed_without_model = json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_ws_meta",
+                "status": "completed",
+                "usage": {"input_tokens": 4, "output_tokens": 2, "total_tokens": 6},
+            },
+        });
+        let mut observer = ResponsesStructuredTerminalObserver::default();
+        observer.observe_events(&context, &[&metadata, &completed_without_model]);
+        let summary = observer.finish(&context);
+        assert_eq!(
+            summary.provider_response_model.as_deref(),
+            Some("gpt-6.1-sol")
+        );
+        assert_eq!(summary.unknown_event_count, 0);
+
+        let buffering_only = json!({
+            "type": "codex.response.metadata",
+            "headers": {
+                "x-codex-safety-buffering-enabled": "true",
+                "x-codex-safety-buffering-faster-model": "gpt-6-luna",
+            },
+        });
+        let mut buffering_observer = ResponsesStructuredTerminalObserver::default();
+        buffering_observer.observe_events(&context, &[&buffering_only, &completed_without_model]);
+        let buffering_summary = buffering_observer.finish(&context);
+        assert_eq!(
+            buffering_summary.provider_response_model.as_deref(),
+            Some("gpt-6-luna")
+        );
+
+        let completed_with_model = json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_ws_override",
+                "model": "gpt-6-luna",
+                "status": "completed",
+                "usage": {"input_tokens": 4, "output_tokens": 2, "total_tokens": 6},
+            },
+        });
+        let mut body_wins_observer = ResponsesStructuredTerminalObserver::default();
+        body_wins_observer.observe_events(&context, &[&metadata, &completed_with_model]);
+        let body_wins_summary = body_wins_observer.finish(&context);
+        assert_eq!(
+            body_wins_summary.provider_response_model.as_deref(),
+            Some("gpt-6-luna")
         );
     }
 }

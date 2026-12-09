@@ -93,6 +93,7 @@ pub fn build_upsert_usage_record_from_event(
         data.api_format.as_deref(),
         data.response_body.as_ref(),
         data.response_body_state,
+        data.response_headers.as_ref(),
         data.endpoint_api_format.as_deref(),
     );
     let now_unix_secs = event.timestamp_ms / 1_000;

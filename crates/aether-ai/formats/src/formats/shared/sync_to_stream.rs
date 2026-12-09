@@ -1309,6 +1309,7 @@ fn provider_response_model_from_sync_response(
             "deployed_model_id",
         ],
         "gemini:interactions" => &["model", "modelVersion", "model_version", "agent"],
+        "gemini:decisions" => &["model", "modelVersion", "model_version"],
         _ => &["model"],
     };
     let read_from_object = |object: &Value| {
@@ -1324,6 +1325,11 @@ fn provider_response_model_from_sync_response(
     read_from_object(provider_response)
         .or_else(|| provider_response.get("response").and_then(read_from_object))
         .or_else(|| provider_response.get("message").and_then(read_from_object))
+        .or_else(|| {
+            provider_response
+                .get("interaction")
+                .and_then(read_from_object)
+        })
 }
 
 fn provider_actual_service_tier_from_sync_response(

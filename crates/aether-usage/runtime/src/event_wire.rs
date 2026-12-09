@@ -245,6 +245,7 @@ impl WireOverrides {
             data.api_format.as_deref(),
             data.response_body.as_ref(),
             data.response_body_state,
+            data.response_headers.as_ref(),
             data.endpoint_api_format.as_deref(),
         );
         // Billing reads raw-body TTL before metadata regardless of capture state.

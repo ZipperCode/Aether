@@ -154,8 +154,12 @@ impl StreamUsageFallback {
 
     fn observe_record(&mut self, context: &Value, record: &[u8]) {
         // Content-only events do not need another JSON parse.
-        let image_response = is_openai_image_api(provider_format(context));
-        if !record.contains(&b'\\')
+        let provider = provider_format(context);
+        let image_response = is_openai_image_api(provider);
+        let may_carry_response_model = self.latest_response_model.is_none()
+            && record_may_contain_response_model(record, provider);
+        if !may_carry_response_model
+            && !record.contains(&b'\\')
             && !record.windows(5).any(|part| {
                 matches!(part, b"usage" | b"_tier" | b"speed")
                     || image_response && matches!(part, b"\"data" | b"resul")
@@ -271,6 +275,44 @@ fn provider_format(context: &Value) -> &str {
     .map(str::trim)
     .find(|value| !value.is_empty())
     .unwrap_or_default()
+}
+
+fn contains_json_field_key(record: &[u8], key: &[u8]) -> bool {
+    if record.len() < key.len() + 3 {
+        return false;
+    }
+    let mut index = 0usize;
+    while index + key.len() + 2 < record.len() {
+        if record[index] == b'"'
+            && record[index + 1..index + 1 + key.len()] == *key
+            && record[index + 1 + key.len()] == b'"'
+        {
+            let mut cursor = index + key.len() + 2;
+            while cursor < record.len() && record[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if cursor < record.len() && record[cursor] == b':' {
+                return true;
+            }
+        }
+        index += 1;
+    }
+    false
+}
+
+fn record_may_contain_response_model(record: &[u8], provider_format: &str) -> bool {
+    if contains_json_field_key(record, b"model") {
+        return true;
+    }
+    let family = provider_format.split(':').next().unwrap_or_default().trim();
+    if family.is_empty() || family.eq_ignore_ascii_case("gemini") {
+        return contains_json_field_key(record, b"modelVersion")
+            || contains_json_field_key(record, b"model_version")
+            || contains_json_field_key(record, b"deployedModelId")
+            || contains_json_field_key(record, b"deployed_model_id")
+            || contains_json_field_key(record, b"agent");
+    }
+    false
 }
 
 fn is_openai_image_api(api_format: &str) -> bool {
@@ -1288,5 +1330,53 @@ mod tests {
             gemini_fallback.take_response_model().as_deref(),
             Some("gemini-2.5-pro-001")
         );
+    }
+
+    #[test]
+    fn stream_capture_fallback_extracts_gemini_interactions_model_without_usage_on_start_event() {
+        let ctx = json!({"provider_api_format": "gemini:interactions"});
+        let mut fallback = StreamUsageFallback::new(2048);
+        fallback.observe(
+            &ctx,
+            b"data: {\"event_type\":\"interaction.start\",\"interaction\":{\"id\":\"int_1\",\"model\":\"gemini-2.5-flash\"}}\n\n",
+        );
+        fallback.observe(
+            &ctx,
+            b"data: {\"event_type\":\"content.delta\",\"delta\":{\"type\":\"text\",\"text\":\"hello\"}}\n\n",
+        );
+        fallback.observe(
+            &ctx,
+            b"data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"usage\":{\"total_input_tokens\":10,\"total_output_tokens\":5}}}\n\n",
+        );
+        assert_eq!(
+            fallback.take_response_model().as_deref(),
+            Some("gemini-2.5-flash")
+        );
+        let usage = fallback
+            .finish(&ctx)
+            .expect("completed interaction usage should be captured");
+        assert_eq!(usage.input_tokens, 10);
+        assert_eq!(usage.output_tokens, 5);
+
+        // Later completed event with a different routed model overrides the start model.
+        let mut routed_fallback = StreamUsageFallback::new(2048);
+        routed_fallback.observe(
+            &ctx,
+            b"data: {\"event_type\":\"interaction.start\",\"interaction\":{\"agent\":\"deep-research-fast\"}}\n\n",
+        );
+        routed_fallback.observe(
+            &ctx,
+            b"data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"model\":\"gemini-2.5-pro-001\",\"usage\":{\"total_input_tokens\":4,\"total_output_tokens\":2}}}\n\n",
+        );
+        assert_eq!(
+            routed_fallback.take_response_model().as_deref(),
+            Some("gemini-2.5-pro-001")
+        );
+
+        // Gemini role="model" value must not false-match the JSON key pre-filter.
+        assert!(!record_may_contain_response_model(
+            b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hi\"}]}}]}",
+            "gemini:generate_content"
+        ));
     }
 }
