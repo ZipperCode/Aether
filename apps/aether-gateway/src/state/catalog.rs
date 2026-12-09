@@ -708,6 +708,26 @@ impl AppState {
         Ok(page)
     }
 
+    pub(crate) async fn list_provider_key_diagnostics_page(
+        &self,
+        query: &provider_catalog::ProviderKeyDiagnosticsQuery,
+    ) -> Result<provider_catalog::StoredProviderKeyDiagnosticPage, GatewayError> {
+        self.data
+            .list_provider_key_diagnostics_page(query)
+            .await
+            .map_err(|err| GatewayError::Internal(err.to_string()))
+    }
+
+    pub(crate) async fn clear_provider_key_diagnostics(
+        &self,
+        key_ids: &[String],
+    ) -> Result<u64, GatewayError> {
+        self.data
+            .clear_provider_key_diagnostics(key_ids)
+            .await
+            .map_err(|err| GatewayError::Internal(err.to_string()))
+    }
+
     pub(crate) async fn list_provider_catalog_key_stats_by_provider_ids(
         &self,
         provider_ids: &[String],

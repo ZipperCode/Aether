@@ -42,6 +42,7 @@
           @update:search-query="searchQuery = $event"
           @update:filter-api-format="filterApiFormat = $event"
           @reset-filters="resetFilters"
+          @open-key-diagnostics="openKeyDiagnostics"
           @batch-process="openProviderBatchDialog"
           @add-provider="openAddProviderDialog"
           @refresh="loadProviders"
@@ -311,6 +312,7 @@
 
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, onUnmounted, defineAsyncComponent } from 'vue'
+import { useRouter } from 'vue-router'
 import type { ProviderType } from '@/api/endpoints'
 import Card from '@/components/ui/card.vue'
 import Table from '@/components/ui/table.vue'
@@ -353,7 +355,7 @@ import { parseApiError } from '@/utils/errorParser'
 import { useI18n } from '@/i18n'
 
 const { t } = useI18n()
-
+const router = useRouter()
 const ProviderDetailDrawer = defineAsyncComponent(
   () => import('@/features/providers/components/ProviderDetailDrawer.vue'),
 )
@@ -822,6 +824,10 @@ function openOpsConfigDialog(provider: ProviderWithEndpointsSummary) {
   opsConfigProviderId.value = provider.id
   opsConfigProviderWebsite.value = provider.website || ''
   opsConfigDialogOpen.value = true
+}
+
+function openKeyDiagnostics() {
+  void router.push({ name: 'ProviderKeyDiagnostics' })
 }
 
 // 扩展操作配置保存回调

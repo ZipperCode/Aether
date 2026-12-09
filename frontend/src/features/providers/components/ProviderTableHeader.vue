@@ -130,6 +130,18 @@
         <!-- 操作按钮 -->
         <Button
           variant="ghost"
+          size="sm"
+          class="h-8 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground"
+          title="Key 诊断"
+          aria-label="Key 诊断"
+          data-testid="open-key-diagnostics-btn"
+          @click="$emit('openKeyDiagnostics')"
+        >
+          <Stethoscope class="w-3.5 h-3.5" />
+          <span class="hidden sm:inline">Key 诊断</span>
+        </Button>
+        <Button
+          variant="ghost"
           size="icon"
           class="h-8 w-8"
           :title="t('ui.batchProcessProviders')"
@@ -158,7 +170,7 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
-import { Search, Plus, FilterX, SlidersHorizontal, Users } from 'lucide-vue-next'
+import { Search, Plus, FilterX, SlidersHorizontal, Stethoscope, Users } from 'lucide-vue-next'
 import Button from '@/components/ui/button.vue'
 import Input from '@/components/ui/input.vue'
 import Select from '@/components/ui/select.vue'
@@ -199,6 +211,7 @@ defineEmits<{
   'update:filterApiFormat': [value: string]
   'update:filterModel': [value: string]
   'resetFilters': []
+  'openKeyDiagnostics': []
   'batchProcess': []
   'addProvider': []
   'refresh': []

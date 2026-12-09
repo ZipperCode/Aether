@@ -622,6 +622,7 @@ CREATE TABLE IF NOT EXISTS public.provider_api_keys (
     total_tokens bigint NOT NULL,
     total_cost_usd numeric(20,8) NOT NULL,
     status_snapshot json,
+    last_diagnostic jsonb,
     status character varying(64) DEFAULT 'active'::character varying NOT NULL,
     weight bigint DEFAULT 1 NOT NULL,
     metadata json

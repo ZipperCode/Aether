@@ -101,6 +101,23 @@ impl<'a> AdminAppState<'a> {
         self.app.list_provider_catalog_key_page(query).await
     }
 
+    pub(crate) async fn list_provider_key_diagnostics_page(
+        &self,
+        query: &aether_data_contracts::repository::provider_catalog::ProviderKeyDiagnosticsQuery,
+    ) -> Result<
+        aether_data_contracts::repository::provider_catalog::StoredProviderKeyDiagnosticPage,
+        GatewayError,
+    > {
+        self.app.list_provider_key_diagnostics_page(query).await
+    }
+
+    pub(crate) async fn clear_provider_key_diagnostics(
+        &self,
+        key_ids: &[String],
+    ) -> Result<u64, GatewayError> {
+        self.app.clear_provider_key_diagnostics(key_ids).await
+    }
+
     pub(crate) async fn list_provider_catalog_key_stats_by_provider_ids(
         &self,
         provider_ids: &[String],

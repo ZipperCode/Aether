@@ -1805,6 +1805,123 @@ const mockHandlers: Record<string, (config: AxiosRequestConfig) => Promise<Axios
     return createMockResponse(MOCK_PROVIDERS)
   },
 
+  'GET /api/admin/provider-key-diagnostics': async (config) => {
+    await delay()
+    requireAdmin()
+    const params = config.params || {}
+    const view = String(params.view || 'issues').toLowerCase()
+    const providerFilter = String(params.provider_id || '').trim()
+    const modelFilter = String(params.model || '').trim().toLowerCase()
+    const searchFilter = String(params.search || '').trim().toLowerCase()
+    const page = Math.max(1, Number(params.page || 1))
+    const pageSize = Math.min(200, Math.max(1, Number(params.page_size || 50)))
+
+    const now = Date.now()
+    const baseItems = [
+      {
+        provider_id: MOCK_PROVIDERS[0]?.id || 'provider-001',
+        provider_name: MOCK_PROVIDERS[0]?.name || 'OpenAI Primary',
+        key_id: 'mock-key-diag-1',
+        key_name: 'Antigravity Pool #01',
+        last_diagnostic: {
+          observed_at_ms: now - 45_000,
+          kind: 'upstream_error',
+          reason_code: 'rate_limit',
+          http_status: 429,
+          upstream_code: 'INSUFFICIENT_G1_CREDITS_BALANCE',
+          request_id: 'req-demo-429-01',
+          model: 'gemini-4-neon',
+          endpoint_id: 'ep-demo-1',
+          api_format: 'gemini',
+        },
+      },
+      {
+        provider_id: MOCK_PROVIDERS[0]?.id || 'provider-001',
+        provider_name: MOCK_PROVIDERS[0]?.name || 'OpenAI Primary',
+        key_id: 'mock-key-diag-2',
+        key_name: 'Codex Team #04',
+        last_diagnostic: {
+          observed_at_ms: now - 180_000,
+          kind: 'execution_error',
+          reason_code: 'stream_terminal_error',
+          http_status: null,
+          upstream_code: null,
+          request_id: 'req-demo-stream-02',
+          model: 'gpt-5',
+          endpoint_id: 'ep-demo-2',
+          api_format: 'openai_responses',
+        },
+      },
+      {
+        provider_id: MOCK_PROVIDERS[1]?.id || 'provider-002',
+        provider_name: MOCK_PROVIDERS[1]?.name || 'Anthropic Primary',
+        key_id: 'mock-key-diag-3',
+        key_name: 'Claude OAuth #09',
+        last_diagnostic: {
+          observed_at_ms: now - 420_000,
+          kind: 'scheduling_skip',
+          reason_code: 'pool_score_member_missing',
+          http_status: null,
+          upstream_code: null,
+          request_id: 'req-demo-skip-03',
+          model: 'claude-sonnet-4-5',
+          endpoint_id: 'ep-demo-3',
+          api_format: 'anthropic',
+        },
+      },
+      {
+        provider_id: MOCK_PROVIDERS[1]?.id || 'provider-002',
+        provider_name: MOCK_PROVIDERS[1]?.name || 'Anthropic Primary',
+        key_id: 'mock-key-healthy-4',
+        key_name: 'Claude OAuth #12',
+        last_diagnostic: null,
+      },
+    ]
+
+    const filtered = baseItems.filter((item) => {
+      if (view !== 'all' && !item.last_diagnostic) return false
+      if (providerFilter && item.provider_id !== providerFilter) return false
+      if (modelFilter && !(item.last_diagnostic?.model || '').toLowerCase().includes(modelFilter)) {
+        return false
+      }
+      if (searchFilter) {
+        const haystack = [
+          item.key_id,
+          item.key_name,
+          item.provider_name,
+          item.last_diagnostic?.reason_code,
+          item.last_diagnostic?.upstream_code,
+          item.last_diagnostic?.request_id,
+          item.last_diagnostic?.model,
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase()
+        if (!haystack.includes(searchFilter)) return false
+      }
+      return true
+    })
+
+    const start = (page - 1) * pageSize
+    return createMockResponse({
+      items: filtered.slice(start, start + pageSize),
+      total: filtered.length,
+      page,
+      page_size: pageSize,
+    })
+  },
+
+  'POST /api/admin/provider-key-diagnostics/clear': async (config) => {
+    await delay()
+    requireAdmin()
+    const body = (typeof config.data === 'string' ? JSON.parse(config.data || '{}') : (config.data || {})) as { key_ids?: string[] }
+    const cleared = Array.isArray(body?.key_ids) ? body.key_ids.length : 0
+    return createMockResponse({
+      cleared,
+      message: `已清除 ${cleared} 条 Key 诊断记录`,
+    })
+  },
+
   'GET /api/admin/pool/overview': async () => {
     await delay()
     requireAdmin()

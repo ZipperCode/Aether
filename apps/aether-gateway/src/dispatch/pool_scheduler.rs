@@ -492,6 +492,7 @@ pub(crate) struct PoolKeyCursor<'a> {
     routing_allowed_key_ids: Option<Vec<String>>,
     effective_pool_config: Option<AdminProviderPoolConfig>,
     runtime_miss_trace_id: Option<String>,
+    diagnostic_request_id: Option<String>,
     record_runtime_miss_diagnostic: bool,
     pool_key_order: StoredPoolKeyCandidateOrder,
     next_offset: u32,
@@ -513,6 +514,8 @@ pub(crate) struct PoolKeyCursor<'a> {
     seen_key_ids: BTreeSet<String>,
     queued_candidates: VecDeque<EligibleLocalExecutionCandidate>,
     skipped_candidates: Vec<SkippedLocalExecutionCandidate>,
+    pending_key_diagnostics:
+        Vec<aether_data_contracts::repository::provider_catalog::ProviderKeyDiagnosticRecord>,
     exhausted_logged: bool,
     returned_key_count: u32,
     exhaustion_skip_recorded: bool,
@@ -597,6 +600,7 @@ impl<'a> PoolKeyCursor<'a> {
             routing_allowed_key_ids,
             effective_pool_config,
             runtime_miss_trace_id: None,
+            diagnostic_request_id: None,
             record_runtime_miss_diagnostic: false,
             pool_key_order,
             next_offset: 0,
@@ -618,6 +622,7 @@ impl<'a> PoolKeyCursor<'a> {
             seen_key_ids: BTreeSet::new(),
             queued_candidates: VecDeque::new(),
             skipped_candidates: Vec::new(),
+            pending_key_diagnostics: Vec::new(),
             exhausted_logged: false,
             returned_key_count: 0,
             exhaustion_skip_recorded: false,
@@ -633,6 +638,14 @@ impl<'a> PoolKeyCursor<'a> {
             self.runtime_miss_trace_id = Some(trace_id.to_string());
             self.record_runtime_miss_diagnostic = true;
         }
+        self
+    }
+
+    pub(crate) fn with_diagnostic_request_id(mut self, request_id: Option<&str>) -> Self {
+        self.diagnostic_request_id = request_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
         self
     }
 
@@ -1115,7 +1128,21 @@ impl<'a> PoolKeyCursor<'a> {
             rows_started_at.elapsed().as_millis() as u64,
         );
         let materialized_row_count = u32::try_from(rows.len()).unwrap_or(u32::MAX);
-        let missing_score_count = scores.len().saturating_sub(rows.len());
+        let returned_key_ids = rows
+            .iter()
+            .map(|row| row.key_id.as_str())
+            .collect::<BTreeSet<_>>();
+        let mut missing_score_count = 0usize;
+        for score in &scores {
+            if !returned_key_ids.contains(score.member_id.as_str()) {
+                missing_score_count += 1;
+                self.buffer_key_skip_diagnostic(
+                    score.member_id.as_str(),
+                    "pool_score_member_missing",
+                    None,
+                );
+            }
+        }
         if missing_score_count > 0 {
             *self
                 .skip_reason_counts
@@ -1227,12 +1254,16 @@ impl<'a> PoolKeyCursor<'a> {
         let Some(member_model) = member_model else {
             self.seen_key_ids.insert(key.id.clone());
             self.record_skip_reason("key_model_disabled");
+            self.buffer_key_skip_diagnostic(key.id.as_str(), "key_model_disabled", None);
+            self.flush_pending_key_diagnostics("pool_sticky_skip").await;
             return None;
         };
         // Sticky 的真实成员同样先按自己的发现目录解析档位，再进入保底额度判定。
         let Some(member_model) = self.resolve_pool_member_thinking_model(&key, member_model) else {
             self.seen_key_ids.insert(key.id.clone());
             self.record_skip_reason("key_model_disabled");
+            self.buffer_key_skip_diagnostic(key.id.as_str(), "key_model_disabled", None);
+            self.flush_pending_key_diagnostics("pool_sticky_skip").await;
             return None;
         };
 
@@ -1251,6 +1282,12 @@ impl<'a> PoolKeyCursor<'a> {
         if weekly_reserve_reached || minimum_reserve_reached {
             self.seen_key_ids.insert(key.id.clone());
             self.record_skip_reason(POOL_ACCOUNT_EXHAUSTED_SKIP_REASON);
+            self.buffer_key_skip_diagnostic(
+                key.id.as_str(),
+                POOL_ACCOUNT_EXHAUSTED_SKIP_REASON,
+                Some(member_model.0.as_str()),
+            );
+            self.flush_pending_key_diagnostics("pool_sticky_skip").await;
             self.skipped_candidates
                 .push(SkippedLocalExecutionCandidate {
                     candidate: pool_candidate_from_catalog_key(&self.group, key, member_model),
@@ -1263,7 +1300,10 @@ impl<'a> PoolKeyCursor<'a> {
         }
 
         let candidate = pool_candidate_from_catalog_key(&self.group, key, member_model);
-        let candidate = self.build_eligible_candidate(candidate).await?;
+        let Some(candidate) = self.build_eligible_candidate(candidate).await else {
+            self.flush_pending_key_diagnostics("pool_sticky_skip").await;
+            return None;
+        };
         let (mut scheduled, mut skipped) = schedule_pool_page_candidates(
             self.state,
             vec![candidate],
@@ -1274,6 +1314,8 @@ impl<'a> PoolKeyCursor<'a> {
         )
         .await;
         self.record_skipped_candidates(&skipped);
+        self.buffer_skipped_candidates_diagnostics(&skipped);
+        self.flush_pending_key_diagnostics("pool_sticky_skip").await;
         self.skipped_candidates.append(&mut skipped);
         scheduled.pop()
     }
@@ -1293,6 +1335,7 @@ impl<'a> PoolKeyCursor<'a> {
             }
 
             if candidates.is_empty() {
+                self.flush_pending_key_diagnostics("pool_page_skip").await;
                 return false;
             }
 
@@ -1306,6 +1349,8 @@ impl<'a> PoolKeyCursor<'a> {
             )
             .await;
             self.record_skipped_candidates(&skipped);
+            self.buffer_skipped_candidates_diagnostics(&skipped);
+            self.flush_pending_key_diagnostics("pool_page_skip").await;
             self.skipped_candidates.append(&mut skipped);
 
             if scheduled.is_empty() {
@@ -1374,6 +1419,13 @@ impl<'a> PoolKeyCursor<'a> {
         {
             Ok(Some(_)) => {
                 self.record_skip_reason("pool_cooldown");
+                self.buffer_key_skip_diagnostic(
+                    candidate.candidate.key_id.as_str(),
+                    "pool_cooldown",
+                    Some(candidate.candidate.selected_provider_model_name.as_str()),
+                );
+                self.flush_pending_key_diagnostics("pool_dequeue_cooldown")
+                    .await;
                 self.skipped_candidates
                     .push(SkippedLocalExecutionCandidate {
                         candidate: candidate.candidate.clone(),
@@ -1618,6 +1670,11 @@ impl<'a> PoolKeyCursor<'a> {
                 // 以模型禁用语义拒绝整个成员，避免无清单账号的模型目标污染受限账号。
                 if self.seen_key_ids.insert(row.key_id.clone()) {
                     self.record_skip_reason("key_model_disabled");
+                    self.buffer_key_skip_diagnostic(
+                        row.key_id.as_str(),
+                        "key_model_disabled",
+                        None,
+                    );
                 }
                 continue;
             };
@@ -1628,6 +1685,11 @@ impl<'a> PoolKeyCursor<'a> {
                     else {
                         if self.seen_key_ids.insert(row.key_id.clone()) {
                             self.record_skip_reason("key_model_disabled");
+                            self.buffer_key_skip_diagnostic(
+                                row.key_id.as_str(),
+                                "key_model_disabled",
+                                None,
+                            );
                         }
                         continue;
                     };
@@ -1736,6 +1798,11 @@ impl<'a> PoolKeyCursor<'a> {
             candidate_auth_channel_skip_reason(&transport, self.request_auth_channel.as_deref())
         {
             self.record_skip_reason(skip_reason);
+            self.buffer_key_skip_diagnostic(
+                candidate.key_id.as_str(),
+                skip_reason,
+                Some(candidate.selected_provider_model_name.as_str()),
+            );
             return None;
         }
         if let Some(skip_reason) = candidate_common_transport_skip_reason(
@@ -1744,6 +1811,11 @@ impl<'a> PoolKeyCursor<'a> {
             self.requested_model.as_deref(),
         ) {
             self.record_skip_reason(skip_reason);
+            self.buffer_key_skip_diagnostic(
+                candidate.key_id.as_str(),
+                skip_reason,
+                Some(candidate.selected_provider_model_name.as_str()),
+            );
             return None;
         }
         Some(EligibleLocalExecutionCandidate {
@@ -1771,6 +1843,68 @@ impl<'a> PoolKeyCursor<'a> {
         self.budget_scanned_keys = self
             .budget_scanned_keys
             .saturating_sub(u32::try_from(prefiltered_count).unwrap_or(u32::MAX));
+    }
+
+    fn buffer_key_skip_diagnostic(&mut self, key_id: &str, skip_reason: &str, model: Option<&str>) {
+        let resolved_model = model
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                self.requested_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+            })
+            .or_else(|| {
+                let selected = self.group.candidate.selected_provider_model_name.trim();
+                (!selected.is_empty()).then_some(selected)
+            });
+        if let Some(record) = crate::key_diagnostics::build_scheduling_skip_diagnostic_record(
+            key_id,
+            skip_reason,
+            self.diagnostic_request_id.as_deref(),
+            resolved_model,
+            Some(self.group.candidate.endpoint_id.as_str()),
+            Some(self.group.candidate.endpoint_api_format.as_str()),
+            current_unix_ms(),
+        ) {
+            self.pending_key_diagnostics.push(record);
+        }
+    }
+
+    fn buffer_skipped_candidates_diagnostics(
+        &mut self,
+        skipped_candidates: &[SkippedLocalExecutionCandidate],
+    ) {
+        if skipped_candidates.is_empty() {
+            return;
+        }
+        let observed_at_ms = current_unix_ms();
+        for skipped in skipped_candidates {
+            if let Some(record) =
+                crate::key_diagnostics::build_scheduling_skip_diagnostic_from_skipped_candidate(
+                    skipped,
+                    self.diagnostic_request_id.as_deref(),
+                    self.requested_model.as_deref(),
+                    observed_at_ms,
+                )
+            {
+                self.pending_key_diagnostics.push(record);
+            }
+        }
+    }
+
+    async fn flush_pending_key_diagnostics(&mut self, operation: &'static str) {
+        if self.pending_key_diagnostics.is_empty() {
+            return;
+        }
+        let records = std::mem::take(&mut self.pending_key_diagnostics);
+        crate::key_diagnostics::record_provider_key_diagnostics(
+            self.state.app(),
+            &records,
+            operation,
+        )
+        .await;
     }
 }
 
@@ -6641,15 +6775,17 @@ mod tests {
             sample_provider_key_pool_score("provider-pool", "key-00000", 5.0),
             sample_provider_key_pool_score("provider-pool", "key-00001", 20.0),
         ];
+        let catalog = Arc::new(InMemoryProviderCatalogReadRepository::seed(
+            vec![provider],
+            vec![endpoint],
+            keys,
+        ));
         let data_state =
             GatewayDataState::with_provider_catalog_and_minimal_candidate_selection_for_tests(
-                Arc::new(InMemoryProviderCatalogReadRepository::seed(
-                    vec![provider],
-                    vec![endpoint],
-                    keys,
-                )),
+                catalog.clone(),
                 Arc::new(InMemoryMinimalCandidateSelectionReadRepository::seed(rows)),
             )
+            .attach_provider_catalog_repository_for_tests(catalog.clone())
             .with_pool_score_repository_for_tests(Arc::new(
                 InMemoryPoolMemberScoreRepository::seed(scores),
             ))
@@ -6664,7 +6800,8 @@ mod tests {
             10,
             provider_config,
         );
-        let mut cursor = PoolKeyCursor::new(PlannerAppState::new(&app), group, None, None, None);
+        let mut cursor = PoolKeyCursor::new(PlannerAppState::new(&app), group, None, None, None)
+            .with_diagnostic_request_id(Some("req-score-missing-1"));
 
         let candidate = cursor
             .next_key()
@@ -6675,6 +6812,31 @@ mod tests {
         assert_eq!(
             cursor.skip_reason_counts.get("pool_score_member_missing"),
             Some(&1)
+        );
+        let diagnostics = aether_data_contracts::repository::provider_catalog::ProviderCatalogReadRepository::list_key_diagnostics_page(
+            catalog.as_ref(),
+            &aether_data_contracts::repository::provider_catalog::ProviderKeyDiagnosticsQuery {
+                provider_id: Some("provider-pool".to_string()),
+                limit: 20,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("list diagnostics should succeed");
+        assert_eq!(diagnostics.total, 1);
+        assert_eq!(diagnostics.items[0].key_id, "key-00001");
+        let last_diagnostic = diagnostics.items[0]
+            .last_diagnostic
+            .as_ref()
+            .expect("missing score member should record last_diagnostic");
+        assert_eq!(
+            last_diagnostic.kind,
+            aether_data_contracts::repository::provider_catalog::ProviderKeyDiagnosticKind::SchedulingSkip
+        );
+        assert_eq!(last_diagnostic.reason_code, "pool_score_member_missing");
+        assert_eq!(
+            last_diagnostic.request_id.as_deref(),
+            Some("req-score-missing-1")
         );
     }
 

@@ -59,6 +59,11 @@ export const adminRoutes: RouteRecordRaw[] = [
         component: view(() => import('@/views/admin/ProviderManagement.vue'))
       },
       {
+        path: 'providers/key-diagnostics',
+        name: 'ProviderKeyDiagnostics',
+        component: view(() => import('@/views/admin/ProviderKeyDiagnostics.vue'))
+      },
+      {
         path: 'pool',
         name: 'PoolManagement',
         component: view(() => import('@/views/admin/PoolManagement.vue'))

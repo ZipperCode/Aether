@@ -95,6 +95,8 @@ pub(crate) struct LocalRequestCandidateStatusSnapshot {
     provider_id: String,
     endpoint_id: String,
     key_id: String,
+    model: Option<String>,
+    api_format: String,
     /// 避免异步终态状态写入覆盖已观察到的签名拒绝/恢复结果。
     /// 签名恢复固定诊断，供取消/终态快照保持一致。
     pub(crate) signature_recovery: Option<Value>,
@@ -131,6 +133,12 @@ pub(crate) trait RequestCandidateRuntimeWriter: Sync {
         candidate: UpsertRequestCandidateRecord,
     ) -> Result<(), UpsertRequestCandidateRecord> {
         Err(candidate)
+    }
+
+    async fn record_provider_key_diagnostic(
+        &self,
+        _record: aether_data_contracts::repository::provider_catalog::ProviderKeyDiagnosticRecord,
+    ) {
     }
 }
 
@@ -295,6 +303,8 @@ pub(crate) fn snapshot_local_request_candidate_status(
         provider_id: plan.provider_id.clone(),
         endpoint_id: plan.endpoint_id.clone(),
         key_id: plan.key_id.clone(),
+        model: plan.model_name.clone(),
+        api_format: plan.provider_api_format.clone(),
         signature_recovery: report_context
             .and_then(|context| context.get(RECOVERY_FIELD))
             .cloned(),
@@ -374,6 +384,15 @@ pub(crate) async fn record_local_request_candidate_status(
     report_context: Option<&Value>,
     status_update: SchedulerRequestCandidateStatusUpdate,
 ) {
+    if let Some(diagnostic_record) = crate::key_diagnostics::build_attempt_diagnostic_for_plan(
+        plan,
+        report_context,
+        &status_update,
+    ) {
+        state
+            .record_provider_key_diagnostic(diagnostic_record)
+            .await;
+    }
     let Some(mut record) =
         build_local_request_candidate_status_record(LocalRequestCandidateStatusRecordInput {
             plan,
@@ -511,6 +530,24 @@ pub(crate) async fn record_local_request_candidate_status_snapshot(
     snapshot: &LocalRequestCandidateStatusSnapshot,
     status_update: SchedulerRequestCandidateStatusUpdate,
 ) {
+    if let Some(diagnostic_record) = crate::key_diagnostics::build_attempt_diagnostic_record(
+        crate::key_diagnostics::AttemptDiagnosticInput {
+            key_id: snapshot.key_id.as_str(),
+            request_id: Some(snapshot.request_id.as_str()),
+            endpoint_id: Some(snapshot.endpoint_id.as_str()),
+            model: snapshot.model.as_deref(),
+            api_format: Some(snapshot.api_format.as_str()),
+            status_update: &status_update,
+            report_context: None,
+            upstream_body: None,
+            failover_classification: None,
+            has_quota_exhaustion: false,
+        },
+    ) {
+        state
+            .record_provider_key_diagnostic(diagnostic_record)
+            .await;
+    }
     let record = build_local_request_candidate_status_snapshot_record(snapshot, status_update);
     persist_local_request_candidate_status_record(state, record).await;
 }

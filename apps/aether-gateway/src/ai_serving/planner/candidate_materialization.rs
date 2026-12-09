@@ -1018,7 +1018,9 @@ fn build_logical_candidate_items<'a>(
                 .with_routing_model(routing_model.as_deref())
                 .with_thinking_level(thinking_level);
                 let cursor = if let Some(trace_id) = trace_id {
-                    cursor.with_runtime_miss_diagnostic(trace_id, record_runtime_miss_diagnostic)
+                    cursor
+                        .with_diagnostic_request_id(Some(trace_id))
+                        .with_runtime_miss_diagnostic(trace_id, record_runtime_miss_diagnostic)
                 } else {
                     cursor
                 };
@@ -1426,12 +1428,13 @@ impl<'a> RequestedModelAttemptPageCursor<'a> {
             }
 
             let resolve_started_at = std::time::Instant::now();
-            let (candidates, resolved_skipped) =
+            let (candidates, resolved_skipped, resolved_from_cache) =
                 resolve_priority_candidate_page_with_cache(self, page.candidates).await;
             observe_gateway_stage_ms(
                 "candidate_page_resolve",
                 resolve_started_at.elapsed().as_millis() as u64,
             );
+            let page_skipped_count = page.skipped_candidates.len();
             let skipped_candidates = page
                 .skipped_candidates
                 .into_iter()
@@ -1442,6 +1445,34 @@ impl<'a> RequestedModelAttemptPageCursor<'a> {
                 )
                 .map(|skipped| (self.decorate_skipped_candidate)(skipped))
                 .collect::<Vec<_>>();
+            let fresh_skipped_slice = if resolved_from_cache {
+                &skipped_candidates[..page_skipped_count]
+            } else {
+                &skipped_candidates[..]
+            };
+            if !fresh_skipped_slice.is_empty() {
+                let observed_at_ms = current_unix_ms();
+                let skip_diagnostics = fresh_skipped_slice
+                    .iter()
+                    .filter(|skipped| !skipped.candidate.routing_facts.provider_pool_enabled)
+                    .filter_map(|skipped| {
+                        crate::key_diagnostics::build_scheduling_skip_diagnostic_from_skipped_candidate(
+                            skipped,
+                            Some(self.trace_id.as_str()),
+                            Some(self.requested_model.as_str()),
+                            observed_at_ms,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                if !skip_diagnostics.is_empty() {
+                    crate::key_diagnostics::record_provider_key_diagnostics(
+                        self.state.app(),
+                        &skip_diagnostics,
+                        "candidate_page_skip",
+                    )
+                    .await;
+                }
+            }
             let skipped_candidate_count = skipped_candidates.len();
             self.candidate_count = self
                 .candidate_count
@@ -1713,9 +1744,10 @@ async fn resolve_priority_candidate_page_with_cache(
 ) -> (
     Vec<RankedLocalExecutionCandidate>,
     Vec<UnmaterializedSkippedLocalExecutionCandidate>,
+    bool,
 ) {
     if !should_cache_resolved_candidate_page(cursor) {
-        return resolve_and_rank_logical_local_candidate_snapshots(
+        let (candidates, resolved_skipped) = resolve_and_rank_logical_local_candidate_snapshots(
             cursor.state,
             page_candidates,
             &cursor.client_api_format,
@@ -1727,6 +1759,7 @@ async fn resolve_priority_candidate_page_with_cache(
             cursor.request_auth_channel.as_deref(),
         )
         .await;
+        return (candidates, resolved_skipped, false);
     }
 
     let key = CandidateResolvedPageCacheKey::new(
@@ -1765,12 +1798,15 @@ async fn resolve_priority_candidate_page_with_cache(
     let routing_policy = cursor.routing_policy.as_ref();
     let request_auth_channel = cursor.request_auth_channel.as_deref();
     let resolution_mode = cursor.resolution_mode;
+    let loaded_fresh = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let loaded_fresh_for_cold = loaded_fresh.clone();
     let cached = cache
         .get_or_load_once_stale_while_revalidating(
             key,
             ttl,
             stale_ttl,
             || {
+                loaded_fresh_for_cold.store(true, std::sync::atomic::Ordering::Release);
                 resolve_candidate_page_snapshot(
                     (*app).clone(),
                     page_candidates_for_fallback.clone(),
@@ -1811,23 +1847,26 @@ async fn resolve_priority_candidate_page_with_cache(
         Some(snapshot) => (
             snapshot.candidates.clone(),
             snapshot.resolved_skipped.clone(),
+            !loaded_fresh.load(std::sync::atomic::Ordering::Acquire),
         ),
         None => {
             if page_candidates_for_fallback.is_empty() {
-                return (Vec::new(), Vec::new());
+                return (Vec::new(), Vec::new(), false);
             }
-            resolve_and_rank_logical_local_candidate_snapshots(
-                cursor.state,
-                page_candidates_for_fallback,
-                &cursor.client_api_format,
-                Some(&cursor.requested_model),
-                Some(&cursor.auth_snapshot),
-                cursor.client_session_affinity.as_ref(),
-                cursor.required_capabilities.as_ref(),
-                cursor.routing_policy.as_ref(),
-                cursor.request_auth_channel.as_deref(),
-            )
-            .await
+            let (candidates, resolved_skipped) =
+                resolve_and_rank_logical_local_candidate_snapshots(
+                    cursor.state,
+                    page_candidates_for_fallback,
+                    &cursor.client_api_format,
+                    Some(&cursor.requested_model),
+                    Some(&cursor.auth_snapshot),
+                    cursor.client_session_affinity.as_ref(),
+                    cursor.required_capabilities.as_ref(),
+                    cursor.routing_policy.as_ref(),
+                    cursor.request_auth_channel.as_deref(),
+                )
+                .await;
+            (candidates, resolved_skipped, false)
         }
     }
 }
@@ -2008,6 +2047,7 @@ where
                 .with_request_operation(request_operation)
                 .with_routing_model(routing_model.as_deref())
                 .with_thinking_level(thinking_level)
+                .with_diagnostic_request_id(Some(trace_id))
                 .with_runtime_miss_diagnostic(trace_id, record_runtime_miss_diagnostic);
                 let attempt_count_before_pool = attempts.len();
                 while let Some(candidate) = cursor.next_key().await {

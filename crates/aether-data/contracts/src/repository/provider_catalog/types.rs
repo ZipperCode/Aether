@@ -1542,6 +1542,188 @@ impl StoredProviderCatalogKeyStats {
     }
 }
 
+const MAX_DIAGNOSTIC_REASON_CODE_LEN: usize = 128;
+const MAX_DIAGNOSTIC_UPSTREAM_CODE_LEN: usize = 128;
+const MAX_DIAGNOSTIC_ID_LEN: usize = 128;
+const MAX_DIAGNOSTIC_MODEL_LEN: usize = 256;
+const MAX_DIAGNOSTIC_API_FORMAT_LEN: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKeyDiagnosticKind {
+    UpstreamError,
+    ExecutionError,
+    SchedulingSkip,
+}
+
+/// 单个上游 Key 最近一次可归属的调度阻断或业务调用失败投影。
+/// 仅保存已知且安全的结构化标识，绝不保存报文、异常自由文本、凭据或用户输入。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProviderKeyDiagnostic {
+    pub observed_at_ms: u64,
+    pub kind: ProviderKeyDiagnosticKind,
+    pub reason_code: String,
+    #[serde(default)]
+    pub http_status: Option<u16>,
+    #[serde(default)]
+    pub upstream_code: Option<String>,
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub endpoint_id: Option<String>,
+    #[serde(default)]
+    pub api_format: Option<String>,
+}
+
+fn sanitize_structured_code(raw: &str, max_len: usize, allow_slash: bool) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > max_len {
+        return None;
+    }
+    if !trimmed.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric()
+            || matches!(byte, b'_' | b'-' | b'.' | b':')
+            || (allow_slash && byte == b'/')
+    }) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn sanitize_diagnostic_identifier(raw: &str, max_len: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > max_len {
+        return None;
+    }
+    if !trimmed
+        .bytes()
+        .all(|byte| byte.is_ascii_graphic() && !byte.is_ascii_whitespace())
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn sanitize_diagnostic_model(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_DIAGNOSTIC_MODEL_LEN {
+        return None;
+    }
+    if trimmed.chars().any(|ch| ch.is_control()) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+impl ProviderKeyDiagnostic {
+    /// 清洗并校验诊断投影；缺少合法 `reason_code` 时返回 `None`。
+    pub fn sanitized(self) -> Option<Self> {
+        let reason_code =
+            sanitize_structured_code(&self.reason_code, MAX_DIAGNOSTIC_REASON_CODE_LEN, false)?;
+        let http_status = self
+            .http_status
+            .filter(|status| (100..=599).contains(status));
+        let upstream_code = self.upstream_code.as_deref().and_then(|value| {
+            sanitize_structured_code(value, MAX_DIAGNOSTIC_UPSTREAM_CODE_LEN, true)
+        });
+        let request_id = self
+            .request_id
+            .as_deref()
+            .and_then(|value| sanitize_diagnostic_identifier(value, MAX_DIAGNOSTIC_ID_LEN));
+        let model = self.model.as_deref().and_then(sanitize_diagnostic_model);
+        let endpoint_id = self
+            .endpoint_id
+            .as_deref()
+            .and_then(|value| sanitize_diagnostic_identifier(value, MAX_DIAGNOSTIC_ID_LEN));
+        let api_format = self
+            .api_format
+            .as_deref()
+            .and_then(|value| sanitize_structured_code(value, MAX_DIAGNOSTIC_API_FORMAT_LEN, false))
+            .map(|value| value.to_ascii_lowercase());
+        Some(Self {
+            observed_at_ms: self.observed_at_ms,
+            kind: self.kind,
+            reason_code,
+            http_status,
+            upstream_code,
+            request_id,
+            model,
+            endpoint_id,
+            api_format,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProviderKeyDiagnosticRecord {
+    pub key_id: String,
+    pub diagnostic: ProviderKeyDiagnostic,
+}
+
+/// 合并同批次同 Key 诊断：保留观测时间最新项，同毫秒取本批最后一项。
+pub fn coalesce_provider_key_diagnostics(
+    records: &[ProviderKeyDiagnosticRecord],
+) -> Vec<ProviderKeyDiagnosticRecord> {
+    let mut by_key = std::collections::BTreeMap::<String, ProviderKeyDiagnostic>::new();
+    for record in records {
+        let key_id = record.key_id.trim();
+        if key_id.is_empty() {
+            continue;
+        }
+        let Some(diagnostic) = record.diagnostic.clone().sanitized() else {
+            continue;
+        };
+        match by_key.get_mut(key_id) {
+            Some(existing) if diagnostic.observed_at_ms >= existing.observed_at_ms => {
+                *existing = diagnostic;
+            }
+            Some(_) => {}
+            None => {
+                by_key.insert(key_id.to_string(), diagnostic);
+            }
+        }
+    }
+    by_key
+        .into_iter()
+        .map(|(key_id, diagnostic)| ProviderKeyDiagnosticRecord { key_id, diagnostic })
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKeyDiagnosticsView {
+    #[default]
+    Issues,
+    All,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProviderKeyDiagnosticsQuery {
+    pub view: ProviderKeyDiagnosticsView,
+    pub provider_id: Option<String>,
+    pub search: Option<String>,
+    pub model: Option<String>,
+    pub offset: usize,
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StoredProviderKeyDiagnosticItem {
+    pub provider_id: String,
+    pub provider_name: String,
+    pub key_id: String,
+    pub key_name: String,
+    pub last_diagnostic: Option<ProviderKeyDiagnostic>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StoredProviderKeyDiagnosticPage {
+    pub items: Vec<StoredProviderKeyDiagnosticItem>,
+    pub total: usize,
+}
+
 #[async_trait]
 pub trait ProviderCatalogReadRepository: Send + Sync {
     fn clear_local_cache(&self) {}
@@ -1629,6 +1811,17 @@ pub trait ProviderCatalogReadRepository: Send + Sync {
         &self,
         provider_ids: &[String],
     ) -> Result<Vec<StoredProviderCatalogKeyStats>, crate::DataLayerError>;
+
+    /// 分页查询跨提供商 Key 最近一次诊断投影；实现不得读取或投影密钥列。
+    async fn list_key_diagnostics_page(
+        &self,
+        _query: &ProviderKeyDiagnosticsQuery,
+    ) -> Result<StoredProviderKeyDiagnosticPage, crate::DataLayerError> {
+        Err(crate::DataLayerError::InvalidConfiguration(
+            "provider catalog key diagnostics query is not supported by this repository"
+                .to_string(),
+        ))
+    }
 }
 
 #[async_trait]
@@ -1899,6 +2092,28 @@ pub trait ProviderCatalogWriteRepository: Send + Sync {
     ) -> Result<bool, crate::DataLayerError> {
         Err(crate::DataLayerError::InvalidConfiguration(
             "provider catalog runtime health updates are not supported by this repository"
+                .to_string(),
+        ))
+    }
+
+    /// 批量替换指定 Key 的最近一次诊断投影；仅更新 `last_diagnostic` 列，不触及其他列。
+    async fn upsert_key_diagnostics(
+        &self,
+        _records: &[ProviderKeyDiagnosticRecord],
+    ) -> Result<u64, crate::DataLayerError> {
+        Err(crate::DataLayerError::InvalidConfiguration(
+            "provider catalog key diagnostic updates are not supported by this repository"
+                .to_string(),
+        ))
+    }
+
+    /// 清除明确指定且当前存在诊断记录的 Key 提示，返回实际清除数量；仅置空 `last_diagnostic` 列。
+    async fn clear_key_diagnostics(
+        &self,
+        _key_ids: &[String],
+    ) -> Result<u64, crate::DataLayerError> {
+        Err(crate::DataLayerError::InvalidConfiguration(
+            "provider catalog key diagnostic clearing is not supported by this repository"
                 .to_string(),
         ))
     }

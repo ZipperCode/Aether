@@ -55,6 +55,7 @@ mod hooks;
 mod image_capabilities;
 mod important_notification;
 mod internal_gateway_auth;
+mod key_diagnostics;
 mod local_auth_token;
 mod log_ids;
 mod maintenance;

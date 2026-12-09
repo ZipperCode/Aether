@@ -194,6 +194,50 @@ fn classifies_admin_provider_clear_pool_cooldown_as_admin_proxy_route() {
 }
 
 #[test]
+fn classifies_admin_provider_key_diagnostics_routes() {
+    let headers = headers(&[]);
+    let list_uri: Uri = "/api/admin/provider-key-diagnostics?category=upstream_error&page=1"
+        .parse()
+        .expect("list uri should parse");
+    let list_decision = classify_control_route(&http::Method::GET, &list_uri, &headers)
+        .expect("list route should classify");
+    assert_eq!(list_decision.route_class.as_deref(), Some("admin_proxy"));
+    assert_eq!(
+        list_decision.route_family.as_deref(),
+        Some("providers_manage")
+    );
+    assert_eq!(
+        list_decision.route_kind.as_deref(),
+        Some("list_provider_key_diagnostics")
+    );
+    assert_eq!(
+        list_decision.auth_endpoint_signature.as_deref(),
+        Some("admin:providers")
+    );
+    assert!(!list_decision.is_execution_runtime_candidate());
+
+    let clear_uri: Uri = "/api/admin/provider-key-diagnostics/clear"
+        .parse()
+        .expect("clear uri should parse");
+    let clear_decision = classify_control_route(&http::Method::POST, &clear_uri, &headers)
+        .expect("clear route should classify");
+    assert_eq!(clear_decision.route_class.as_deref(), Some("admin_proxy"));
+    assert_eq!(
+        clear_decision.route_family.as_deref(),
+        Some("providers_manage")
+    );
+    assert_eq!(
+        clear_decision.route_kind.as_deref(),
+        Some("clear_provider_key_diagnostics")
+    );
+    assert_eq!(
+        clear_decision.auth_endpoint_signature.as_deref(),
+        Some("admin:providers")
+    );
+    assert!(!clear_decision.is_execution_runtime_candidate());
+}
+
+#[test]
 fn classifies_admin_provider_reset_pool_cost_as_admin_proxy_route() {
     let headers = headers(&[]);
     let uri: Uri = "/api/admin/providers/provider-openai/pool/reset-cost/key-openai"

@@ -518,6 +518,24 @@ impl GatewayDataState {
         }
     }
 
+    pub(crate) async fn list_provider_key_diagnostics_page(
+        &self,
+        query: &aether_data_contracts::repository::provider_catalog::ProviderKeyDiagnosticsQuery,
+    ) -> Result<
+        aether_data_contracts::repository::provider_catalog::StoredProviderKeyDiagnosticPage,
+        DataLayerError,
+    > {
+        match &self.provider_catalog_reader {
+            Some(repository) => repository.list_key_diagnostics_page(query).await,
+            None => Ok(
+                aether_data_contracts::repository::provider_catalog::StoredProviderKeyDiagnosticPage {
+                    items: Vec::new(),
+                    total: 0,
+                },
+            ),
+        }
+    }
+
     pub(crate) async fn update_provider_catalog_key_oauth_runtime_state(
         &self,
         key_id: &str,
@@ -1008,6 +1026,26 @@ impl GatewayDataState {
             self.clear_provider_catalog_cache();
         }
         Ok(updated)
+    }
+
+    pub(crate) async fn upsert_provider_key_diagnostics(
+        &self,
+        records: &[aether_data_contracts::repository::provider_catalog::ProviderKeyDiagnosticRecord],
+    ) -> Result<u64, DataLayerError> {
+        match &self.provider_catalog_writer {
+            Some(repository) => repository.upsert_key_diagnostics(records).await,
+            None => Ok(0),
+        }
+    }
+
+    pub(crate) async fn clear_provider_key_diagnostics(
+        &self,
+        key_ids: &[String],
+    ) -> Result<u64, DataLayerError> {
+        match &self.provider_catalog_writer {
+            Some(repository) => repository.clear_key_diagnostics(key_ids).await,
+            None => Ok(0),
+        }
     }
 
     pub(crate) async fn reset_provider_catalog_key_error_count(

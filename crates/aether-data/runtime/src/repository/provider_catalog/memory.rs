@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -6,18 +6,22 @@ use async_trait::async_trait;
 use serde_json::{json, Map, Value};
 
 use super::{
-    ProviderCatalogKeyAdaptiveState, ProviderCatalogKeyAdaptiveStateUpdate,
-    ProviderCatalogKeyAdminCasUpdate, ProviderCatalogKeyCredentialsCasUpdate,
-    ProviderCatalogKeyHealthStateUpdate, ProviderCatalogKeyListQuery,
-    ProviderCatalogKeyOAuthCredentialCasDelete, ProviderCatalogKeyOAuthRuntimeStateCasUpdate,
-    ProviderCatalogKeyRuntimeMetadataUpdate, ProviderCatalogKeySchedulingStateCasUpdate,
-    ProviderCatalogKeyStatusSnapshotUpdate, ProviderCatalogProviderConfigCasUpdate,
-    ProviderCatalogProxyCasUpdate, ProviderCatalogReadRepository, ProviderCatalogSnapshot,
+    coalesce_provider_key_diagnostics, ProviderCatalogKeyAdaptiveState,
+    ProviderCatalogKeyAdaptiveStateUpdate, ProviderCatalogKeyAdminCasUpdate,
+    ProviderCatalogKeyCredentialsCasUpdate, ProviderCatalogKeyHealthStateUpdate,
+    ProviderCatalogKeyListQuery, ProviderCatalogKeyOAuthCredentialCasDelete,
+    ProviderCatalogKeyOAuthRuntimeStateCasUpdate, ProviderCatalogKeyRuntimeMetadataUpdate,
+    ProviderCatalogKeySchedulingStateCasUpdate, ProviderCatalogKeyStatusSnapshotUpdate,
+    ProviderCatalogProviderConfigCasUpdate, ProviderCatalogProxyCasUpdate,
+    ProviderCatalogReadRepository, ProviderCatalogSnapshot,
     ProviderCatalogUpstreamMetadataNamespaceUpdate, ProviderCatalogWriteRepository,
-    StoredProviderCatalogAuthMaintenanceCandidate, StoredProviderCatalogEndpoint,
-    StoredProviderCatalogKey, StoredProviderCatalogKeyMaintenanceSummary,
-    StoredProviderCatalogKeyPage, StoredProviderCatalogKeyStats,
-    StoredProviderCatalogModelFetchCandidate, StoredProviderCatalogProvider,
+    ProviderKeyDiagnostic, ProviderKeyDiagnosticRecord, ProviderKeyDiagnosticsQuery,
+    ProviderKeyDiagnosticsView, StoredProviderCatalogAuthMaintenanceCandidate,
+    StoredProviderCatalogEndpoint, StoredProviderCatalogKey,
+    StoredProviderCatalogKeyMaintenanceSummary, StoredProviderCatalogKeyPage,
+    StoredProviderCatalogKeyStats, StoredProviderCatalogModelFetchCandidate,
+    StoredProviderCatalogProvider, StoredProviderKeyDiagnosticItem,
+    StoredProviderKeyDiagnosticPage,
 };
 use crate::repository::usage::{ProviderApiKeyUsageContribution, ProviderApiKeyUsageDelta};
 use crate::DataLayerError;
@@ -27,6 +31,7 @@ struct MemoryProviderCatalogIndex {
     providers: BTreeMap<String, StoredProviderCatalogProvider>,
     endpoints: BTreeMap<String, StoredProviderCatalogEndpoint>,
     keys: BTreeMap<String, StoredProviderCatalogKey>,
+    last_diagnostics: BTreeMap<String, ProviderKeyDiagnostic>,
 }
 
 #[derive(Debug, Default)]
@@ -54,6 +59,7 @@ impl InMemoryProviderCatalogReadRepository {
                     .map(|endpoint| (endpoint.id.clone(), endpoint))
                     .collect(),
                 keys: keys.into_iter().map(|key| (key.id.clone(), key)).collect(),
+                last_diagnostics: BTreeMap::new(),
             }),
         }
     }
@@ -469,6 +475,112 @@ impl ProviderCatalogReadRepository for InMemoryProviderCatalogReadRepository {
         provider_ids: &[String],
     ) -> Result<Vec<StoredProviderCatalogKeyStats>, DataLayerError> {
         self.snapshot().list_key_stats_by_provider_ids(provider_ids)
+    }
+
+    async fn list_key_diagnostics_page(
+        &self,
+        query: &ProviderKeyDiagnosticsQuery,
+    ) -> Result<StoredProviderKeyDiagnosticPage, DataLayerError> {
+        let index = self
+            .index
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let provider_filter = query
+            .provider_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let search_filter = query
+            .search
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_ascii_lowercase);
+        let model_filter = query
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_ascii_lowercase);
+
+        let mut rows = index
+            .keys
+            .values()
+            .filter_map(|key| {
+                let provider = index.providers.get(&key.provider_id)?;
+                let last_diagnostic = index.last_diagnostics.get(&key.id).cloned();
+                if matches!(query.view, ProviderKeyDiagnosticsView::Issues)
+                    && last_diagnostic.is_none()
+                {
+                    return None;
+                }
+                if let Some(provider_id) = provider_filter {
+                    if key.provider_id != provider_id {
+                        return None;
+                    }
+                }
+                if let Some(needle) = search_filter.as_deref() {
+                    let name_matches = key.name.to_ascii_lowercase().contains(needle);
+                    let id_matches = key.id.to_ascii_lowercase().contains(needle);
+                    let provider_matches = provider.name.to_ascii_lowercase().contains(needle);
+                    let diagnostic_matches =
+                        last_diagnostic.as_ref().is_some_and(|diag| {
+                            diag.reason_code.to_ascii_lowercase().contains(needle)
+                                || diag.upstream_code.as_deref().is_some_and(|value| {
+                                    value.to_ascii_lowercase().contains(needle)
+                                })
+                                || diag.request_id.as_deref().is_some_and(|value| {
+                                    value.to_ascii_lowercase().contains(needle)
+                                })
+                        });
+                    if !name_matches && !id_matches && !provider_matches && !diagnostic_matches {
+                        return None;
+                    }
+                }
+                if let Some(model_needle) = model_filter.as_deref() {
+                    let model_matches = last_diagnostic
+                        .as_ref()
+                        .and_then(|diag| diag.model.as_deref())
+                        .is_some_and(|model| model.to_ascii_lowercase().contains(model_needle));
+                    if !model_matches {
+                        return None;
+                    }
+                }
+                Some(StoredProviderKeyDiagnosticItem {
+                    provider_id: provider.id.clone(),
+                    provider_name: provider.name.clone(),
+                    key_id: key.id.clone(),
+                    key_name: key.name.clone(),
+                    last_diagnostic,
+                })
+            })
+            .collect::<Vec<_>>();
+
+        rows.sort_by(|left, right| {
+            let left_ts = left
+                .last_diagnostic
+                .as_ref()
+                .map(|diag| diag.observed_at_ms);
+            let right_ts = right
+                .last_diagnostic
+                .as_ref()
+                .map(|diag| diag.observed_at_ms);
+            match (left_ts, right_ts) {
+                (Some(l), Some(r)) => r.cmp(&l),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            }
+            .then_with(|| left.key_id.cmp(&right.key_id))
+        });
+
+        let total = rows.len();
+        let items = rows
+            .into_iter()
+            .skip(query.offset)
+            .take(query.limit)
+            .collect();
+        Ok(StoredProviderKeyDiagnosticPage { items, total })
     }
 }
 
@@ -1029,6 +1141,7 @@ impl ProviderCatalogWriteRepository for InMemoryProviderCatalogReadRepository {
             .index
             .write()
             .expect("provider catalog repository lock");
+        index.last_diagnostics.remove(key_id);
         Ok(index.keys.remove(key_id).is_some())
     }
 
@@ -1091,6 +1204,7 @@ impl ProviderCatalogWriteRepository for InMemoryProviderCatalogReadRepository {
         {
             return Ok(false);
         }
+        index.last_diagnostics.remove(&delete.key_id);
         Ok(index.keys.remove(&delete.key_id).is_some())
     }
 
@@ -1571,6 +1685,52 @@ impl ProviderCatalogWriteRepository for InMemoryProviderCatalogReadRepository {
             .clone_from(&update.circuit_breaker_by_format);
         key.updated_at_unix_secs = Some(current_unix_secs());
         Ok(true)
+    }
+
+    async fn upsert_key_diagnostics(
+        &self,
+        records: &[ProviderKeyDiagnosticRecord],
+    ) -> Result<u64, DataLayerError> {
+        let coalesced = coalesce_provider_key_diagnostics(records);
+        if coalesced.is_empty() {
+            return Ok(0);
+        }
+        let mut index = self
+            .index
+            .write()
+            .expect("provider catalog repository lock");
+        let mut updated = 0_u64;
+        for record in coalesced {
+            if index.keys.contains_key(&record.key_id) {
+                index
+                    .last_diagnostics
+                    .insert(record.key_id, record.diagnostic);
+                updated += 1;
+            }
+        }
+        Ok(updated)
+    }
+
+    async fn clear_key_diagnostics(&self, key_ids: &[String]) -> Result<u64, DataLayerError> {
+        let unique_ids = key_ids
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .collect::<BTreeSet<_>>();
+        if unique_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut index = self
+            .index
+            .write()
+            .expect("provider catalog repository lock");
+        let mut cleared = 0_u64;
+        for key_id in unique_ids {
+            if index.keys.contains_key(key_id) && index.last_diagnostics.remove(key_id).is_some() {
+                cleared += 1;
+            }
+        }
+        Ok(cleared)
     }
 }
 
@@ -3919,5 +4079,139 @@ mod tests {
             .await
             .expect("endpoints should read");
         assert!(reloaded.is_empty());
+    }
+
+    #[tokio::test]
+    async fn key_diagnostic_upsert_coalesce_list_clear_and_delete_semantics() {
+        use super::super::ProviderKeyDiagnosticKind;
+        use super::{
+            ProviderKeyDiagnostic, ProviderKeyDiagnosticRecord, ProviderKeyDiagnosticsQuery,
+            ProviderKeyDiagnosticsView,
+        };
+
+        let repository = InMemoryProviderCatalogReadRepository::seed(
+            vec![sample_provider("provider-a"), sample_provider("provider-b")],
+            vec![],
+            vec![
+                sample_key("key-b", "provider-a"),
+                sample_key("key-a", "provider-a"),
+                sample_key("key-c", "provider-b"),
+            ],
+        );
+
+        let diag_a1 = ProviderKeyDiagnostic {
+            observed_at_ms: 1_000,
+            kind: ProviderKeyDiagnosticKind::SchedulingSkip,
+            reason_code: "pool_cooldown".to_string(),
+            http_status: None,
+            upstream_code: None,
+            request_id: Some("req-1".to_string()),
+            model: Some("gpt-5".to_string()),
+            endpoint_id: Some("ep-1".to_string()),
+            api_format: Some("openai".to_string()),
+        };
+        let diag_a2 = ProviderKeyDiagnostic {
+            observed_at_ms: 1_000,
+            kind: ProviderKeyDiagnosticKind::UpstreamError,
+            reason_code: "upstream_auth_error".to_string(),
+            http_status: Some(401),
+            upstream_code: Some("invalid_api_key".to_string()),
+            request_id: Some("req-2".to_string()),
+            model: Some("claude-sonnet-4".to_string()),
+            endpoint_id: Some("ep-1".to_string()),
+            api_format: Some("anthropic".to_string()),
+        };
+        let diag_b = ProviderKeyDiagnostic {
+            observed_at_ms: 1_000,
+            kind: ProviderKeyDiagnosticKind::ExecutionError,
+            reason_code: "admission_timeout".to_string(),
+            http_status: None,
+            upstream_code: None,
+            request_id: Some("req-3".to_string()),
+            model: Some("gpt-5".to_string()),
+            endpoint_id: None,
+            api_format: Some("openai".to_string()),
+        };
+
+        let updated = repository
+            .upsert_key_diagnostics(&[
+                ProviderKeyDiagnosticRecord {
+                    key_id: "key-a".to_string(),
+                    diagnostic: diag_a1,
+                },
+                ProviderKeyDiagnosticRecord {
+                    key_id: "key-a".to_string(),
+                    diagnostic: diag_a2.clone(),
+                },
+                ProviderKeyDiagnosticRecord {
+                    key_id: "key-b".to_string(),
+                    diagnostic: diag_b.clone(),
+                },
+            ])
+            .await
+            .expect("upsert should succeed");
+        assert_eq!(updated, 2);
+
+        // Same timestamp ties break stably by key_id ASC; all view puts None last.
+        let all_page = repository
+            .list_key_diagnostics_page(&ProviderKeyDiagnosticsQuery {
+                view: ProviderKeyDiagnosticsView::All,
+                offset: 0,
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .expect("all view should list");
+        assert_eq!(all_page.total, 3);
+        assert_eq!(
+            all_page
+                .items
+                .iter()
+                .map(|item| item.key_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["key-a", "key-b", "key-c"]
+        );
+        assert_eq!(all_page.items[0].last_diagnostic, Some(diag_a2));
+        assert_eq!(all_page.items[2].last_diagnostic, None);
+
+        // Clear deduplicates, ignores already-clear/missing keys, preserves remaining.
+        let cleared = repository
+            .clear_key_diagnostics(&[
+                "key-a".to_string(),
+                "key-a".to_string(),
+                "key-c".to_string(),
+                "missing-key".to_string(),
+            ])
+            .await
+            .expect("clear should succeed");
+        assert_eq!(cleared, 1);
+
+        let issues_page = repository
+            .list_key_diagnostics_page(&ProviderKeyDiagnosticsQuery {
+                view: ProviderKeyDiagnosticsView::Issues,
+                offset: 0,
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .expect("issues view should list");
+        assert_eq!(issues_page.total, 1);
+        assert_eq!(issues_page.items[0].key_id, "key-b");
+
+        // Deleting a key removes its diagnostic.
+        assert!(repository
+            .delete_key("key-b")
+            .await
+            .expect("delete should succeed"));
+        let after_delete = repository
+            .list_key_diagnostics_page(&ProviderKeyDiagnosticsQuery {
+                view: ProviderKeyDiagnosticsView::Issues,
+                offset: 0,
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .expect("issues view after delete should list");
+        assert_eq!(after_delete.total, 0);
     }
 }

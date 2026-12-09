@@ -609,23 +609,40 @@ async fn record_stream_sync_failure(
             .await;
     }
     let terminal_unix_secs = current_request_candidate_unix_ms();
-    record_report_request_candidate_status(
-        state,
-        report_context,
-        SchedulerRequestCandidateStatusUpdate {
-            status: RequestCandidateStatus::Failed,
-            status_code: candidate_status_code,
-            error_type: Some(error_type.to_string()),
-            error_message: Some(error_message.to_string()),
-            latency_ms: payload
-                .telemetry
-                .as_ref()
-                .and_then(|telemetry| telemetry.elapsed_ms),
-            started_at_unix_ms: started_at_unix_ms.or(Some(terminal_unix_secs)),
-            finished_at_unix_ms: Some(terminal_unix_secs),
+    let status_update = SchedulerRequestCandidateStatusUpdate {
+        status: RequestCandidateStatus::Failed,
+        status_code: candidate_status_code,
+        error_type: Some(error_type.to_string()),
+        error_message: Some(error_message.to_string()),
+        latency_ms: payload
+            .telemetry
+            .as_ref()
+            .and_then(|telemetry| telemetry.elapsed_ms),
+        started_at_unix_ms: started_at_unix_ms.or(Some(terminal_unix_secs)),
+        finished_at_unix_ms: Some(terminal_unix_secs),
+    };
+    if let Some(diagnostic_record) = crate::key_diagnostics::build_attempt_diagnostic_record(
+        crate::key_diagnostics::AttemptDiagnosticInput {
+            key_id: plan.key_id.as_str(),
+            request_id: Some(plan.request_id.as_str()),
+            endpoint_id: Some(plan.endpoint_id.as_str()),
+            model: plan.model_name.as_deref(),
+            api_format: Some(plan.provider_api_format.as_str()),
+            status_update: &status_update,
+            report_context,
+            upstream_body: payload.body_json.as_ref(),
+            failover_classification: Some(failure_analysis.classification.as_str()),
+            has_quota_exhaustion: failure_analysis.quota_exhaustion.is_some(),
         },
-    )
-    .await;
+    ) {
+        crate::key_diagnostics::record_provider_key_diagnostic(
+            state,
+            diagnostic_record,
+            "stream_sync_failure",
+        )
+        .await;
+    }
+    record_report_request_candidate_status(state, report_context, status_update).await;
     failure_analysis
 }
 
@@ -925,24 +942,42 @@ async fn handle_prefetch_transport_stream_failure(
     }
 
     let terminal_unix_ms = current_request_candidate_unix_ms();
-    record_report_request_candidate_status(
-        state,
-        payload.report_context.as_ref(),
-        SchedulerRequestCandidateStatusUpdate {
-            status: RequestCandidateStatus::Failed,
-            status_code: None,
-            error_type: Some(error_type.to_string()),
-            error_message: Some(error_message.to_string()),
-            latency_ms: payload
-                .telemetry
-                .as_ref()
-                .and_then(|telemetry| telemetry.elapsed_ms)
-                .or(Some(candidate_elapsed_ms)),
-            started_at_unix_ms: Some(candidate_started_unix_ms),
-            finished_at_unix_ms: Some(terminal_unix_ms),
+    let status_update = SchedulerRequestCandidateStatusUpdate {
+        status: RequestCandidateStatus::Failed,
+        status_code: None,
+        error_type: Some(error_type.to_string()),
+        error_message: Some(error_message.to_string()),
+        latency_ms: payload
+            .telemetry
+            .as_ref()
+            .and_then(|telemetry| telemetry.elapsed_ms)
+            .or(Some(candidate_elapsed_ms)),
+        started_at_unix_ms: Some(candidate_started_unix_ms),
+        finished_at_unix_ms: Some(terminal_unix_ms),
+    };
+    if let Some(diagnostic_record) = crate::key_diagnostics::build_attempt_diagnostic_record(
+        crate::key_diagnostics::AttemptDiagnosticInput {
+            key_id: plan.key_id.as_str(),
+            request_id: Some(plan.request_id.as_str()),
+            endpoint_id: Some(plan.endpoint_id.as_str()),
+            model: plan.model_name.as_deref(),
+            api_format: Some(plan.provider_api_format.as_str()),
+            status_update: &status_update,
+            report_context: payload.report_context.as_ref(),
+            upstream_body: None,
+            failover_classification: None,
+            has_quota_exhaustion: false,
         },
-    )
-    .await;
+    ) {
+        crate::key_diagnostics::record_provider_key_diagnostic(
+            state,
+            diagnostic_record,
+            "stream_transport_failure",
+        )
+        .await;
+    }
+    record_report_request_candidate_status(state, payload.report_context.as_ref(), status_update)
+        .await;
 
     if retrying_next_candidate {
         if let Some(retry_scope) = retry_scope_out {

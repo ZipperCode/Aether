@@ -121,6 +121,7 @@ CREATE TABLE IF NOT EXISTS public.provider_api_keys (
     oauth_invalid_at bigint,
     oauth_invalid_reason character varying(255),
     status_snapshot jsonb,
+    last_diagnostic jsonb,
     health_by_format jsonb,
     circuit_breaker_by_format jsonb,
     status character varying(64) DEFAULT 'active' NOT NULL,

@@ -911,6 +911,18 @@ impl RequestCandidateRuntimeWriter for AppState {
     ) -> Result<(), UpsertRequestCandidateRecord> {
         AppState::try_enqueue_request_candidate_status(self, candidate)
     }
+
+    async fn record_provider_key_diagnostic(
+        &self,
+        record: aether_data_contracts::repository::provider_catalog::ProviderKeyDiagnosticRecord,
+    ) {
+        crate::key_diagnostics::record_provider_key_diagnostic(
+            self,
+            record,
+            "attempt_terminal_status",
+        )
+        .await;
+    }
 }
 
 #[async_trait]

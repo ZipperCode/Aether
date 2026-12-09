@@ -81,7 +81,7 @@ export const CANDIDATE_SKIP_REASON_LABELS: Record<string, string> = {
   pool_cooldown: '号池账号冷却中',
   pool_cost_limit_reached: '号池费用已达上限',
   get pool_key_lease_busy() { return translate('ui.poolAccountsAreBusyWithOtherRequests') },
-  pool_score_member_missing: '号池评分成员缺失',
+  pool_score_member_missing: '评分成员缺失（账号停用或已删）',
   unclassified_skip: '未归类的调度原因',
 }
 

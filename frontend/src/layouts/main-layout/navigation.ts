@@ -164,6 +164,13 @@ export function buildBreadcrumbs(options: {
     ]
   }
 
+  if (route.path === '/admin/providers/key-diagnostics') {
+    return [
+      { label: t('nav.group.management') },
+      { label: t('nav.providers'), href: '/admin/providers' },
+      { label: 'Key 诊断' }
+    ]
+  }
   if (route.meta?.module) {
     const moduleName = route.meta.module as string
     const moduleStatus = modules[moduleName]

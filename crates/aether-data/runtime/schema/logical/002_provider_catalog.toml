@@ -537,6 +537,11 @@ type = "json"
 nullable = true
 
 [[table.provider_api_keys.columns]]
+name = "last_diagnostic"
+type = "json"
+nullable = true
+
+[[table.provider_api_keys.columns]]
 name = "health_by_format"
 type = "json"
 nullable = true

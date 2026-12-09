@@ -447,6 +447,16 @@ impl ProviderCatalogReadRepository for CachedProviderCatalogReadRepository {
             _ => Ok(Vec::new()),
         }
     }
+
+    async fn list_key_diagnostics_page(
+        &self,
+        query: &aether_data_contracts::repository::provider_catalog::ProviderKeyDiagnosticsQuery,
+    ) -> Result<
+        aether_data_contracts::repository::provider_catalog::StoredProviderKeyDiagnosticPage,
+        DataLayerError,
+    > {
+        self.inner.list_key_diagnostics_page(query).await
+    }
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]

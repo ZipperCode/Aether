@@ -1,4 +1,5 @@
 pub(crate) mod delete_task;
+pub(crate) mod diagnostics;
 pub(crate) mod pool;
 pub(crate) mod reads;
 mod responses;

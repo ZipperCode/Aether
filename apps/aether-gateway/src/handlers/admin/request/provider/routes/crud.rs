@@ -1,4 +1,4 @@
-use crate::handlers::admin::provider::crud::{delete_task, pool, reads, writes};
+use crate::handlers::admin::provider::crud::{delete_task, diagnostics, pool, reads, writes};
 use crate::handlers::admin::request::AdminAppState;
 use crate::handlers::admin::AdminRequestContext;
 use crate::GatewayError;
@@ -22,37 +22,54 @@ impl<'a> AdminAppState<'a> {
 
         let route_kind = decision.route_kind.as_deref();
 
-        if let Some(response) = writes::maybe_build_local_admin_provider_writes_response(
+        if let Some(response) = Box::pin(
+            diagnostics::maybe_build_local_admin_provider_key_diagnostics_response(
+                self,
+                request_context,
+                request_body,
+                route_kind,
+            ),
+        )
+        .await?
+        {
+            return Ok(Some(response));
+        }
+        if let Some(response) = Box::pin(writes::maybe_build_local_admin_provider_writes_response(
             self,
             request_context,
             request_body,
             route_kind,
-        )
+        ))
         .await?
         {
             return Ok(Some(response));
         }
-        if let Some(response) = reads::maybe_build_local_admin_provider_reads_response(
+        if let Some(response) = Box::pin(reads::maybe_build_local_admin_provider_reads_response(
             self,
             request_context,
             route_kind,
+        ))
+        .await?
+        {
+            return Ok(Some(response));
+        }
+        if let Some(response) = Box::pin(
+            delete_task::maybe_build_local_admin_provider_delete_task_response(
+                self,
+                request_context,
+                route_kind,
+            ),
         )
         .await?
         {
             return Ok(Some(response));
         }
-        if let Some(response) = delete_task::maybe_build_local_admin_provider_delete_task_response(
+        if let Some(response) = Box::pin(pool::maybe_build_local_admin_provider_pool_response(
             self,
             request_context,
             route_kind,
-        )
+        ))
         .await?
-        {
-            return Ok(Some(response));
-        }
-        if let Some(response) =
-            pool::maybe_build_local_admin_provider_pool_response(self, request_context, route_kind)
-                .await?
         {
             return Ok(Some(response));
         }

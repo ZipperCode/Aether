@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
 use futures_util::TryStreamExt;
@@ -9,18 +9,21 @@ use sqlx::{
 };
 
 use aether_data_contracts::repository::provider_catalog::{
-    ProviderCatalogKeyAdaptiveStateUpdate, ProviderCatalogKeyAdminCasUpdate,
-    ProviderCatalogKeyCredentialsCasUpdate, ProviderCatalogKeyHealthStateUpdate,
-    ProviderCatalogKeyListOrder, ProviderCatalogKeyListQuery,
+    coalesce_provider_key_diagnostics, ProviderCatalogKeyAdaptiveStateUpdate,
+    ProviderCatalogKeyAdminCasUpdate, ProviderCatalogKeyCredentialsCasUpdate,
+    ProviderCatalogKeyHealthStateUpdate, ProviderCatalogKeyListOrder, ProviderCatalogKeyListQuery,
     ProviderCatalogKeyOAuthCredentialCasDelete, ProviderCatalogKeyOAuthRuntimeStateCasUpdate,
     ProviderCatalogKeyRuntimeMetadataUpdate, ProviderCatalogKeySchedulingStateCasUpdate,
     ProviderCatalogKeyStatusSnapshotUpdate, ProviderCatalogProviderConfigCasUpdate,
     ProviderCatalogProxyCasUpdate, ProviderCatalogReadRepository,
     ProviderCatalogUpstreamMetadataNamespaceUpdate, ProviderCatalogWriteRepository,
-    StoredProviderCatalogAuthMaintenanceCandidate, StoredProviderCatalogEndpoint,
-    StoredProviderCatalogKey, StoredProviderCatalogKeyMaintenanceSummary,
-    StoredProviderCatalogKeyPage, StoredProviderCatalogKeyStats,
-    StoredProviderCatalogModelFetchCandidate, StoredProviderCatalogProvider,
+    ProviderKeyDiagnostic, ProviderKeyDiagnosticRecord, ProviderKeyDiagnosticsQuery,
+    ProviderKeyDiagnosticsView, StoredProviderCatalogAuthMaintenanceCandidate,
+    StoredProviderCatalogEndpoint, StoredProviderCatalogKey,
+    StoredProviderCatalogKeyMaintenanceSummary, StoredProviderCatalogKeyPage,
+    StoredProviderCatalogKeyStats, StoredProviderCatalogModelFetchCandidate,
+    StoredProviderCatalogProvider, StoredProviderKeyDiagnosticItem,
+    StoredProviderKeyDiagnosticPage,
 };
 use aether_data_contracts::DataLayerError;
 
@@ -386,6 +389,34 @@ SELECT
   oauth_invalid_reason
 FROM provider_api_keys
 WHERE provider_id IN (
+"#;
+
+const LIST_KEY_DIAGNOSTICS_PREFIX: &str = r#"
+SELECT
+  k.provider_id,
+  p.name AS provider_name,
+  k.id AS key_id,
+  k.name AS key_name,
+  k.last_diagnostic
+FROM provider_api_keys k
+INNER JOIN providers p ON p.id = k.provider_id
+"#;
+
+const UPSERT_KEY_DIAGNOSTICS_SQL: &str = r#"
+UPDATE provider_api_keys AS k
+SET last_diagnostic = v.diagnostic
+FROM (
+  SELECT *
+  FROM UNNEST($1::text[], $2::jsonb[]) AS t(id, diagnostic)
+) AS v
+WHERE k.id = v.id
+"#;
+
+const CLEAR_KEY_DIAGNOSTICS_SQL: &str = r#"
+UPDATE provider_api_keys
+SET last_diagnostic = NULL
+WHERE id = ANY($1::text[])
+  AND last_diagnostic IS NOT NULL
 "#;
 
 const KEY_UPDATE_SQL: &str = r#"
@@ -3163,6 +3194,110 @@ WHERE id = $1
             .rows_affected();
         Ok(rows_affected > 0)
     }
+
+    pub async fn list_key_diagnostics_page(
+        &self,
+        query: &ProviderKeyDiagnosticsQuery,
+    ) -> Result<StoredProviderKeyDiagnosticPage, DataLayerError> {
+        let mut count_builder = QueryBuilder::<Postgres>::new(
+            "SELECT COUNT(*) FROM provider_api_keys k INNER JOIN providers p ON p.id = k.provider_id",
+        );
+        let mut count_where = WhereClause::default();
+        apply_key_diagnostics_filters(&mut count_builder, &mut count_where, query);
+        let total = count_builder
+            .build_query_scalar::<i64>()
+            .fetch_one(&self.pool)
+            .await
+            .map_postgres_err()?;
+        let total = usize::try_from(total).map_err(|_| {
+            DataLayerError::UnexpectedValue(format!(
+                "provider_api_keys diagnostics count {total} is negative"
+            ))
+        })?;
+        if total == 0 || query.limit == 0 {
+            return Ok(StoredProviderKeyDiagnosticPage {
+                items: Vec::new(),
+                total,
+            });
+        }
+
+        let mut rows_builder = QueryBuilder::<Postgres>::new(LIST_KEY_DIAGNOSTICS_PREFIX);
+        let mut rows_where = WhereClause::default();
+        apply_key_diagnostics_filters(&mut rows_builder, &mut rows_where, query);
+        match query.view {
+            ProviderKeyDiagnosticsView::Issues => {
+                rows_builder.push(
+                    " ORDER BY ((k.last_diagnostic ->> 'observed_at_ms')::bigint) DESC, k.id ASC",
+                );
+            }
+            ProviderKeyDiagnosticsView::All => {
+                rows_builder.push(
+                    " ORDER BY ((k.last_diagnostic ->> 'observed_at_ms')::bigint) DESC NULLS LAST, k.id ASC",
+                );
+            }
+        }
+        push_limit_offset(&mut rows_builder, query.limit as i64, query.offset as i64);
+        let rows = rows_builder
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_postgres_err()?;
+        let items = rows
+            .iter()
+            .map(map_key_diagnostic_row)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(StoredProviderKeyDiagnosticPage { items, total })
+    }
+
+    pub async fn upsert_key_diagnostics(
+        &self,
+        records: &[ProviderKeyDiagnosticRecord],
+    ) -> Result<u64, DataLayerError> {
+        let coalesced = coalesce_provider_key_diagnostics(records);
+        if coalesced.is_empty() {
+            return Ok(0);
+        }
+        let mut ids = Vec::with_capacity(coalesced.len());
+        let mut diagnostics = Vec::with_capacity(coalesced.len());
+        for record in coalesced {
+            let json_value = serde_json::to_value(&record.diagnostic).map_err(|error| {
+                DataLayerError::UnexpectedValue(format!(
+                    "failed to serialize provider key diagnostic: {error}"
+                ))
+            })?;
+            ids.push(record.key_id);
+            diagnostics.push(json_value);
+        }
+        let rows_affected = sqlx::query(UPSERT_KEY_DIAGNOSTICS_SQL)
+            .bind(&ids)
+            .bind(&diagnostics)
+            .execute(&self.pool)
+            .await
+            .map_postgres_err()?
+            .rows_affected();
+        Ok(rows_affected)
+    }
+
+    pub async fn clear_key_diagnostics(&self, key_ids: &[String]) -> Result<u64, DataLayerError> {
+        let unique_ids = key_ids
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .map(ToOwned::to_owned)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        if unique_ids.is_empty() {
+            return Ok(0);
+        }
+        let rows_affected = sqlx::query(CLEAR_KEY_DIAGNOSTICS_SQL)
+            .bind(&unique_ids)
+            .execute(&self.pool)
+            .await
+            .map_postgres_err()?
+            .rows_affected();
+        Ok(rows_affected)
+    }
 }
 
 #[async_trait]
@@ -3251,6 +3386,13 @@ impl ProviderCatalogReadRepository for SqlxProviderCatalogReadRepository {
         provider_ids: &[String],
     ) -> Result<Vec<StoredProviderCatalogKeyStats>, DataLayerError> {
         Self::list_key_stats_by_provider_ids(self, provider_ids).await
+    }
+
+    async fn list_key_diagnostics_page(
+        &self,
+        query: &ProviderKeyDiagnosticsQuery,
+    ) -> Result<StoredProviderKeyDiagnosticPage, DataLayerError> {
+        Self::list_key_diagnostics_page(self, query).await
     }
 }
 
@@ -3555,6 +3697,17 @@ impl ProviderCatalogWriteRepository for SqlxProviderCatalogReadRepository {
     ) -> Result<bool, DataLayerError> {
         Self::compare_and_update_key_health_state(self, update).await
     }
+
+    async fn upsert_key_diagnostics(
+        &self,
+        records: &[ProviderKeyDiagnosticRecord],
+    ) -> Result<u64, DataLayerError> {
+        Self::upsert_key_diagnostics(self, records).await
+    }
+
+    async fn clear_key_diagnostics(&self, key_ids: &[String]) -> Result<u64, DataLayerError> {
+        Self::clear_key_diagnostics(self, key_ids).await
+    }
 }
 
 fn build_list_query<'a>(
@@ -3610,6 +3763,86 @@ fn apply_key_page_filters<'a>(
         );
     }
     push_optional_eq(builder, where_clause, "is_active", query.is_active);
+}
+
+fn apply_key_diagnostics_filters<'a>(
+    builder: &mut QueryBuilder<'a, Postgres>,
+    where_clause: &mut WhereClause,
+    query: &'a ProviderKeyDiagnosticsQuery,
+) {
+    if matches!(query.view, ProviderKeyDiagnosticsView::Issues) {
+        where_clause.push_next(builder);
+        builder.push("k.last_diagnostic IS NOT NULL");
+    }
+    if let Some(provider_id) = query
+        .provider_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        push_eq(
+            builder,
+            where_clause,
+            "k.provider_id",
+            provider_id.to_string(),
+        );
+    }
+    if let Some(search) = query
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        push_ci_contains_any(
+            builder,
+            where_clause,
+            SqlDialect::Postgres,
+            &[
+                "k.name",
+                "k.id",
+                "p.name",
+                "(k.last_diagnostic ->> 'reason_code')",
+                "(k.last_diagnostic ->> 'upstream_code')",
+                "(k.last_diagnostic ->> 'request_id')",
+            ],
+            search,
+        );
+    }
+    if let Some(model) = query
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        push_ci_contains_any(
+            builder,
+            where_clause,
+            SqlDialect::Postgres,
+            &["(k.last_diagnostic ->> 'model')"],
+            model,
+        );
+    }
+}
+
+fn map_key_diagnostic_row(row: &PgRow) -> Result<StoredProviderKeyDiagnosticItem, DataLayerError> {
+    let raw_diagnostic: Option<serde_json::Value> = row_get(row, "last_diagnostic")?;
+    let last_diagnostic = match raw_diagnostic {
+        Some(value) if !value.is_null() => Some(
+            serde_json::from_value::<ProviderKeyDiagnostic>(value).map_err(|error| {
+                DataLayerError::UnexpectedValue(format!(
+                    "invalid provider_api_keys.last_diagnostic payload: {error}"
+                ))
+            })?,
+        ),
+        _ => None,
+    };
+    Ok(StoredProviderKeyDiagnosticItem {
+        provider_id: row_get(row, "provider_id")?,
+        provider_name: row_get(row, "provider_name")?,
+        key_id: row_get(row, "key_id")?,
+        key_name: row_get(row, "key_name")?,
+        last_diagnostic,
+    })
 }
 
 fn row_get<T>(row: &PgRow, column: &str) -> Result<T, DataLayerError>
@@ -4574,6 +4807,272 @@ VALUES ($1, $2, $3, 0, 0, $4::jsonb)
                 source.contains(predicate),
                 "missing admin CAS guard: {predicate}"
             );
+        }
+    }
+
+    #[test]
+    fn key_diagnostic_query_projects_only_safe_columns_and_update_is_column_scoped() {
+        let projection = super::LIST_KEY_DIAGNOSTICS_PREFIX
+            .split("FROM provider_api_keys")
+            .next()
+            .expect("diagnostics query should contain FROM")
+            .to_ascii_lowercase();
+        for required in [
+            "k.provider_id",
+            "p.name as provider_name",
+            "k.id as key_id",
+            "k.name as key_name",
+            "k.last_diagnostic",
+        ] {
+            assert!(projection.contains(required), "missing {required}");
+        }
+        for forbidden in [
+            "api_key",
+            "encrypted_key",
+            "auth_config",
+            "upstream_metadata",
+            "status_snapshot",
+        ] {
+            assert!(!projection.contains(forbidden), "unexpected {forbidden}");
+        }
+        let ordinary_update = super::KEY_UPDATE_SQL.to_ascii_lowercase();
+        assert!(!ordinary_update.contains("last_diagnostic"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires AETHER_TEST_DATABASE_URL and PostgreSQL migrations"]
+    async fn live_key_diagnostic_upsert_clear_preserves_config_and_stable_pagination() {
+        use aether_data_contracts::repository::provider_catalog::{
+            ProviderCatalogReadRepository, ProviderCatalogWriteRepository, ProviderKeyDiagnostic,
+            ProviderKeyDiagnosticKind, ProviderKeyDiagnosticRecord, ProviderKeyDiagnosticsQuery,
+            ProviderKeyDiagnosticsView,
+        };
+
+        let database_url = std::env::var("AETHER_TEST_DATABASE_URL")
+            .expect("AETHER_TEST_DATABASE_URL must point at the test database");
+        let factory = PostgresPoolFactory::new(PostgresPoolConfig {
+            database_url,
+            min_connections: 1,
+            max_connections: 2,
+            acquire_timeout_ms: 10_000,
+            idle_timeout_ms: 30_000,
+            max_lifetime_ms: 60_000,
+            statement_cache_capacity: 64,
+            require_ssl: false,
+        })
+        .expect("factory should build");
+        let repository = SqlxProviderCatalogReadRepository::new(
+            factory.connect_lazy().expect("lazy pool should build"),
+        );
+        crate::run_migrations(repository.pool())
+            .await
+            .expect("test database migrations should succeed");
+
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let provider_1 = format!("diag-p1-{suffix}");
+        let provider_2 = format!("diag-p2-{suffix}");
+        let key_1 = format!("diag-k1-{suffix}");
+        let key_2 = format!("diag-k2-{suffix}");
+        let key_3 = format!("diag-k3-{suffix}");
+
+        for (pid, pname) in [
+            (&provider_1, format!("Provider One {suffix}")),
+            (&provider_2, format!("Provider Two {suffix}")),
+        ] {
+            sqlx::query(
+                "INSERT INTO providers (id, name, provider_type) VALUES ($1, $2, 'openai')",
+            )
+            .bind(pid)
+            .bind(&pname)
+            .execute(repository.pool())
+            .await
+            .expect("provider fixture should insert");
+        }
+        let initial_snapshot = json!({"scheduling": {"cooldown_until": 9999999}});
+        for (kid, kname, pid) in [
+            (&key_1, format!("Key One {suffix}"), &provider_1),
+            (&key_2, format!("Key Two {suffix}"), &provider_1),
+            (&key_3, format!("Key Three {suffix}"), &provider_2),
+        ] {
+            sqlx::query(
+                r#"
+INSERT INTO provider_api_keys (
+  id, name, provider_id, total_tokens, total_cost_usd, is_active, status_snapshot
+)
+VALUES ($1, $2, $3, 0, 0, true, $4::json)
+"#,
+            )
+            .bind(kid)
+            .bind(&kname)
+            .bind(pid)
+            .bind(&initial_snapshot)
+            .execute(repository.pool())
+            .await
+            .expect("key fixture should insert");
+        }
+
+        let shared_ts = 1_750_000_000_000_u64;
+        let diag_1 = ProviderKeyDiagnostic {
+            observed_at_ms: shared_ts,
+            kind: ProviderKeyDiagnosticKind::SchedulingSkip,
+            reason_code: "pool_cooldown".to_string(),
+            http_status: None,
+            upstream_code: None,
+            request_id: Some("req-pg-1".to_string()),
+            model: Some("gpt-5".to_string()),
+            endpoint_id: Some("ep-1".to_string()),
+            api_format: Some("openai".to_string()),
+        };
+        let diag_2 = ProviderKeyDiagnostic {
+            observed_at_ms: shared_ts,
+            kind: ProviderKeyDiagnosticKind::UpstreamError,
+            reason_code: "upstream_auth_error".to_string(),
+            http_status: Some(401),
+            upstream_code: Some("invalid_api_key".to_string()),
+            request_id: Some("req-pg-2".to_string()),
+            model: Some("gpt-5".to_string()),
+            endpoint_id: Some("ep-1".to_string()),
+            api_format: Some("openai".to_string()),
+        };
+        let diag_3 = ProviderKeyDiagnostic {
+            observed_at_ms: shared_ts,
+            kind: ProviderKeyDiagnosticKind::ExecutionError,
+            reason_code: "admission_timeout".to_string(),
+            http_status: None,
+            upstream_code: None,
+            request_id: Some("req-pg-3".to_string()),
+            model: Some("claude-sonnet-4".to_string()),
+            endpoint_id: Some("ep-2".to_string()),
+            api_format: Some("anthropic".to_string()),
+        };
+
+        let upserted = repository
+            .upsert_key_diagnostics(&[
+                ProviderKeyDiagnosticRecord {
+                    key_id: key_3.clone(),
+                    diagnostic: diag_3.clone(),
+                },
+                ProviderKeyDiagnosticRecord {
+                    key_id: key_1.clone(),
+                    diagnostic: diag_1.clone(),
+                },
+                ProviderKeyDiagnosticRecord {
+                    key_id: key_2.clone(),
+                    diagnostic: diag_2.clone(),
+                },
+            ])
+            .await
+            .expect("upsert should succeed");
+        assert_eq!(upserted, 3);
+
+        // Verify stable pagination when all timestamps are identical (ordered by key_id ASC).
+        let page1 = repository
+            .list_key_diagnostics_page(&ProviderKeyDiagnosticsQuery {
+                view: ProviderKeyDiagnosticsView::Issues,
+                search: Some(suffix.clone()),
+                offset: 0,
+                limit: 2,
+                ..Default::default()
+            })
+            .await
+            .expect("page 1 should load");
+        let page2 = repository
+            .list_key_diagnostics_page(&ProviderKeyDiagnosticsQuery {
+                view: ProviderKeyDiagnosticsView::Issues,
+                search: Some(suffix.clone()),
+                offset: 2,
+                limit: 2,
+                ..Default::default()
+            })
+            .await
+            .expect("page 2 should load");
+        assert_eq!(page1.total, 3);
+        assert_eq!(page2.total, 3);
+        let combined: Vec<String> = page1
+            .items
+            .into_iter()
+            .chain(page2.items)
+            .map(|item| item.key_id)
+            .collect();
+        assert_eq!(combined, vec![key_1.clone(), key_2.clone(), key_3.clone()]);
+
+        // Clear two selected keys; third remains untouched.
+        let cleared = repository
+            .clear_key_diagnostics(&[key_1.clone(), key_2.clone(), key_2.clone()])
+            .await
+            .expect("clear should succeed");
+        assert_eq!(cleared, 2);
+
+        let remaining = repository
+            .list_key_diagnostics_page(&ProviderKeyDiagnosticsQuery {
+                view: ProviderKeyDiagnosticsView::Issues,
+                search: Some(suffix.clone()),
+                offset: 0,
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .expect("remaining issues should load");
+        assert_eq!(remaining.total, 1);
+        assert_eq!(remaining.items[0].key_id, key_3);
+
+        // Clear must not touch config or scheduling snapshot fields.
+        let stored_key_1 = repository
+            .list_keys_by_ids(&[key_1.clone()])
+            .await
+            .expect("key 1 should still load");
+        assert_eq!(stored_key_1.len(), 1);
+        assert!(stored_key_1[0].is_active);
+        assert_eq!(stored_key_1[0].status_snapshot, Some(initial_snapshot));
+
+        // Subsequent error on cleared key appears again.
+        let diag_1_next = ProviderKeyDiagnostic {
+            observed_at_ms: shared_ts + 500,
+            kind: ProviderKeyDiagnosticKind::UpstreamError,
+            reason_code: "upstream_rate_limited".to_string(),
+            http_status: Some(429),
+            upstream_code: Some("rate_limit_exceeded".to_string()),
+            request_id: Some("req-pg-4".to_string()),
+            model: Some("gpt-5-mini".to_string()),
+            endpoint_id: Some("ep-1".to_string()),
+            api_format: Some("openai".to_string()),
+        };
+        let re_upserted = repository
+            .upsert_key_diagnostics(&[ProviderKeyDiagnosticRecord {
+                key_id: key_1.clone(),
+                diagnostic: diag_1_next.clone(),
+            }])
+            .await
+            .expect("re-upsert should succeed");
+        assert_eq!(re_upserted, 1);
+        let reloaded = repository
+            .list_key_diagnostics_page(&ProviderKeyDiagnosticsQuery {
+                view: ProviderKeyDiagnosticsView::Issues,
+                search: Some(suffix.clone()),
+                offset: 0,
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .expect("reloaded issues should load");
+        assert_eq!(reloaded.total, 2);
+        assert_eq!(reloaded.items[0].key_id, key_1);
+        assert_eq!(reloaded.items[0].last_diagnostic, Some(diag_1_next));
+
+        // Cleanup fixtures.
+        for kid in [&key_1, &key_2, &key_3] {
+            sqlx::query("DELETE FROM provider_api_keys WHERE id = $1")
+                .bind(kid)
+                .execute(repository.pool())
+                .await
+                .expect("key fixture should delete");
+        }
+        for pid in [&provider_1, &provider_2] {
+            sqlx::query("DELETE FROM providers WHERE id = $1")
+                .bind(pid)
+                .execute(repository.pool())
+                .await
+                .expect("provider fixture should delete");
         }
     }
 }

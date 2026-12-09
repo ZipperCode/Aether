@@ -94,6 +94,33 @@ pub(super) fn classify_admin_model_provider_family_route(
             false,
         ))
     } else if method == http::Method::GET
+        && matches!(
+            normalized_path,
+            "/api/admin/provider-key-diagnostics" | "/api/admin/provider-key-diagnostics/"
+        )
+    {
+        Some(classified(
+            "admin_proxy",
+            "providers_manage",
+            "list_provider_key_diagnostics",
+            "admin:providers",
+            false,
+        ))
+    } else if method == http::Method::POST
+        && matches!(
+            normalized_path,
+            "/api/admin/provider-key-diagnostics/clear"
+                | "/api/admin/provider-key-diagnostics/clear/"
+        )
+    {
+        Some(classified(
+            "admin_proxy",
+            "providers_manage",
+            "clear_provider_key_diagnostics",
+            "admin:providers",
+            false,
+        ))
+    } else if method == http::Method::GET
         && normalized_path.starts_with("/api/admin/providers/")
         && normalized_path.ends_with("/summary")
     {

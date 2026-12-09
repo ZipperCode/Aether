@@ -771,3 +771,81 @@ export async function getProviderMappingPreview(
     return normalizeProviderMappingPreview(response.data, providerId)
   })
 }
+
+export type ProviderKeyDiagnosticKind = 'upstream_error' | 'execution_error' | 'scheduling_skip'
+export type ProviderKeyDiagnosticsView = 'issues' | 'all'
+
+export interface ProviderKeyDiagnostic {
+  observed_at_ms: number
+  kind: ProviderKeyDiagnosticKind
+  reason_code: string
+  http_status: number | null
+  upstream_code: string | null
+  request_id: string | null
+  model: string | null
+  endpoint_id: string | null
+  api_format: string | null
+}
+
+export interface ProviderKeyDiagnosticItem {
+  provider_id: string
+  provider_name: string
+  key_id: string
+  key_name: string
+  last_diagnostic: ProviderKeyDiagnostic | null
+}
+
+export interface ProviderKeyDiagnosticsQuery {
+  view?: ProviderKeyDiagnosticsView
+  provider_id?: string
+  search?: string
+  model?: string
+  page?: number
+  page_size?: number
+}
+
+export interface ProviderKeyDiagnosticsPageResponse {
+  items: ProviderKeyDiagnosticItem[]
+  total: number
+  page: number
+  page_size: number
+}
+
+export interface ClearProviderKeyDiagnosticsResponse {
+  cleared: number
+  message: string
+}
+
+/**
+ * 分页获取 Provider Key 最近一次结构化诊断快照。
+ */
+export async function getProviderKeyDiagnostics(
+  params: ProviderKeyDiagnosticsQuery = {},
+): Promise<ProviderKeyDiagnosticsPageResponse> {
+  const response = await client.get<ProviderKeyDiagnosticsPageResponse>(
+    '/api/admin/provider-key-diagnostics',
+    { params },
+  )
+  return {
+    items: Array.isArray(response.data?.items) ? response.data.items : [],
+    total: Number(response.data?.total ?? 0),
+    page: Number(response.data?.page ?? params.page ?? 1),
+    page_size: Number(response.data?.page_size ?? params.page_size ?? 50),
+  }
+}
+
+/**
+ * 按 key_ids 清除 Provider Key 的最近诊断快照。
+ */
+export async function clearProviderKeyDiagnostics(
+  keyIds: string[],
+): Promise<ClearProviderKeyDiagnosticsResponse> {
+  const response = await client.post<ClearProviderKeyDiagnosticsResponse>(
+    '/api/admin/provider-key-diagnostics/clear',
+    { key_ids: keyIds },
+  )
+  return {
+    cleared: Number(response.data?.cleared ?? 0),
+    message: response.data?.message ?? '',
+  }
+}
