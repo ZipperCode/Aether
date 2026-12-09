@@ -3355,6 +3355,34 @@ mod tests {
     }
 
     #[test]
+    fn claude_tool_arguments_are_valid_json_in_chat_stream() {
+        let context = report_context("claude:messages", "openai:chat");
+        let mut matrix = StreamingStandardFormatMatrix::default();
+        let mut arguments = [String::new(), String::new(), String::new()];
+        for event in [
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"a","name":"ping","input":{}}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"b","name":"lookup","input":{}}}),
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"x\":"}}),
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"1}"}}),
+            json!({"type":"content_block_stop","index":1}),
+            json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"c","name":"lookup","input":{"x":2}}}),
+            json!({"type":"content_block_stop","index":2}),
+        ] {
+            let bytes = matrix.transform_line(&context, data_line(event)).unwrap();
+            for chunk in json_data_events(&bytes) {
+                if let Some(calls) = chunk["choices"][0]["delta"]["tool_calls"].as_array() {
+                    for call in calls {
+                        let index = call["index"].as_u64().unwrap() as usize;
+                        arguments[index].push_str(call["function"]["arguments"].as_str().unwrap());
+                    }
+                }
+            }
+        }
+        assert_eq!(arguments, ["{}", r#"{"x":1}"#, r#"{"x":2}"#]);
+    }
+
+    #[test]
     fn terminal_observer_preserves_claude_cache_usage() {
         let report_context = report_context("claude:messages", "openai:chat");
         let mut observer = StreamingStandardTerminalObserver::default();

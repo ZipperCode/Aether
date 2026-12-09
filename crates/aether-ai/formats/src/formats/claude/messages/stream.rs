@@ -16,6 +16,7 @@ struct ClaudeProviderToolState {
     call_id: String,
     name: String,
     started_emitted: bool,
+    pending_empty_input: bool,
 }
 
 #[derive(Default)]
@@ -168,6 +169,7 @@ impl ClaudeProviderState {
                             });
                             tool_state.started_emitted = true;
                         }
+                        tool_state.pending_empty_input = false;
                         out.push(CanonicalStreamFrame {
                             id,
                             model,
@@ -346,7 +348,9 @@ impl ClaudeProviderState {
                     tool_state.started_emitted = true;
                 }
                 let arguments = canonicalize_tool_arguments(block.get("input").cloned());
-                if !arguments.is_empty() && arguments != "{}" {
+                // Claude starts with {} even when argument fragments will follow.
+                tool_state.pending_empty_input = arguments == "{}";
+                if !arguments.is_empty() && !tool_state.pending_empty_input {
                     out.push(CanonicalStreamFrame {
                         id,
                         model,
@@ -386,6 +390,24 @@ impl ClaudeProviderState {
                 self.finished = true;
             }
             "content_block_stop" => {
+                if let Some(index) = event_object.get("index").and_then(Value::as_u64) {
+                    let index = index as usize;
+                    if self
+                        .tool_calls
+                        .remove(&index)
+                        .is_some_and(|tool| tool.pending_empty_input)
+                    {
+                        let (id, model) = self.identity(report_context);
+                        out.push(CanonicalStreamFrame {
+                            id,
+                            model,
+                            event: CanonicalStreamEvent::ToolCallArgumentsDelta {
+                                index,
+                                arguments: "{}".to_string(),
+                            },
+                        });
+                    }
+                }
                 // CPA strategy: when a thinking block closes, emit
                 // ReasoningSummaryDone so downstream emitters can insert
                 // paragraph separators between distinct thinking blocks.
