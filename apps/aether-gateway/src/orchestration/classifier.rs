@@ -412,6 +412,18 @@ pub(crate) fn classify_local_quota_exhaustion(
         });
     }
 
+    if input.status_code == 429
+        && policy.provider_type.eq_ignore_ascii_case("antigravity")
+        && parsed
+            .as_ref()
+            .is_some_and(antigravity_g1_credits_exhausted)
+    {
+        return Some(LocalQuotaExhaustionEvidence {
+            confidence: LocalQuotaExhaustionConfidence::Strong,
+            source: LocalQuotaExhaustionSource::ErrorCode,
+        });
+    }
+
     let normalized_codes = parsed
         .as_ref()
         .map(local_error_code_values)
@@ -575,8 +587,25 @@ fn local_error_response_is_context_overflow(response_text: Option<&str>) -> bool
     .any(|marker| fingerprinted.contains(marker))
 }
 
+const G1_CREDITS_EXHAUSTED: &str = "INSUFFICIENT_G1_CREDITS_BALANCE";
+
+fn antigravity_g1_credits_exhausted(body: &Value) -> bool {
+    body.pointer("/error/details")
+        .and_then(Value::as_array)
+        .is_some_and(|details| {
+            details.iter().any(|detail| {
+                detail.get("@type").and_then(Value::as_str)
+                    == Some("type.googleapis.com/google.rpc.ErrorInfo")
+                    && detail.get("reason").and_then(Value::as_str) == Some(G1_CREDITS_EXHAUSTED)
+            })
+        })
+}
+
 pub(crate) fn local_quota_exhaustion_error_code(response_text: Option<&str>) -> Option<String> {
     let value = serde_json::from_str::<Value>(response_text?).ok()?;
+    if antigravity_g1_credits_exhausted(&value) {
+        return Some(G1_CREDITS_EXHAUSTED.to_ascii_lowercase());
+    }
     let codes = local_error_code_values(&value);
     codes
         .iter()

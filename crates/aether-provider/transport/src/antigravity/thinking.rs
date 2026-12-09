@@ -92,6 +92,11 @@ pub fn antigravity_request_thinking_level(
                 .and_then(Value::as_str)
                 .is_some_and(|kind| kind.eq_ignore_ascii_case("adaptive")) =>
         {
+            if let Some(effort) =
+                aether_ai_formats::formats::claude::messages::request::latest_system_effort(body)
+            {
+                return AntigravityThinkingLevel::parse(effort);
+            }
             match body.pointer("/output_config/effort") {
                 None | Some(Value::Null) => default_level,
                 Some(effort) => effort.as_str().and_then(AntigravityThinkingLevel::parse),
@@ -426,6 +431,20 @@ mod tests {
         ] {
             assert_eq!(
                 antigravity_request_thinking_level("claude:messages", &body, "claude-sonnet-4-6"),
+                Some(expected)
+            );
+        }
+        let body = json!({"thinking":{"type":"adaptive"},"output_config":{"effort":"low"},"messages":[
+            {"role":"system","output_config":{"effort":"medium"}},
+            {"role":"system","output_config":{"effort":"high"}},
+            {"role":"user","content":"hello","output_config":{"effort":"low"}}
+        ]});
+        for (model, expected) in [
+            ("claude-sonnet-4-6", AntigravityThinkingLevel::High),
+            ("claude-sonnet-4-6-low", AntigravityThinkingLevel::Low),
+        ] {
+            assert_eq!(
+                antigravity_request_thinking_level("claude:messages", &body, model),
                 Some(expected)
             );
         }

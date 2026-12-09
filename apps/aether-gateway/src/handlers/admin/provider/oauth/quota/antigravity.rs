@@ -151,7 +151,7 @@ async fn fetch_antigravity_quota_summary_best_effort(
     project_id: &str,
     identity_headers: BTreeMap<String, String>,
     proxy_override: Option<&ProxySnapshot>,
-) -> Option<serde_json::Value> {
+) -> Result<Option<serde_json::Value>, (String, serde_json::Value)> {
     let mut request_project_id = Some(project_id);
 
     loop {
@@ -186,34 +186,45 @@ async fn fetch_antigravity_quota_summary_best_effort(
             Ok(outcome) => outcome,
             Err(error) => {
                 warn!(error = ?error, "Antigravity grouped quota request failed");
-                return None;
+                return Ok(None);
             }
         };
         let result = match outcome {
             ProviderQuotaExecutionOutcome::Response(result) => result,
             ProviderQuotaExecutionOutcome::Failure(detail) => {
                 warn!(detail = %detail, "Antigravity grouped quota execution failed");
-                return None;
+                return Ok(None);
             }
         };
 
         if result.status_code == 200 {
-            return result
+            return Ok(result
                 .body
                 .as_ref()
                 .and_then(|body| body.json_body.as_ref())
-                .and_then(parse_antigravity_quota_summary_response);
+                .and_then(parse_antigravity_quota_summary_response));
         }
         if result.status_code == 403 && request_project_id.is_some() {
             request_project_id = None;
             continue;
+        }
+        if result.status_code == 403 {
+            let body = result
+                .body
+                .as_ref()
+                .and_then(|body| body.json_body.as_ref());
+            if let Some(reason) = antigravity_oauth_invalid_reason(403, body)
+                .filter(|reason| reason.starts_with("[ACCOUNT_BLOCK]"))
+            {
+                return Err((reason, antigravity_oauth_recovery_metadata(body)));
+            }
         }
 
         warn!(
             status_code = result.status_code,
             "Antigravity grouped quota request returned a non-success status"
         );
-        return None;
+        return Ok(None);
     }
 }
 
@@ -452,6 +463,7 @@ pub(crate) async fn refresh_antigravity_provider_quota_locally(
         let mut status = "error".to_string();
         let mut message = None::<String>;
         let mut quota_metadata = None::<serde_json::Value>;
+        let mut invalid_account = None;
 
         let status_code = result.as_ref().map(|result| result.status_code);
         if status_code == Some(200) {
@@ -466,7 +478,7 @@ pub(crate) async fn refresh_antigravity_provider_quota_locally(
                     if let Some(metadata) = metadata.as_object_mut() {
                         metadata.insert("project_id".to_string(), json!(project_id));
                     }
-                    if let Some(quota_groups) = fetch_antigravity_quota_summary_best_effort(
+                    match fetch_antigravity_quota_summary_best_effort(
                         state,
                         &transport,
                         authorization,
@@ -476,18 +488,26 @@ pub(crate) async fn refresh_antigravity_provider_quota_locally(
                     )
                     .await
                     {
-                        if let Some(metadata) = metadata.as_object_mut() {
-                            metadata.insert("quota_groups".to_string(), quota_groups);
-                            metadata.insert(
-                                "quota_groups_updated_at".to_string(),
-                                json!(now_unix_secs),
-                            );
+                        Ok(groups) => {
+                            if let (Some(groups), Some(metadata)) =
+                                (groups, metadata.as_object_mut())
+                            {
+                                metadata.insert("quota_groups".to_string(), groups);
+                                metadata.insert(
+                                    "quota_groups_updated_at".to_string(),
+                                    json!(now_unix_secs),
+                                );
+                            }
+                            status = "success".to_string();
+                            (oauth_invalid_at_unix_secs, oauth_invalid_reason) =
+                                quota_refresh_success_invalid_state(&key);
+                        }
+                        Err((reason, recovery)) => {
+                            message = Some(format!("retrieveUserQuotaSummary: {reason}"));
+                            invalid_account = Some((reason, Some(recovery)));
                         }
                     }
                     quota_metadata = Some(json!({ "antigravity": metadata }));
-                    status = "success".to_string();
-                    (oauth_invalid_at_unix_secs, oauth_invalid_reason) =
-                        quota_refresh_success_invalid_state(&key);
                 } else {
                     status = "no_metadata".to_string();
                     message = Some("响应中未包含配额信息".to_string());
@@ -508,21 +528,25 @@ pub(crate) async fn refresh_antigravity_provider_quota_locally(
             if let Some(reason) =
                 status_code.and_then(|code| antigravity_oauth_invalid_reason(code, body))
             {
-                // 已有账号封锁优先于短期 Token 失败，避免自动续期抹掉人工验证要求。
-                if !key
-                    .oauth_invalid_reason
-                    .as_deref()
-                    .is_some_and(|value| value.starts_with("[ACCOUNT_BLOCK]"))
-                {
-                    if reason.starts_with("[ACCOUNT_BLOCK]") {
-                        quota_metadata = Some(merge_upstream_metadata(
-                            quota_metadata.as_ref(),
-                            &antigravity_oauth_recovery_metadata(body),
-                        ));
-                    }
-                    oauth_invalid_at_unix_secs = Some(now_unix_secs);
-                    oauth_invalid_reason = Some(reason);
+                let recovery = reason
+                    .starts_with("[ACCOUNT_BLOCK]")
+                    .then(|| antigravity_oauth_recovery_metadata(body));
+                invalid_account = Some((reason, recovery));
+            }
+        }
+        if let Some((reason, recovery)) = invalid_account {
+            // 已有账号封锁优先于短期 Token 失败，避免自动续期抹掉人工验证要求。
+            if !key
+                .oauth_invalid_reason
+                .as_deref()
+                .is_some_and(|value| value.starts_with("[ACCOUNT_BLOCK]"))
+            {
+                if let Some(recovery) = recovery {
+                    quota_metadata =
+                        Some(merge_upstream_metadata(quota_metadata.as_ref(), &recovery));
                 }
+                oauth_invalid_at_unix_secs = Some(now_unix_secs);
+                oauth_invalid_reason = Some(reason);
             }
         }
 

@@ -190,20 +190,25 @@ pub(crate) fn convert_request_for_provider(
             .and_then(Value::as_str)
             .is_some_and(|kind| kind.eq_ignore_ascii_case("adaptive"))
         && body.get("output_config").is_none_or(Value::is_object)
-        && body
+    {
+        if let Some(effort) = crate::formats::claude::messages::request::latest_system_effort(body)
+        {
+            normalized_body["output_config"]["effort"] = Value::from(effort);
+        } else if body
             .pointer("/output_config/effort")
             .is_none_or(Value::is_null)
-        && ctx.mapped_model.as_deref().is_some_and(|model| {
-            let model = model.trim();
-            model
-                .get(.."claude-".len())
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("claude-"))
-                && crate::formats::shared::model_directives::claude_model_uses_adaptive_effort(
-                    model,
-                )
-        })
-    {
-        normalized_body["output_config"]["effort"] = Value::from("medium");
+            && ctx.mapped_model.as_deref().is_some_and(|model| {
+                let model = model.trim();
+                model
+                    .get(.."claude-".len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("claude-"))
+                    && crate::formats::shared::model_directives::claude_model_uses_adaptive_effort(
+                        model,
+                    )
+            })
+        {
+            normalized_body["output_config"]["effort"] = Value::from("medium");
+        }
     }
     validate_openai_responses_target_contract(target_format, &normalized_body)?;
     let mut request = parse_request(source_format, &normalized_body, ctx)?;

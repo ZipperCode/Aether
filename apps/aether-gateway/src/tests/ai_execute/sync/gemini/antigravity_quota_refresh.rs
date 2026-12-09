@@ -73,6 +73,7 @@ struct AccountMockPolicy {
 enum AntigravityUpstreamErrorKind {
     ModelQuota,
     AccountRateLimit,
+    CreditsExhausted,
     BareResourceExhausted,
     AccountVerification,
     AccountTosViolation,
@@ -95,6 +96,7 @@ impl AntigravityUpstreamErrorFixture {
             | AntigravityUpstreamErrorKind::GenericForbidden => 403,
             AntigravityUpstreamErrorKind::ModelQuota
             | AntigravityUpstreamErrorKind::AccountRateLimit
+            | AntigravityUpstreamErrorKind::CreditsExhausted
             | AntigravityUpstreamErrorKind::BareResourceExhausted => 429,
         }
     }
@@ -102,7 +104,11 @@ impl AntigravityUpstreamErrorFixture {
     fn headers(self) -> BTreeMap<String, String> {
         let mut headers =
             BTreeMap::from([("content-type".to_string(), "application/json".to_string())]);
-        if self.kind != AntigravityUpstreamErrorKind::BareResourceExhausted {
+        if !matches!(
+            self.kind,
+            AntigravityUpstreamErrorKind::BareResourceExhausted
+                | AntigravityUpstreamErrorKind::CreditsExhausted
+        ) {
             headers.insert(
                 "retry-after".to_string(),
                 self.retry_after_seconds.to_string(),
@@ -119,6 +125,12 @@ impl AntigravityUpstreamErrorFixture {
             AntigravityUpstreamErrorKind::AccountRateLimit => {
                 antigravity_rate_limit_error_body(model, self.retry_after_seconds)
             }
+            AntigravityUpstreamErrorKind::CreditsExhausted => json!({"error": {
+                "code": 429,
+                "status": "RESOURCE_EXHAUSTED",
+                "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    "reason": "INSUFFICIENT_G1_CREDITS_BALANCE"}]
+            }}),
             AntigravityUpstreamErrorKind::BareResourceExhausted => json!({"error": {
                 "code": 429,
                 "status": "RESOURCE_EXHAUSTED",
@@ -161,6 +173,7 @@ struct QuotaRuntimeMockState {
     account_a: AccountMockPolicy,
     account_b: AccountMockPolicy,
     quota_summaries: BTreeMap<bool, serde_json::Value>,
+    summary_forbidden_by_project_presence: BTreeMap<bool, serde_json::Value>,
     /// 每个账号+上游模型触发的上游失败；状态码按错误类型区分。
     generation_errors: BTreeMap<(bool, String), AntigravityUpstreamErrorFixture>,
     /// 每个账号+上游模型收到的生成计划次数。
@@ -1189,7 +1202,11 @@ fn antigravity_generation_plan_supported(
 ) -> (String, bool) {
     assert_eq!(
         plan.url,
-        "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse"
+        if plan.client_api_format == "claude:messages" && !plan.stream {
+            "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent"
+        } else {
+            "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse"
+        }
     );
     let body_json = plan
         .body
@@ -1314,6 +1331,7 @@ async fn start_antigravity_http_harness_with_fallback(
             models: key_b.models.clone(),
         },
         quota_summaries: BTreeMap::new(),
+        summary_forbidden_by_project_presence: BTreeMap::new(),
         generation_errors: BTreeMap::new(),
         generation_counts: BTreeMap::new(),
         generation_plans: Vec::new(),
@@ -1510,25 +1528,26 @@ async fn start_antigravity_http_harness_with_fallback(
                                 guard.generation_text.clone(),
                             )
                         };
-                        let model_version = plan_model;
-                        let sse_frame = format!(
-                            "data: {{\"response\":{{\"candidates\":[{{\"content\":{{\"parts\":[{{\"text\":\"{text}\"}}],\"role\":\"model\"}},\"finishReason\":\"STOP\",\"index\":0}}],\"modelVersion\":\"{model_version}\",\"usageMetadata\":{{\"promptTokenCount\":2,\"candidatesTokenCount\":3,\"totalTokenCount\":5}}}},\"responseId\":\"{response_id}\"}}\n\n"
-                        );
+                        let wire = json!({"response": {
+                            "candidates":[{"content":{"parts":[{"text":text}],"role":"model"},"finishReason":"STOP","index":0}],
+                            "modelVersion":plan_model,"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":3,"totalTokenCount":5}
+                        },"responseId":response_id});
+                        let (content_type, body) = if plan.url.ends_with(":generateContent") {
+                            ("application/json", aether_contracts::ResponseBody {json_body:Some(wire), body_bytes_b64:None})
+                        } else {
+                            ("text/event-stream", aether_contracts::ResponseBody {json_body:None,
+                                body_bytes_b64:Some(base64::engine::general_purpose::STANDARD.encode(format!("data: {wire}\n\n")))})
+                        };
                         let result = aether_contracts::ExecutionResult {
                             request_id: plan.request_id,
                             candidate_id: plan.candidate_id,
                             status_code: 200,
                             headers: BTreeMap::from([(
                                 "content-type".to_string(),
-                                "text/event-stream".to_string(),
+                                content_type.to_string(),
                             )]),
                             response_observation: None,
-                            body: Some(aether_contracts::ResponseBody {
-                                json_body: None,
-                                body_bytes_b64: Some(
-                                    base64::engine::general_purpose::STANDARD.encode(sse_frame),
-                                ),
-                            }),
+                            body: Some(body),
                             telemetry: None,
                             error: None,
                         };
@@ -1624,11 +1643,18 @@ async fn start_antigravity_http_harness_with_fallback(
                             .expect("mock state should lock")
                             .reset_rfc3339
                             .clone();
-                        let summary = mock_state_inner.lock().unwrap().quota_summaries.get(&is_account_a).cloned();
+                        let (status_code, summary) = {
+                            let guard = mock_state_inner.lock().unwrap();
+                            let has_project = plan.body.json_body.as_ref().and_then(|body| body.get("project")).is_some();
+                            match guard.summary_forbidden_by_project_presence.get(&has_project) {
+                                Some(error) => (403, Some(error.clone())),
+                                None => (200, guard.quota_summaries.get(&is_account_a).cloned()),
+                            }
+                        };
                         let result = aether_contracts::ExecutionResult {
                             request_id: plan.request_id,
                             candidate_id: plan.candidate_id,
-                            status_code: 200,
+                            status_code,
                             headers: BTreeMap::new(),
                             response_observation: None,
                             body: Some(aether_contracts::ResponseBody {
@@ -3838,6 +3864,46 @@ fn gateway_antigravity_generic_rate_limit_remains_account_scoped() {
     );
 }
 
+#[test]
+fn gateway_antigravity_g1_credit_exhaustion_rotates_to_healthy_account() {
+    run_gemini_cli_sync_test(
+        "gateway_antigravity_g1_credit_exhaustion_rotates_to_healthy_account",
+        || async {
+            let harness = start_antigravity_http_harness(antigravity_runtime_quota_http_config(
+                "credits", true,
+            ))
+            .await;
+            harness.materialize_pool_scores().await;
+            harness.set_generation_rate_limit_error(
+                true,
+                ANTIGRAVITY_RUNTIME_PRIMARY_MODEL,
+                0,
+                AntigravityUpstreamErrorKind::CreditsExhausted,
+            );
+            assert_gemini_model_completion(
+                harness
+                    .send_generate_model_with_thinking_level(
+                        ANTIGRAVITY_RUNTIME_PRIMARY_GLOBAL_MODEL,
+                        "high",
+                        "credit-failover",
+                    )
+                    .await,
+                "credits",
+                "credit-failover",
+                ANTIGRAVITY_RUNTIME_PRIMARY_MODEL,
+            )
+            .await;
+            assert_eq!(
+                harness.model_generation_counts(
+                    ANTIGRAVITY_RUNTIME_PRIMARY_MODEL,
+                    ANTIGRAVITY_RUNTIME_SECONDARY_MODEL,
+                ),
+                (1, 0, 1, 0)
+            );
+        },
+    );
+}
+
 // 没有 Retry-After、RATE_LIMIT_EXCEEDED 或额度证据的裸 429 RESOURCE_EXHAUSTED 按单次风险响应停止候选切换，
 // 直接透传上游 429，且不能标为持久封禁或模型额度耗尽。
 #[test]
@@ -4852,6 +4918,71 @@ fn gateway_antigravity_positive_refresh_releases_runtime_quota_hold() {
                 (1, 0),
             )
             .await;
+        },
+    );
+}
+
+#[test]
+fn gateway_antigravity_quota_summary_403_respects_final_account_evidence() {
+    run_gemini_cli_sync_test(
+        "gateway_antigravity_quota_summary_403_respects_final_account_evidence",
+        || async {
+            let harness = start_antigravity_http_harness(antigravity_runtime_quota_http_config(
+                "summary-403",
+                true,
+            ))
+            .await;
+            let mut challenge = antigravity_account_verification_body();
+            challenge["error"]["code"] = json!(403);
+            challenge["error"]["status"] = json!("PERMISSION_DENIED");
+            let location = json!({"error":{"code":403,"status":"PERMISSION_DENIED","message":"User location is not supported"}});
+            let refresh =
+                || harness.send_refresh_quota(Some(json!({"key_ids":[harness.key_a_id]})));
+            harness
+                .mock_state
+                .lock()
+                .unwrap()
+                .summary_forbidden_by_project_presence
+                .insert(true, challenge.clone());
+            let recovered = refresh().await;
+            assert_eq!(recovered["success"], 1);
+            assert!(recovered
+                .pointer("/results/0/metadata/quota_groups")
+                .is_some());
+            harness
+                .mock_state
+                .lock()
+                .unwrap()
+                .summary_forbidden_by_project_presence
+                .insert(false, location);
+            assert_eq!(refresh().await["success"], 1);
+            assert!(harness
+                .read_catalog_key(&harness.key_a_id)
+                .await
+                .oauth_invalid_reason
+                .is_none());
+            harness
+                .mock_state
+                .lock()
+                .unwrap()
+                .summary_forbidden_by_project_presence
+                .insert(false, challenge);
+            let blocked = refresh().await;
+            assert_eq!(blocked["failed"], 1);
+            assert_eq!(blocked["results"][0]["status"], "error");
+            let key = harness.read_catalog_key(&harness.key_a_id).await;
+            assert!(key
+                .oauth_invalid_reason
+                .unwrap()
+                .contains("VALIDATION_REQUIRED"));
+            let metadata = key.upstream_metadata.unwrap();
+            assert_eq!(
+                metadata["antigravity"]["validation_url"],
+                ANTIGRAVITY_VALIDATION_URL
+            );
+            assert!(metadata["antigravity"]["quota_by_model"]
+                .get(ANTIGRAVITY_RUNTIME_PRIMARY_MODEL)
+                .is_some());
         },
     );
 }

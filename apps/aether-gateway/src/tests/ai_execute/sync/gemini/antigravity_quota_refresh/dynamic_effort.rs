@@ -754,6 +754,49 @@ async fn run_native_alias_variants_mode(pool_enabled: bool) {
 }
 
 #[test]
+fn gateway_antigravity_claude_system_effort_selects_serving_account_and_budget() {
+    run_gemini_cli_sync_test(
+        "gateway_antigravity_claude_system_effort_selects_serving_account_and_budget",
+        || async {
+            let base = "claude-sonnet-4-6";
+            let low = "claude-sonnet-4-6-low";
+            let high = "claude-sonnet-4-6-high";
+            let mut config = dynamic_effort_http_config(
+                "claude-control",
+                "pool",
+                true,
+                true,
+                effort_models(&[(low, 0.9)]),
+                effort_models(&[(high, 0.9)]),
+            );
+            config.global_model_name = base.into();
+            config.provider_model_name = base.into();
+            config.secondary_global_model_name = Some(low.into());
+            config.secondary_provider_model_name = Some(low.into());
+            let harness = start_antigravity_http_harness(config).await;
+            let response = harness.client.post(format!("{}/v1/messages", harness.gateway_url))
+            .header("x-api-key", &harness.client_api_key)
+            .header("anthropic-version", "2023-06-01")
+            .json(&json!({"model":base, "max_tokens":8192,"temperature":0.2,
+                "thinking":{"type":"adaptive"}, "output_config":{"effort":"low"},
+                "messages":[{"role":"user","content":"hello"},{"role":"system","output_config":{"effort":"high"}}]}))
+            .send().await.unwrap();
+            let status = response.status();
+            let body = response.json::<Value>().await.unwrap();
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let plans = harness.captured_generation_plans();
+            assert_eq!(plans.len(), 1);
+            assert_eq!(plans[0]["model"], high);
+            assert_eq!(
+                plans[0].pointer("/request/generationConfig/thinkingConfig/thinkingBudget"),
+                Some(&json!(4096))
+            );
+            assert_eq!(harness.counts().gen_b, 1);
+        },
+    );
+}
+
+#[test]
 fn gateway_antigravity_dynamic_effort_claude_account_variants() {
     run_gemini_cli_sync_test(
         "gateway_antigravity_dynamic_effort_claude_account_variants",

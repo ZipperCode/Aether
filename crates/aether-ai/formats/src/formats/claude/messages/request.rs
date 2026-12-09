@@ -30,6 +30,21 @@ use crate::{
     },
 };
 
+/// A Claude control turn may change adaptive effort without any message content.
+pub fn latest_system_effort(body: &Value) -> Option<&str> {
+    body.get("messages")?
+        .as_array()?
+        .iter()
+        .rev()
+        .find_map(|message| {
+            if message.get("role")?.as_str()? != "system" {
+                return None;
+            }
+            let effort = message.pointer("/output_config/effort")?.as_str()?;
+            crate::ReasoningEffort::parse(effort).map(|_| effort)
+        })
+}
+
 pub fn from(body: &Value, _ctx: &FormatContext) -> Option<CanonicalRequest> {
     from_raw(body)
 }

@@ -2951,6 +2951,19 @@ mod tests {
                 ["thinkingConfig"]["thinkingBudget"],
             4096
         );
+
+        body["messages"].as_array_mut().unwrap().push(json!({
+            "role":"system", "output_config":{"effort":"high"}
+        }));
+        for top_level in [json!("low"), Value::Null] {
+            body["output_config"]["effort"] = top_level;
+            let result = convert(&body, "antigravity", "claude-sonnet-4-6").unwrap();
+            assert_eq!(
+                result["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+                4096
+            );
+            assert_eq!(result["generationConfig"]["responseJsonSchema"], schema);
+        }
     }
 
     #[test]
