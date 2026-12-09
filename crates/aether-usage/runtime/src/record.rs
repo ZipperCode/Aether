@@ -88,9 +88,6 @@ pub fn build_upsert_usage_record_from_event(
     // 响应模型必须在 body 被裁剪前从客户端请求体和上游响应体共同派生；缺少权威 body 时保留已派生事实。
     data.request_metadata = attach_provider_response_model_metadata(
         data.request_metadata,
-        data.request_body.as_ref(),
-        data.request_body_state,
-        data.api_format.as_deref(),
         data.response_body.as_ref(),
         data.response_body_state,
         data.response_headers.as_ref(),

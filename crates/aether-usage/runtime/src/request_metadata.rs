@@ -1,8 +1,8 @@
 use aether_contracts::ExecutionPlan;
 use aether_data_contracts::repository::usage::{
     extract_provider_actual_service_tier_from_response,
-    extract_provider_model_from_response_headers, extract_provider_reasoning_effort_from_body,
-    extract_provider_response_model_from_bodies, extract_provider_service_tier_from_body,
+    extract_provider_model_from_response_capture, extract_provider_model_from_response_headers,
+    extract_provider_reasoning_effort_from_body, extract_provider_service_tier_from_body,
     normalize_provider_response_model, normalize_provider_service_tier,
     resolve_provider_cache_ttl_minutes,
     sanitize_usage_request_metadata as project_usage_request_metadata,
@@ -280,18 +280,12 @@ pub(crate) fn attach_provider_response_model_value_metadata(
 
 pub(crate) fn attach_provider_response_model_metadata(
     metadata: Option<Value>,
-    request_body: Option<&Value>,
-    request_body_state: Option<UsageBodyCaptureState>,
-    request_api_format: Option<&str>,
     response_body: Option<&Value>,
     response_body_state: Option<UsageBodyCaptureState>,
     response_headers: Option<&Value>,
     provider_api_format: Option<&str>,
 ) -> Option<Value> {
-    let body_response_model = extract_provider_response_model_from_bodies(
-        request_body,
-        request_body_state,
-        request_api_format,
+    let body_response_model = extract_provider_model_from_response_capture(
         response_body,
         response_body_state,
         provider_api_format,
@@ -329,9 +323,6 @@ pub(crate) fn attach_provider_response_model_metadata(
 /// （流式场景后续由 terminal_summary 覆盖）。
 pub(crate) fn refresh_provider_response_model_metadata(
     metadata: Option<Value>,
-    request_body: Option<&Value>,
-    request_body_state: Option<UsageBodyCaptureState>,
-    request_api_format: Option<&str>,
     response_body: Option<&Value>,
     response_body_state: Option<UsageBodyCaptureState>,
     response_headers: Option<&Value>,
@@ -343,10 +334,7 @@ pub(crate) fn refresh_provider_response_model_metadata(
     };
     object.remove(PROVIDER_RESPONSE_MODEL_METADATA_KEY);
 
-    let response_model = extract_provider_response_model_from_bodies(
-        request_body,
-        request_body_state,
-        request_api_format,
+    let response_model = extract_provider_model_from_response_capture(
         response_body,
         response_body_state,
         provider_api_format,
@@ -1013,9 +1001,6 @@ mod tests {
     fn response_model_metadata_is_independent_from_mapping_and_clears_stale_values() {
         let metadata = attach_provider_response_model_metadata(
             Some(json!({"provider_response_model": "old-model", "trace_id": "trace-1"})),
-            Some(&json!({"model": "gpt-5"})),
-            Some(UsageBodyCaptureState::Inline),
-            Some("openai:chat"),
             Some(&json!({"model": "gpt-5.1"})),
             Some(UsageBodyCaptureState::Inline),
             None,
@@ -1030,9 +1015,6 @@ mod tests {
             Some(json!({"provider_response_model": "gpt-5.1"})),
             Some(&json!({"model": "gpt-5"})),
             Some(UsageBodyCaptureState::Inline),
-            Some("openai:chat"),
-            Some(&json!({"model": "gpt-5"})),
-            Some(UsageBodyCaptureState::Inline),
             None,
             Some("openai:chat"),
         )
@@ -1042,9 +1024,6 @@ mod tests {
         // Disabled request body does not block extracting from an authoritative response body.
         let metadata = refresh_provider_response_model_metadata(
             Some(json!({"provider_response_model": "gpt-5.1"})),
-            None,
-            Some(UsageBodyCaptureState::Disabled),
-            Some("openai:chat"),
             Some(&json!({"model": "gpt-5.2"})),
             Some(UsageBodyCaptureState::Inline),
             None,
@@ -1056,9 +1035,6 @@ mod tests {
         // Truncated/disabled response body clears stale candidate values until terminal summary attaches.
         let metadata = refresh_provider_response_model_metadata(
             Some(json!({"provider_response_model": "gpt-5.1"})),
-            Some(&json!({"model": "gpt-5"})),
-            Some(UsageBodyCaptureState::Inline),
-            Some("openai:chat"),
             None,
             Some(UsageBodyCaptureState::Truncated),
             None,
@@ -1069,9 +1045,6 @@ mod tests {
         // Codex response headers serve as fallback when body omits model, without overriding body/summary.
         let metadata = refresh_provider_response_model_metadata(
             Some(json!({"provider_response_model": "old-model"})),
-            Some(&json!({"model": "gpt-6.1-sol"})),
-            Some(UsageBodyCaptureState::Inline),
-            Some("openai:responses"),
             Some(&json!({"id": "resp_1"})),
             Some(UsageBodyCaptureState::Inline),
             Some(&json!({"x-codex-safety-buffering-faster-model": "gpt-6-luna"})),
@@ -1083,9 +1056,6 @@ mod tests {
         // Existing terminal-summary model must not be overwritten by weaker header fallback.
         let metadata = attach_provider_response_model_metadata(
             Some(json!({"provider_response_model": "gpt-6-luna"})),
-            None,
-            Some(UsageBodyCaptureState::Disabled),
-            Some("openai:responses"),
             None,
             Some(UsageBodyCaptureState::Truncated),
             Some(&json!({"openai-model": "gpt-6.1-sol"})),

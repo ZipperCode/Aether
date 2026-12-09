@@ -5288,9 +5288,6 @@ fn preserve_provider_response_facts(event: &mut UsageEvent) {
         attach_provider_response_body_metadata(metadata, event.data.response_body.as_ref());
     event.data.request_metadata = attach_provider_response_model_metadata(
         metadata,
-        event.data.request_body.as_ref(),
-        event.data.request_body_state,
-        event.data.api_format.as_deref(),
         event.data.response_body.as_ref(),
         event.data.response_body_state,
         event.data.response_headers.as_ref(),

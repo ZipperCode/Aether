@@ -240,9 +240,6 @@ impl WireOverrides {
         metadata = attach_provider_response_body_metadata(metadata, data.response_body.as_ref());
         metadata = attach_provider_response_model_metadata(
             metadata,
-            request_body,
-            data.request_body_state,
-            data.api_format.as_deref(),
             data.response_body.as_ref(),
             data.response_body_state,
             data.response_headers.as_ref(),

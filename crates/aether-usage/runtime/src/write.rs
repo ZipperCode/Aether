@@ -732,9 +732,6 @@ fn build_terminal_usage_event_from_seed_impl(
     );
     let request_metadata = attach_provider_response_model_metadata(
         request_metadata,
-        request_body.as_ref(),
-        body_states.request_body_state,
-        Some(client_contract.as_str()),
         provider_response.as_ref(),
         body_states.response_body_state,
         provider_response_headers.as_ref(),
@@ -1093,9 +1090,6 @@ pub fn build_sync_terminal_usage_seed(
     );
     let request_metadata = refresh_provider_response_model_metadata(
         request_metadata,
-        context_seed.request_body.as_ref(),
-        context_seed.body_states.request_body_state,
-        Some(context_seed.client_contract.as_str()),
         provider_response_full.as_ref(),
         provider_response_body_state,
         provider_response_headers.as_ref(),
@@ -1283,9 +1277,6 @@ pub fn build_stream_terminal_usage_seed(
     );
     let request_metadata = refresh_provider_response_model_metadata(
         request_metadata,
-        context_seed.request_body.as_ref(),
-        context_seed.body_states.request_body_state,
-        Some(context_seed.client_contract.as_str()),
         provider_response_full.as_ref(),
         provider_response_body_state,
         provider_response_headers.as_ref(),

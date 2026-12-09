@@ -374,10 +374,7 @@ pub fn extract_provider_model_from_response_body(
 }
 
 /// 仅当响应体为完整权威捕获时从响应体提取上游返回的真实模型，不依赖客户端请求体结构或同名过滤。
-pub fn extract_provider_response_model_from_bodies(
-    _request_body: Option<&Value>,
-    _request_body_state: Option<UsageBodyCaptureState>,
-    _request_api_format: Option<&str>,
+pub fn extract_provider_model_from_response_capture(
     response_body: Option<&Value>,
     response_body_state: Option<UsageBodyCaptureState>,
     provider_api_format: Option<&str>,
@@ -3158,8 +3155,8 @@ fn parse_timestamp(value: i64, field_name: &str) -> Result<u64, crate::DataLayer
 mod tests {
     use super::{
         canonical_usage_body_ref_for, extract_provider_actual_service_tier_from_response,
-        extract_provider_model_from_response_body, extract_provider_model_from_response_headers,
-        extract_provider_response_model_from_bodies, extract_provider_service_tier_from_body,
+        extract_provider_model_from_response_body, extract_provider_model_from_response_capture,
+        extract_provider_model_from_response_headers, extract_provider_service_tier_from_body,
         normalize_provider_reasoning_effort, normalize_provider_response_model,
         normalize_provider_service_tier, resolve_provider_cache_ttl_minutes, usage_body_ref,
         StoredRequestUsageAudit, UpsertUsageRecord, UsageBodyCaptureState, UsageBodyCaptureStorage,
@@ -3188,13 +3185,9 @@ mod tests {
 
     #[test]
     fn response_model_requires_authoritative_response_and_preserves_same_model() {
-        let request = json!({"model": " gpt-5 "});
         let response = json!({"model": " gpt-5.1 "});
         assert_eq!(
-            extract_provider_response_model_from_bodies(
-                Some(&request),
-                Some(UsageBodyCaptureState::Inline),
-                Some("openai:chat"),
+            extract_provider_model_from_response_capture(
                 Some(&response),
                 Some(UsageBodyCaptureState::Inline),
                 Some("openai:chat"),
@@ -3203,10 +3196,7 @@ mod tests {
         );
         // Same model as request is preserved so mapped requests that echo the original model are visible.
         assert_eq!(
-            extract_provider_response_model_from_bodies(
-                Some(&request),
-                Some(UsageBodyCaptureState::Inline),
-                Some("openai:responses"),
+            extract_provider_model_from_response_capture(
                 Some(&json!({"model": "gpt-5"})),
                 Some(UsageBodyCaptureState::Inline),
                 Some("openai:responses"),
@@ -3215,10 +3205,7 @@ mod tests {
         );
         // Missing/truncated request body (or URL-routed Gemini requests without body.model) still extract response model.
         assert_eq!(
-            extract_provider_response_model_from_bodies(
-                None,
-                Some(UsageBodyCaptureState::Truncated),
-                Some("gemini:generate_content"),
+            extract_provider_model_from_response_capture(
                 Some(&json!({"modelVersion": "gemini-2.5-pro-001"})),
                 Some(UsageBodyCaptureState::Inline),
                 Some("gemini:generate_content"),
@@ -3227,10 +3214,7 @@ mod tests {
         );
         // Truncated response body itself is not authoritative.
         assert_eq!(
-            extract_provider_response_model_from_bodies(
-                Some(&request),
-                Some(UsageBodyCaptureState::Inline),
-                Some("openai:chat"),
+            extract_provider_model_from_response_capture(
                 Some(&response),
                 Some(UsageBodyCaptureState::Truncated),
                 Some("openai:chat"),
@@ -3248,10 +3232,7 @@ mod tests {
         assert_eq!(normalize_provider_response_model("  "), None);
         assert_eq!(normalize_provider_response_model(&"x".repeat(257)), None);
         assert_eq!(
-            extract_provider_response_model_from_bodies(
-                Some(&json!({"model": "gpt-5"})),
-                None,
-                Some("openai:chat"),
+            extract_provider_model_from_response_capture(
                 Some(&json!({"model": 42})),
                 None,
                 Some("openai:chat"),
@@ -3262,7 +3243,6 @@ mod tests {
 
     #[test]
     fn response_model_uses_provider_format_specific_nested_paths() {
-        let request = json!({"model": "gemini-2.5-flash"});
         let response = json!({
             "response": {
                 "modelVersion": "gemini-2.5-flash-001",
@@ -3270,10 +3250,7 @@ mod tests {
             }
         });
         assert_eq!(
-            extract_provider_response_model_from_bodies(
-                Some(&request),
-                Some(UsageBodyCaptureState::Inline),
-                Some("gemini:generate_content"),
+            extract_provider_model_from_response_capture(
                 Some(&response),
                 Some(UsageBodyCaptureState::Inline),
                 Some("gemini:generate_content"),
@@ -3288,10 +3265,7 @@ mod tests {
             ]
         });
         assert_eq!(
-            extract_provider_response_model_from_bodies(
-                Some(&request),
-                Some(UsageBodyCaptureState::Inline),
-                Some("gemini:generate_content"),
+            extract_provider_model_from_response_capture(
                 Some(&wrapped_chunks),
                 Some(UsageBodyCaptureState::Inline),
                 Some("gemini:generate_content"),
@@ -3307,10 +3281,7 @@ mod tests {
             ]
         });
         assert_eq!(
-            extract_provider_response_model_from_bodies(
-                None,
-                Some(UsageBodyCaptureState::Disabled),
-                Some("claude:messages"),
+            extract_provider_model_from_response_capture(
                 Some(&claude_stream_chunks),
                 Some(UsageBodyCaptureState::Inline),
                 Some("claude:messages"),
@@ -3323,10 +3294,7 @@ mod tests {
             "candidates": [{"content": {"role": "model"}}]
         });
         assert_eq!(
-            extract_provider_response_model_from_bodies(
-                Some(&request),
-                Some(UsageBodyCaptureState::Inline),
-                Some("gemini:generate_content"),
+            extract_provider_model_from_response_capture(
                 Some(&ambiguous),
                 Some(UsageBodyCaptureState::Inline),
                 Some("gemini:generate_content"),
