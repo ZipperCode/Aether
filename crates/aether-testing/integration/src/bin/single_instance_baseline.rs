@@ -242,6 +242,7 @@ fn chat_probe_config(
 
 fn execution_plan(url: String, stream: bool) -> ExecutionPlan {
     ExecutionPlan {
+        additional_headers: Vec::new(),
         request_id: if stream {
             "baseline-stream-request".to_string()
         } else {

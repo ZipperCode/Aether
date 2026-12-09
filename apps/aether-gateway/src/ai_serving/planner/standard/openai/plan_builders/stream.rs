@@ -398,6 +398,7 @@ mod tests {
 
     fn sample_responses_payload() -> AiExecutionDecision {
         AiExecutionDecision {
+            additional_headers: Vec::new(),
             action: "stream".to_string(),
             decision_kind: Some("openai_responses_stream".to_string()),
             execution_strategy: None,
@@ -637,6 +638,7 @@ mod tests {
             .into_parts()
             .0;
         let payload = AiExecutionDecision {
+            additional_headers: Vec::new(),
             action: "stream".to_string(),
             decision_kind: Some("openai_chat_stream".to_string()),
             execution_strategy: None,
@@ -706,6 +708,7 @@ mod tests {
     fn build_openai_chat_stream_plan_preserves_force_non_stream_upstream_mode() {
         fn force_non_stream_payload(provider_request_body: Option<Value>) -> AiExecutionDecision {
             AiExecutionDecision {
+                additional_headers: Vec::new(),
                 action: "stream".to_string(),
                 decision_kind: Some("openai_chat_stream".to_string()),
                 execution_strategy: None,
@@ -814,6 +817,7 @@ mod tests {
             .into_parts()
             .0;
         let payload = AiExecutionDecision {
+            additional_headers: Vec::new(),
             action: "stream".to_string(),
             decision_kind: Some("openai_chat_stream".to_string()),
             execution_strategy: None,

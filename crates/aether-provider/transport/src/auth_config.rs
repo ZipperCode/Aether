@@ -91,6 +91,14 @@ pub fn apply_local_auth_config_header_overrides(
     headers: &mut BTreeMap<String, String>,
     raw_auth_config: Option<&str>,
 ) {
+    apply_local_auth_config_header_overrides_with_observer(headers, raw_auth_config, |_| {});
+}
+
+pub(crate) fn apply_local_auth_config_header_overrides_with_observer(
+    headers: &mut BTreeMap<String, String>,
+    raw_auth_config: Option<&str>,
+    mut changed: impl FnMut(&str),
+) {
     let Some(raw_auth_config) = raw_auth_config
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -119,6 +127,7 @@ pub fn apply_local_auth_config_header_overrides(
         {
             continue;
         }
+        changed(&key);
         headers.insert(key, value);
     }
 }

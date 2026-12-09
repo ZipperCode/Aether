@@ -84,6 +84,7 @@ impl LocalQuotaExhaustionConfidence {
 pub(crate) enum LocalQuotaExhaustionSource {
     HttpPaymentRequired,
     ErrorCode,
+    CodexSubscriptionSharing,
     ConfiguredPattern,
     MessageFallback,
 }
@@ -93,6 +94,7 @@ impl LocalQuotaExhaustionSource {
         match self {
             Self::HttpPaymentRequired => "http_payment_required",
             Self::ErrorCode => "error_code",
+            Self::CodexSubscriptionSharing => "codex_subscription_sharing",
             Self::ConfiguredPattern => "configured_pattern",
             Self::MessageFallback => "message_fallback",
         }
@@ -103,6 +105,12 @@ impl LocalQuotaExhaustionSource {
 pub(crate) struct LocalQuotaExhaustionEvidence {
     pub(crate) confidence: LocalQuotaExhaustionConfidence,
     pub(crate) source: LocalQuotaExhaustionSource,
+}
+
+impl LocalQuotaExhaustionEvidence {
+    pub(crate) fn is_codex_subscription_sharing(self) -> bool {
+        self.source == LocalQuotaExhaustionSource::CodexSubscriptionSharing
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -385,6 +393,18 @@ pub(crate) fn classify_local_quota_exhaustion(
 
     let response_text = input.response_text;
     let parsed = response_text.and_then(|text| serde_json::from_str::<Value>(text).ok());
+    if input.status_code >= 400
+        && policy.provider_type.eq_ignore_ascii_case("codex")
+        && parsed
+            .as_ref()
+            .and_then(super::codex_subscription_sharing_error)
+            .is_some()
+    {
+        return Some(LocalQuotaExhaustionEvidence {
+            confidence: LocalQuotaExhaustionConfidence::Strong,
+            source: LocalQuotaExhaustionSource::CodexSubscriptionSharing,
+        });
+    }
     if input.status_code == 402 {
         return Some(LocalQuotaExhaustionEvidence {
             confidence: LocalQuotaExhaustionConfidence::Strong,

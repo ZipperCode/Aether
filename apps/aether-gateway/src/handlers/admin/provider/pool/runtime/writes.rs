@@ -93,36 +93,26 @@ pub(crate) fn parse_retry_after_seconds(headers: Option<&BTreeMap<String, String
     Some(seconds.clamp(1, MAX_POOL_COOLDOWN_SECONDS))
 }
 
-fn parse_google_quota_duration_seconds(raw: &serde_json::Value) -> Option<u64> {
-    match raw {
-        serde_json::Value::Number(number) => {
-            let seconds = number.as_f64()?;
-            Some((seconds.max(1.0).floor() as u64).max(1))
-        }
-        serde_json::Value::String(text) => {
-            let trimmed = text.trim().to_ascii_lowercase();
-            if trimmed.is_empty() {
-                return None;
-            }
-            let regex = Regex::new(r"(\d+(?:\.\d+)?)([dhms])").ok()?;
-            let mut total_seconds = 0.0;
-            let mut matched = false;
-            for capture in regex.captures_iter(&trimmed) {
-                let amount = capture.get(1)?.as_str().parse::<f64>().ok()?;
-                let unit = capture.get(2)?.as_str();
-                matched = true;
-                total_seconds += match unit {
-                    "d" => amount * 86_400.0,
-                    "h" => amount * 3_600.0,
-                    "m" => amount * 60.0,
-                    "s" => amount,
-                    _ => 0.0,
-                };
-            }
-            matched.then(|| (total_seconds.max(1.0).floor() as u64).max(1))
-        }
-        _ => None,
+fn parse_google_quota_duration_seconds(text: &str) -> Option<u64> {
+    static COMPONENT: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)(\d+(?:\.\d+)?)(ms|[dhms])").expect("valid quota duration pattern")
+    });
+    let mut seconds = 0.0;
+    let mut matched = false;
+    for capture in COMPONENT.captures_iter(text) {
+        let amount = capture[1].parse::<f64>().ok()?;
+        let unit = &capture[2];
+        seconds += amount
+            * match unit.as_bytes()[0].to_ascii_lowercase() {
+                b'd' => 86_400.0,
+                b'h' => 3_600.0,
+                b'm' if unit.len() == 2 => 0.001,
+                b'm' => 60.0,
+                _ => 1.0,
+            };
+        matched = true;
     }
+    matched.then(|| seconds.ceil().max(1.0) as u64)
 }
 
 pub(crate) fn parse_google_quota_cooldown_seconds_at(
@@ -157,25 +147,40 @@ pub(crate) fn parse_google_quota_cooldown_seconds_at(
                 }
             }
 
-            if let Some(delay) = metadata
-                .get("quotaResetDelay")
-                .and_then(parse_google_quota_duration_seconds)
+            if let Some(delay) =
+                metadata
+                    .get("quotaResetDelay")
+                    .and_then(|raw| match raw.as_str() {
+                        Some(text) => parse_google_quota_duration_seconds(text),
+                        None => raw.as_f64().map(|seconds| seconds.ceil().max(1.0) as u64),
+                    })
             {
                 return Some(delay.max(1));
             }
         }
     }
 
-    let message = error
+    static RESET_HINT: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(
+            r"(?i)\b(?:resets? (?:after|in)|retry in)\s+((?:\d+(?:\.\d+)?(?:ms|[dhms])\s*)+)\b",
+        )
+        .expect("valid quota reset hint pattern")
+    });
+    let localized = error
+        .get("details")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|detail| detail["@type"] == "type.googleapis.com/google.rpc.LocalizedMessage")
+        .filter_map(|detail| detail["message"].as_str());
+    error
         .get("message")
         .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())?;
-    let regex = Regex::new(r"(?i)reset after\s+([^.,;]+)").ok()?;
-    let capture = regex.captures(message)?;
-    parse_google_quota_duration_seconds(&serde_json::Value::String(
-        capture.get(1)?.as_str().to_string(),
-    ))
+        .into_iter()
+        .chain(localized)
+        .flat_map(|message| RESET_HINT.captures_iter(message))
+        .filter_map(|capture| parse_google_quota_duration_seconds(&capture[1]))
+        .max()
 }
 
 fn parse_google_quota_cooldown_seconds(error_body: Option<&str>) -> Option<u64> {

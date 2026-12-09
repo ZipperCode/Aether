@@ -7130,7 +7130,7 @@ fn canonical_tool_result_content_to_claude(
     }
 }
 
-fn is_openai_chat_tool_result(extensions: &BTreeMap<String, Value>) -> bool {
+pub(crate) fn is_openai_chat_tool_result(extensions: &BTreeMap<String, Value>) -> bool {
     extensions
         .get(AETHER_EXTENSION_NAMESPACE)
         .and_then(|value| value.get("source"))

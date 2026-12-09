@@ -258,6 +258,7 @@ fn relay_headers() -> std::collections::BTreeMap<String, String> {
 
 fn relay_envelope() -> Vec<u8> {
     let meta = protocol::RequestMeta {
+        additional_headers: Vec::new(),
         method: "POST".to_string(),
         url: "https://owner-relay.example/v1/chat/completions".to_string(),
         headers: std::collections::HashMap::from([(

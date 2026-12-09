@@ -541,6 +541,7 @@ async fn fetch_admin_external_models_from_source(
             ),
         ]);
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: format!("{request_id}:external-models"),
             candidate_id: None,
             provider_name: Some("external_models_catalog".to_string()),

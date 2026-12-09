@@ -875,6 +875,7 @@ fn request_likely_has_body(
 
 fn sanitize_upstream_headers(
     headers: &std::collections::HashMap<String, String>,
+    additional: &[(String, String)],
 ) -> Vec<(String, String)> {
     let connection_declared = aether_http::connection_declared_header_names(
         headers
@@ -882,7 +883,7 @@ fn sanitize_upstream_headers(
             .filter(|(name, _)| name.eq_ignore_ascii_case(hyper::header::CONNECTION.as_str()))
             .map(|(_, value)| value.as_str()),
     );
-    headers
+    let mut out: Vec<_> = headers
         .iter()
         .filter_map(|(key, value)| {
             let normalized = key.to_ascii_lowercase();
@@ -895,7 +896,20 @@ fn sanitize_upstream_headers(
                 Some((key.clone(), value.clone()))
             }
         })
-        .collect()
+        .collect();
+    if !additional.is_empty() {
+        for name in aether_contracts::CODEX_REPEATABLE_HEADERS {
+            if out.iter().any(|(key, _)| key.eq_ignore_ascii_case(name)) {
+                out.extend(
+                    additional
+                        .iter()
+                        .filter(|(key, value)| key == name && !value.trim().is_empty())
+                        .cloned(),
+                );
+            }
+        }
+    }
+    out
 }
 
 /// Return a single, syntactically valid request length that can safely be
@@ -942,7 +956,11 @@ fn apply_upstream_headers(headers: &mut hyper::HeaderMap, values: &[(String, Str
             hyper::header::HeaderName::from_bytes(key.as_bytes()),
             hyper::header::HeaderValue::from_str(value),
         ) {
-            headers.insert(name, value);
+            if aether_contracts::CODEX_REPEATABLE_HEADERS.contains(&name.as_str()) {
+                headers.append(name, value);
+            } else {
+                headers.insert(name, value);
+            }
         }
     }
 }
@@ -1970,7 +1988,7 @@ async fn handle_stream_inner(
         .map(|timeout| overall_start + timeout);
     let follow_redirects = follow_redirects_enabled(&meta);
     let request_has_body = request_likely_has_body(&current_method, &meta.headers);
-    let mut current_headers = sanitize_upstream_headers(&meta.headers);
+    let mut current_headers = sanitize_upstream_headers(&meta.headers, &meta.additional_headers);
     if request_has_body {
         if let Some(content_length) = validated_request_content_length(&meta.headers) {
             current_headers.push((
@@ -3137,7 +3155,7 @@ mod tests {
             ("X-Visible".to_string(), "ok".to_string()),
         ]);
 
-        let sanitized = sanitize_upstream_headers(&headers);
+        let sanitized = sanitize_upstream_headers(&headers, &[]);
 
         assert!(!sanitized
             .iter()
@@ -3148,6 +3166,35 @@ mod tests {
         assert!(sanitized
             .iter()
             .any(|(name, value)| name.eq_ignore_ascii_case("x-visible") && value == "ok"));
+    }
+
+    #[test]
+    fn cliproxy_compat_tunnel_field_lines_respect_connection_scope() {
+        let [exclude, stream] = aether_contracts::CODEX_REPEATABLE_HEADERS;
+        let mut meta = sample_request_meta();
+        meta.headers = HashMap::from([
+            (exclude.into(), "a,b".into()),
+            (stream.into(), "private".into()),
+            ("connection".into(), stream.into()),
+        ]);
+        meta.additional_headers = vec![
+            (exclude.into(), "second".into()),
+            (stream.into(), "private".into()),
+        ];
+        let bytes = serde_json::to_vec(&meta).unwrap();
+        let decoded: RequestMeta = serde_json::from_slice(&bytes).unwrap();
+        let mut wire = hyper::HeaderMap::new();
+        apply_upstream_headers(
+            &mut wire,
+            &sanitize_upstream_headers(&decoded.headers, &decoded.additional_headers),
+        );
+        assert!(!wire.contains_key(stream));
+        let values: Vec<_> = wire
+            .get_all(exclude)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(values, ["a,b", "second"]);
     }
 
     #[test]
@@ -3931,6 +3978,7 @@ mod tests {
 
     fn sample_request_meta() -> RequestMeta {
         RequestMeta {
+            additional_headers: Vec::new(),
             provider_id: None,
             endpoint_id: None,
             key_id: None,

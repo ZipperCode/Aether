@@ -161,6 +161,9 @@ pub struct AiExecutionDecision {
     pub extra_headers: BTreeMap<String, String>,
     #[serde(default)]
     pub provider_request_headers: BTreeMap<String, String>,
+    /// Additional field lines following the scalar value; never comma-split.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_headers: Vec<(String, String)>,
     #[serde(default)]
     pub provider_request_body: Option<serde_json::Value>,
     #[serde(default)]
@@ -358,6 +361,7 @@ mod tests {
     #[test]
     fn generic_decision_detects_missing_exact_provider_request() {
         let payload = AiExecutionDecision {
+            additional_headers: Vec::new(),
             action: "local".to_string(),
             decision_kind: Some("sync".to_string()),
             execution_strategy: None,

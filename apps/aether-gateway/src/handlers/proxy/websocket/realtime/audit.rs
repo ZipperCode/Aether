@@ -244,6 +244,7 @@ mod tests {
 
     fn sample_plan() -> ExecutionPlan {
         ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "realtime-request".to_string(),
             candidate_id: Some("candidate-realtime".to_string()),
             provider_name: Some("OpenAI".to_string()),

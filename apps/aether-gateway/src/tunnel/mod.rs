@@ -1776,6 +1776,7 @@ fn optional_affinity_header<'a>(
 
 fn build_tunnel_probe_meta(url: &str, timeout_secs: u64) -> tunnel_protocol::RequestMeta {
     tunnel_protocol::RequestMeta {
+        additional_headers: Vec::new(),
         provider_id: None,
         endpoint_id: None,
         key_id: None,

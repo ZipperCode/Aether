@@ -73,8 +73,12 @@ impl UpstreamBindingIdentity {
             .to_string();
 
         let adapter_kind = adapter.kind();
-        let headers = websocket_handshake_headers(&decision.provider_request_headers, "invalid")
-            .map_err(|_| UpstreamBindingIdentityError::InvalidHandshakeHeaders)?;
+        let headers = websocket_handshake_headers(
+            &decision.provider_request_headers,
+            &decision.additional_headers,
+            "invalid",
+        )
+        .map_err(|_| UpstreamBindingIdentityError::InvalidHandshakeHeaders)?;
         let authentication_header_names = authentication_header_names(decision);
         let mut handshake_headers = BTreeMap::new();
         let mut authentication_headers = BTreeMap::new();
@@ -91,7 +95,15 @@ impl UpstreamBindingIdentity {
             if authentication_header_names.contains(name.as_str()) {
                 authentication_headers.insert(name, value.as_bytes().to_vec());
             } else if !is_turn_scoped_handshake_header(adapter_kind, name.as_str()) {
-                handshake_headers.insert(name, value.as_bytes().to_vec());
+                // NUL cannot occur in a HeaderValue. Frame additional values in the
+                // private equality/digest input, retaining single-field fingerprints.
+                handshake_headers
+                    .entry(name)
+                    .and_modify(|bytes: &mut Vec<u8>| {
+                        bytes.push(0);
+                        bytes.extend_from_slice(value.as_bytes());
+                    })
+                    .or_insert_with(|| value.as_bytes().to_vec());
             }
         }
         let credential_fingerprint =
@@ -487,6 +499,7 @@ mod tests {
 
     fn decision() -> AiExecutionDecision {
         AiExecutionDecision {
+            additional_headers: Vec::new(),
             action: "execute".to_string(),
             decision_kind: None,
             execution_strategy: None,

@@ -3234,6 +3234,7 @@ impl AppState {
             );
         }
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: request.request_id.to_string(),
             candidate_id: None,
             provider_name: Some(transport.provider.name.clone()),

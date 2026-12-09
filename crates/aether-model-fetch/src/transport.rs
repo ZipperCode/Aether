@@ -518,6 +518,7 @@ async fn build_execution_plan(
     let transport_profile = resolve_transport_profile(transport);
 
     Ok(ExecutionPlan {
+        additional_headers: Vec::new(),
         request_id: format!(
             "req-model-fetch-{}-{}",
             transport.key.id,

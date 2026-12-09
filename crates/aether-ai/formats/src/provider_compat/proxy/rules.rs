@@ -51,7 +51,15 @@ pub fn apply_local_header_rules(
     body: &Value,
     original_body: Option<&Value>,
 ) -> bool {
-    apply_local_header_rules_inner(headers, rules, protected_keys, body, original_body, None)
+    apply_local_header_rules_inner(
+        headers,
+        rules,
+        protected_keys,
+        body,
+        original_body,
+        None,
+        |_| {},
+    )
 }
 
 pub fn apply_local_header_rules_with_request_headers(
@@ -62,6 +70,26 @@ pub fn apply_local_header_rules_with_request_headers(
     original_body: Option<&Value>,
     request_headers: Option<&http::HeaderMap>,
 ) -> bool {
+    apply_local_header_rules_with_observer(
+        headers,
+        rules,
+        protected_keys,
+        body,
+        original_body,
+        request_headers,
+        |_| {},
+    )
+}
+
+pub fn apply_local_header_rules_with_observer(
+    headers: &mut BTreeMap<String, String>,
+    rules: Option<&Value>,
+    protected_keys: &[&str],
+    body: &Value,
+    original_body: Option<&Value>,
+    request_headers: Option<&http::HeaderMap>,
+    changed: impl FnMut(&str),
+) -> bool {
     apply_local_header_rules_inner(
         headers,
         rules,
@@ -69,6 +97,7 @@ pub fn apply_local_header_rules_with_request_headers(
         body,
         original_body,
         request_headers.map(ConditionHeaders::Request),
+        changed,
     )
 }
 
@@ -79,6 +108,7 @@ fn apply_local_header_rules_inner(
     body: &Value,
     original_body: Option<&Value>,
     request_headers: Option<ConditionHeaders<'_>>,
+    mut changed: impl FnMut(&str),
 ) -> bool {
     let Some(rules) = rules else {
         return true;
@@ -127,6 +157,7 @@ fn apply_local_header_rules_inner(
                     .get("value")
                     .map(header_rule_value_to_string)
                     .unwrap_or_default();
+                changed(&key);
                 headers.insert(key, value);
             }
             Some("drop") => {
@@ -135,6 +166,7 @@ fn apply_local_header_rules_inner(
                 };
                 let key = key.to_ascii_lowercase();
                 if !key.is_empty() && !protected_keys.contains(&key) {
+                    changed(&key);
                     headers.remove(&key);
                 }
             }
@@ -155,6 +187,8 @@ fn apply_local_header_rules_inner(
                     continue;
                 }
                 if let Some(value) = headers.remove(&from) {
+                    changed(&from);
+                    changed(&to);
                     headers.insert(to, value);
                 }
             }

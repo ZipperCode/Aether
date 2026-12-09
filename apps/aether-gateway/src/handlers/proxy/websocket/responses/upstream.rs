@@ -469,6 +469,7 @@ mod tests {
 
     fn sample_decision() -> AiExecutionDecision {
         AiExecutionDecision {
+            additional_headers: Vec::new(),
             action: "local".to_string(),
             decision_kind: None,
             execution_strategy: None,

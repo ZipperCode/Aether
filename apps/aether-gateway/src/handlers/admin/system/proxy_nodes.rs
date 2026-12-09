@@ -1512,6 +1512,7 @@ fn build_tunnel_probe_relay_envelope(
     timeout_secs: u64,
 ) -> Result<Vec<u8>, String> {
     let meta = crate::tunnel::tunnel_protocol::RequestMeta {
+        additional_headers: Vec::new(),
         provider_id: None,
         endpoint_id: None,
         key_id: None,

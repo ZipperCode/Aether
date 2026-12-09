@@ -1217,6 +1217,15 @@ async fn sync_codex_quota_metadata_with_observation(
     observed_reset_generation: Option<u64>,
     observed_credential_generation: Option<&str>,
 ) -> Result<bool, GatewayError> {
+    if parsed
+        .get("subscription_sharing_limit")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        // A resettable sharing limit is not a durable primary or secondary quota snapshot.
+        return install_codex_quota_exhaustion_breaker(state, report_context, &parsed, source)
+            .await;
+    }
     if admin_provider_quota_pure::codex_rate_limit_metadata_exhausted(&parsed) {
         if let Err(error) =
             install_codex_quota_exhaustion_breaker(state, report_context, &parsed, source).await

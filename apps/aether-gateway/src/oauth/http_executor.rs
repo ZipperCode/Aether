@@ -166,6 +166,7 @@ fn oauth_execution_plan(request: OAuthHttpRequest, force_disable_redirects: bool
             .or_insert_with(|| "true".to_string());
     }
     let plan = ExecutionPlan {
+        additional_headers: Vec::new(),
         request_id,
         candidate_id: None,
         provider_name: Some("oauth".to_string()),

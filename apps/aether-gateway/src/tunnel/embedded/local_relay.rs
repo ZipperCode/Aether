@@ -606,6 +606,7 @@ mod tests {
                 );
                 state.hub.register_proxy(Arc::clone(&connection));
                 let meta = protocol::RequestMeta {
+                    additional_headers: Vec::new(),
                     provider_id: None,
                     endpoint_id: None,
                     key_id: None,
@@ -667,6 +668,7 @@ mod tests {
     #[test]
     fn relay_header_timeout_ignores_request_timeout_for_stream_requests() {
         let meta = protocol::RequestMeta {
+            additional_headers: Vec::new(),
             provider_id: None,
             endpoint_id: None,
             key_id: None,
@@ -689,6 +691,7 @@ mod tests {
     #[test]
     fn relay_header_timeout_keeps_the_protocol_maximum_for_non_stream_requests() {
         let meta = protocol::RequestMeta {
+            additional_headers: Vec::new(),
             provider_id: None,
             endpoint_id: None,
             key_id: None,
@@ -775,6 +778,7 @@ mod tests {
         let request = Request::builder()
             .body(Body::from(encode_relay_envelope(
                 &protocol::RequestMeta {
+                    additional_headers: Vec::new(),
                     provider_id: None,
                     endpoint_id: None,
                     key_id: None,
@@ -821,6 +825,7 @@ mod tests {
             )
             .body(Body::from(encode_relay_envelope(
                 &protocol::RequestMeta {
+                    additional_headers: Vec::new(),
                     provider_id: None,
                     endpoint_id: None,
                     key_id: None,
@@ -925,6 +930,7 @@ mod tests {
         ));
 
         let meta = protocol::RequestMeta {
+            additional_headers: Vec::new(),
             provider_id: None,
             endpoint_id: None,
             key_id: None,
@@ -1053,6 +1059,7 @@ mod tests {
         ));
 
         let meta = protocol::RequestMeta {
+            additional_headers: Vec::new(),
             provider_id: None,
             endpoint_id: None,
             key_id: None,

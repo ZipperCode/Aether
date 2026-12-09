@@ -9,10 +9,7 @@ use crate::auth::{
 };
 use crate::claude_code::build_claude_code_passthrough_headers;
 use crate::headers::force_identity_accept_encoding;
-use crate::rules::{
-    apply_local_body_rules, apply_local_body_rules_with_request_headers,
-    apply_local_header_rules_with_request_headers,
-};
+use crate::rules::{apply_local_body_rules, apply_local_body_rules_with_request_headers};
 use crate::snapshot::GatewayProviderTransportSnapshot;
 use crate::url::{build_openai_chat_url, build_openai_responses_url};
 use crate::vertex::uses_vertex_api_key_query_auth;
@@ -74,6 +71,7 @@ impl fmt::Debug for StandardProviderRequestHeadersInput<'_> {
 #[derive(Clone, PartialEq, Eq)]
 pub struct StandardProviderRequestHeaders {
     pub headers: BTreeMap<String, String>,
+    pub additional_headers: Vec<(String, String)>,
     pub auth_header: String,
     pub auth_value: String,
 }
@@ -362,22 +360,61 @@ pub fn build_standard_provider_request_headers(
         )
     };
 
-    crate::apply_local_auth_config_header_overrides(
+    let mut additional_headers = Vec::new();
+    if input.same_format
+        && input
+            .provider_api_format
+            .eq_ignore_ascii_case("openai:responses")
+    {
+        for name in aether_contracts::CODEX_REPEATABLE_HEADERS {
+            // Passthrough already filtered credentials, Connection-declared names and blanks.
+            let Some(scalar) = headers.get_mut(name) else {
+                continue;
+            };
+            if name.eq_ignore_ascii_case(input.auth_header)
+                || input
+                    .extra_headers
+                    .keys()
+                    .any(|key| key.eq_ignore_ascii_case(name))
+            {
+                continue;
+            }
+            let mut values = input
+                .headers
+                .get_all(name)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|v| !v.is_empty());
+            if let (Some(first), Some(second)) = (values.next(), values.next()) {
+                first.clone_into(scalar);
+                additional_headers.extend(
+                    std::iter::once(second)
+                        .chain(values)
+                        .map(|value| (name.to_owned(), value.to_owned())),
+                );
+            }
+        }
+    }
+    let mut overridden = |name: &str| additional_headers.retain(|(key, _)| key != name);
+    crate::auth_config::apply_local_auth_config_header_overrides_with_observer(
         &mut headers,
         input.transport.key.decrypted_auth_config.as_deref(),
+        &mut overridden,
     );
     let protected_headers = if uses_vertex_query_auth {
         &["content-type"][..]
     } else {
         &[input.auth_header, "content-type"][..]
     };
-    if !apply_local_header_rules_with_request_headers(
+    if !crate::rules::apply_local_header_rules_with_observer(
         &mut headers,
         input.header_rules,
         protected_headers,
         input.provider_request_body,
         Some(input.original_request_body),
         Some(input.headers),
+        overridden,
     ) {
         return None;
     }
@@ -408,6 +445,7 @@ pub fn build_standard_provider_request_headers(
 
     Some(StandardProviderRequestHeaders {
         headers,
+        additional_headers,
         auth_header,
         auth_value,
     })
@@ -486,6 +524,60 @@ mod tests {
                 decrypted_auth_config: None,
             },
         }
+    }
+
+    #[test]
+    fn cliproxy_compat_codex_field_lines_follow_header_policy() {
+        let transport = sample_transport("openai:responses");
+        let mut request = HeaderMap::new();
+        let [exclude, stream] = aether_contracts::CODEX_REPEATABLE_HEADERS;
+        for (name, value) in [
+            (exclude, " "),
+            (exclude, "a,b"),
+            (exclude, ""),
+            (exclude, "tail"),
+            (stream, "first"),
+            (stream, "last"),
+        ] {
+            request.append(name, value.parse().unwrap());
+        }
+        let body = json!({});
+        let extra = BTreeMap::new();
+        let resolve = |transport, rules| {
+            build_standard_provider_request_headers(StandardProviderRequestHeadersInput {
+                transport,
+                provider_api_format: "openai:responses",
+                same_format: true,
+                headers: &request,
+                auth_header: "authorization",
+                auth_value: "Bearer provider",
+                extra_headers: &extra,
+                header_rules: rules,
+                provider_request_body: &body,
+                original_request_body: &body,
+                upstream_is_stream: true,
+            })
+            .unwrap()
+        };
+        let resolved = resolve(&transport, None);
+        assert_eq!(resolved.headers[exclude], "a,b");
+        assert_eq!(resolved.headers[stream], "first");
+        assert_eq!(
+            resolved.additional_headers,
+            [
+                (exclude.into(), "tail".into()),
+                (stream.into(), "last".into())
+            ]
+        );
+        // A same-value override must replace, not retain, all client field lines.
+        let rule = json!([{"action":"set","key":"X-Codex-Exclude","value":"a,b"}]);
+        let mut configured = transport.clone();
+        configured.key.decrypted_auth_config =
+            Some(json!({"headers": {"X-Codex-Exclude-Stream-Fields":"operator"}}).to_string());
+        let resolved = resolve(&configured, Some(&rule));
+        assert!(resolved.additional_headers.is_empty());
+        assert_eq!(resolved.headers[exclude], "a,b");
+        assert_eq!(resolved.headers[stream], "operator");
     }
 
     #[test]

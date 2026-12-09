@@ -20,9 +20,10 @@ use crate::{
         gemini_generation_config_extra, gemini_google_search_grounding,
         gemini_response_format_to_canonical, gemini_system_to_canonical_instructions,
         gemini_thinking_to_canonical, gemini_tool_choice_to_canonical, gemini_tools_to_canonical,
-        gemini_value_by_case, is_cross_format_tool_result, CanonicalContentBlock, CanonicalMessage,
-        CanonicalRequest, CanonicalResponseFormat, CanonicalRole, CanonicalToolChoice,
-        CanonicalToolDefinition, OPENAI_RESPONSES_LEGACY_EXTENSION_NAMESPACE,
+        gemini_value_by_case, is_cross_format_tool_result, is_openai_chat_tool_result,
+        CanonicalContentBlock, CanonicalMessage, CanonicalRequest, CanonicalResponseFormat,
+        CanonicalRole, CanonicalToolChoice, CanonicalToolDefinition,
+        OPENAI_RESPONSES_LEGACY_EXTENSION_NAMESPACE,
     },
 };
 
@@ -637,11 +638,20 @@ fn canonical_block_to_gemini_part(
                             .unwrap_or_else(|| tool_use_id.clone()),
                     )
                 });
-            function_response
-                .entry("response".to_string())
-                .or_insert_with(|| {
+            if !function_response.contains_key("response") {
+                let media = output
+                    .as_ref()
+                    .and_then(Value::as_array)
+                    .filter(|_| is_openai_chat_tool_result(extensions))
+                    .and_then(|items| split_chat_tool_media(items));
+                let response = if let Some((text, parts)) = media {
+                    function_response.insert("parts".into(), Value::Array(parts));
+                    json!({ "result": text })
+                } else {
                     gemini_function_response(output.as_ref(), content_text.as_deref())
-                });
+                };
+                function_response.insert("response".into(), response);
+            }
             let mut part = Map::new();
             part.insert(
                 "functionResponse".to_string(),
@@ -1089,6 +1099,52 @@ fn gemini_function_args(input: &Value) -> Value {
         Value::Null => json!({}),
         other => json!({ "value": other.clone() }),
     }
+}
+
+fn split_chat_tool_media(items: &[Value]) -> Option<(String, Vec<Value>)> {
+    fn inline_image(item: &Value) -> Option<(&str, &str)> {
+        if item.get("type")?.as_str()? != "image_url" {
+            return None;
+        }
+        let url = item.get("image_url")?.get("url")?.as_str()?.trim();
+        let (header, data) = url.strip_prefix("data:")?.split_once(',')?;
+        let (mime, params) = header.split_once(';')?;
+        let (kind, subtype) = mime.split_once('/')?;
+        (kind.eq_ignore_ascii_case("image")
+            && !subtype.is_empty()
+            && params.split(';').any(|p| p.eq_ignore_ascii_case("base64"))
+            && !data.is_empty())
+        .then_some((mime, data))
+    }
+
+    let parts: Vec<_> = items
+        .iter()
+        .filter_map(inline_image)
+        .map(|(mime, data)| canonical_media_to_gemini_part(mime, Some(data), None))
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+
+    let mut text = String::new();
+    for item in items.iter().filter(|item| inline_image(item).is_none()) {
+        let serialized;
+        let value = if item.get("type").and_then(Value::as_str) == Some("text") {
+            item.get("text").and_then(Value::as_str).unwrap_or_default()
+        } else if let Some(value) = item.as_str() {
+            value
+        } else {
+            serialized = item.to_string();
+            &serialized
+        };
+        if !value.is_empty() {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(value);
+        }
+    }
+    Some((text, parts))
 }
 
 fn gemini_function_response(output: Option<&Value>, content_text: Option<&str>) -> Value {

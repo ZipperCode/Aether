@@ -6694,6 +6694,7 @@ mod tests {
 
     fn terminal_test_plan(request_id: &str) -> ExecutionPlan {
         ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: request_id.to_string(),
             candidate_id: Some(format!("candidate-{request_id}")),
             provider_name: Some("openai".to_string()),
@@ -8974,6 +8975,7 @@ mod tests {
         };
         let runtime = UsageRuntime::new(config).expect("usage runtime should build");
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-lifecycle-queue-pending-1".to_string(),
             candidate_id: Some("cand-lifecycle-queue-pending-1".to_string()),
             provider_name: Some("openai".to_string()),
@@ -9038,6 +9040,7 @@ mod tests {
         };
         let runtime = UsageRuntime::new(config).expect("usage runtime should build");
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-ordered-pending-streaming".to_string(),
             candidate_id: Some("cand-ordered-pending-streaming".to_string()),
             provider_name: Some("openai".to_string()),
@@ -11362,6 +11365,7 @@ mod tests {
         };
         let runtime = UsageRuntime::new(config).expect("usage runtime should build");
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-stream-direct-delay".to_string(),
             candidate_id: Some("cand-stream-direct-delay".to_string()),
             provider_name: Some("openai".to_string()),
@@ -12247,6 +12251,7 @@ mod tests {
         };
         let runtime = UsageRuntime::new(config).expect("usage runtime should build");
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-lifecycle-queue-failure-1".to_string(),
             candidate_id: Some("cand-lifecycle-queue-failure-1".to_string()),
             provider_name: Some("openai".to_string()),
@@ -12745,6 +12750,7 @@ mod tests {
         };
         let runtime = UsageRuntime::new(config).expect("usage runtime should build");
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-lifecycle-disabled-1".to_string(),
             candidate_id: Some("cand-lifecycle-disabled-1".to_string()),
             provider_name: Some("openai".to_string()),

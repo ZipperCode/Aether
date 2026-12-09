@@ -3916,6 +3916,7 @@ mod tests {
     #[test]
     fn pending_usage_records_stay_lightweight() {
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-pending-usage-1".to_string(),
             candidate_id: Some("cand-pending-usage-1".to_string()),
             provider_name: Some("Codex Proxy".to_string()),
@@ -4014,6 +4015,7 @@ mod tests {
     #[test]
     fn pending_usage_event_round_trips_to_lightweight_upsert_record() {
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-pending-event-1".to_string(),
             candidate_id: Some("cand-pending-event-1".to_string()),
             provider_name: Some("Codex Proxy".to_string()),
@@ -4105,6 +4107,7 @@ mod tests {
     #[test]
     fn streaming_usage_event_round_trips_to_lightweight_upsert_record() {
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-streaming-event-1".to_string(),
             candidate_id: Some("cand-streaming-event-1".to_string()),
             provider_name: Some("Codex Proxy".to_string()),
@@ -4182,6 +4185,7 @@ mod tests {
         use aether_data_contracts::repository::usage::billing_multiplier_snapshot;
 
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-lifecycle-snapshot".to_string(),
             candidate_id: None,
             provider_name: Some("OpenAI".to_string()),
@@ -4278,6 +4282,7 @@ mod tests {
     #[test]
     fn pending_usage_record_preserves_standalone_key_metadata() {
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-pending-standalone-1".to_string(),
             candidate_id: None,
             provider_name: Some("OpenAI".to_string()),
@@ -4337,6 +4342,7 @@ mod tests {
     #[test]
     fn streaming_usage_records_stay_lightweight_by_default() {
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-streaming-usage-1".to_string(),
             candidate_id: Some("cand-streaming-usage-1".to_string()),
             provider_name: Some("Codex Proxy".to_string()),
@@ -4394,6 +4400,7 @@ mod tests {
         }
 
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-sync-usage-deep-1".to_string(),
             candidate_id: Some("cand-sync-usage-deep-1".to_string()),
             provider_name: Some("Codex Proxy".to_string()),
@@ -4551,6 +4558,7 @@ mod tests {
     #[test]
     fn sync_terminal_usage_redacts_provider_request_body_secrets_from_context() {
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-sync-redact-provider-request-1".to_string(),
             candidate_id: Some("cand-sync-redact-provider-request-1".to_string()),
             provider_name: Some("Windsurf".to_string()),
@@ -4624,6 +4632,7 @@ mod tests {
     #[test]
     fn builds_stream_terminal_usage_from_provider_body_and_preserves_client_body() {
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-stream-usage-1".to_string(),
             candidate_id: Some("cand-stream-usage-1".to_string()),
             provider_name: Some("OpenAI".to_string()),
@@ -4719,6 +4728,7 @@ mod tests {
     #[test]
     fn cancelled_stream_usage_does_not_estimate_tokens_from_request_or_partial_response() {
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-stream-cancelled-estimated-usage-1".to_string(),
             candidate_id: Some("cand-stream-cancelled-estimated-usage-1".to_string()),
             provider_name: Some("OpenAI".to_string()),
@@ -4791,6 +4801,7 @@ mod tests {
             "stream": true
         });
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-stream-cancelled-cache-estimated-usage-1".to_string(),
             candidate_id: Some("cand-stream-cancelled-cache-estimated-usage-1".to_string()),
             provider_name: Some("OpenAI".to_string()),
@@ -4845,6 +4856,7 @@ mod tests {
     #[test]
     fn cancelled_stream_usage_preserves_terminal_summary_usage() {
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-stream-cancelled-summary-usage-1".to_string(),
             candidate_id: Some("cand-stream-cancelled-summary-usage-1".to_string()),
             provider_name: Some("OpenAI".to_string()),
@@ -4915,6 +4927,7 @@ mod tests {
     #[test]
     fn failed_stream_usage_does_not_estimate_partial_response_tokens() {
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-stream-failed-estimated-usage-1".to_string(),
             candidate_id: Some("cand-stream-failed-estimated-usage-1".to_string()),
             provider_name: Some("OpenAI".to_string()),
@@ -4976,6 +4989,7 @@ mod tests {
     #[test]
     fn stream_terminal_usage_marks_redirect_status_as_failed() {
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-stream-redirect-usage".to_string(),
             candidate_id: Some("cand-stream-redirect-usage".to_string()),
             provider_name: Some("ChatGPTWeb".to_string()),
@@ -5051,6 +5065,7 @@ mod tests {
     #[test]
     fn builds_stream_terminal_usage_from_terminal_summary_usage_without_decoding_bodies() {
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-stream-summary-usage-1".to_string(),
             candidate_id: Some("cand-stream-summary-usage-1".to_string()),
             provider_name: Some("OpenAI".to_string()),
@@ -5145,6 +5160,7 @@ mod tests {
     #[test]
     fn stream_terminal_usage_marks_missing_observed_finish_as_failed() {
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-stream-missing-finish-1".to_string(),
             candidate_id: Some("cand-stream-missing-finish-1".to_string()),
             provider_name: Some("OpenAI".to_string()),
@@ -5212,6 +5228,7 @@ mod tests {
     #[test]
     fn stream_terminal_usage_marks_empty_openai_responses_capture_as_missing_terminal() {
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-stream-empty-capture-1".to_string(),
             candidate_id: Some("cand-stream-empty-capture-1".to_string()),
             provider_name: Some("OpenAI".to_string()),
@@ -5286,6 +5303,7 @@ mod tests {
     #[test]
     fn stream_terminal_usage_marks_missing_captured_openai_responses_terminal_as_failed() {
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-stream-missing-captured-finish-1".to_string(),
             candidate_id: Some("cand-stream-missing-captured-finish-1".to_string()),
             provider_name: Some("OpenAI".to_string()),
@@ -5357,6 +5375,7 @@ mod tests {
     #[test]
     fn stream_terminal_usage_ignores_missing_terminal_from_truncated_capture() {
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-stream-truncated-captured-finish-1".to_string(),
             candidate_id: Some("cand-stream-truncated-captured-finish-1".to_string()),
             provider_name: Some("OpenAI".to_string()),
@@ -5422,6 +5441,7 @@ mod tests {
     #[test]
     fn stream_terminal_usage_marks_http_200_response_failed_as_stream_terminal_error() {
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-stream-response-failed-1".to_string(),
             candidate_id: Some("cand-stream-response-failed-1".to_string()),
             provider_name: Some("OpenAI".to_string()),
@@ -5518,6 +5538,7 @@ mod tests {
     #[test]
     fn completed_image_usage_estimates_request_tokens_when_provider_usage_is_missing() {
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-image-completed-estimate-1".to_string(),
             candidate_id: Some("cand-image-completed-estimate-1".to_string()),
             provider_name: Some("OpenAI".to_string()),
@@ -5618,6 +5639,7 @@ mod tests {
             "output_format": "png"
         });
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-image-sync-completed-dimensions-1".to_string(),
             candidate_id: Some("cand-image-sync-completed-dimensions-1".to_string()),
             provider_name: Some("OpenAI".to_string()),
@@ -5684,6 +5706,7 @@ mod tests {
             "quality": "medium"
         });
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-image-sync-native-usage-1".to_string(),
             candidate_id: Some("cand-image-sync-native-usage-1".to_string()),
             provider_name: Some("OpenAI".to_string()),
@@ -5749,6 +5772,7 @@ mod tests {
     #[test]
     fn stream_terminal_usage_prefers_more_complete_provider_chunks_usage() {
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-stream-provider-chunks-usage-1".to_string(),
             candidate_id: Some("cand-stream-provider-chunks-usage-1".to_string()),
             provider_name: Some("OpenAI".to_string()),
@@ -5856,6 +5880,7 @@ mod tests {
     #[test]
     fn builds_stream_terminal_usage_from_sse_chunks_and_extracts_usage() {
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-stream-usage-2".to_string(),
             candidate_id: Some("cand-stream-usage-2".to_string()),
             provider_name: Some("OpenAI".to_string()),
@@ -5980,6 +6005,7 @@ mod tests {
     #[test]
     fn builds_sync_terminal_usage_from_provider_body_and_preserves_client_body() {
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-sync-usage-1".to_string(),
             candidate_id: Some("cand-sync-usage-1".to_string()),
             provider_name: Some("Gemini".to_string()),
@@ -6125,6 +6151,7 @@ mod tests {
             "data: [DONE]\n",
         );
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-sync-upstream-stream-1".to_string(),
             candidate_id: Some("cand-sync-upstream-stream-1".to_string()),
             provider_name: Some("OpenAI".to_string()),
@@ -6241,6 +6268,7 @@ mod tests {
             "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{\\\"cmd\\\":\"}\n\n",
         );
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-sync-upstream-stream-error-1".to_string(),
             candidate_id: Some("cand-sync-upstream-stream-error-1".to_string()),
             provider_name: Some("OpenAI".to_string()),
@@ -6314,6 +6342,7 @@ mod tests {
     #[test]
     fn sync_terminal_seed_path_matches_legacy_wrapper_event() {
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-sync-seed-match-1".to_string(),
             candidate_id: Some("cand-sync-seed-match-1".to_string()),
             provider_name: Some("Gemini".to_string()),
@@ -6383,6 +6412,7 @@ mod tests {
     #[test]
     fn sync_terminal_usage_exposes_provider_request_body_ref_as_typed_field() {
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-sync-body-ref-1".to_string(),
             candidate_id: Some("cand-sync-body-ref-1".to_string()),
             provider_name: Some("OpenAI".to_string()),
@@ -6452,6 +6482,7 @@ mod tests {
         let provider_body_base64 =
             base64::engine::general_purpose::STANDARD.encode(provider_body_bytes);
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-sync-body-size-1".to_string(),
             candidate_id: Some("cand-sync-body-size-1".to_string()),
             provider_name: Some("OpenAI".to_string()),
@@ -6538,6 +6569,7 @@ mod tests {
             b"{\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3}}";
         let client_bytes = b"data: {\"id\":\"chatcmpl_123\"}\n\ndata: [DONE]\n";
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-stream-bytes-1".to_string(),
             candidate_id: Some("cand-stream-bytes-1".to_string()),
             provider_name: Some("OpenAI".to_string()),
@@ -6624,6 +6656,7 @@ mod tests {
             delta = large_delta
         );
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-stream-usage-large-1".to_string(),
             candidate_id: Some("cand-stream-usage-large-1".to_string()),
             provider_name: Some("OpenAI".to_string()),
@@ -6691,6 +6724,7 @@ mod tests {
     #[test]
     fn sync_terminal_usage_does_not_fallback_request_body_to_plan_when_client_echo_is_absent() {
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-sync-no-client-echo-1".to_string(),
             candidate_id: Some("cand-sync-no-client-echo-1".to_string()),
             provider_name: Some("OpenAI".to_string()),
@@ -6758,6 +6792,7 @@ mod tests {
     #[test]
     fn openai_image_sync_terminal_usage_captures_request_and_response_bodies() {
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-openai-image-sync-body-1".to_string(),
             candidate_id: Some("cand-openai-image-sync-body-1".to_string()),
             provider_name: Some("Upstream Aether".to_string()),
@@ -6863,6 +6898,7 @@ mod tests {
     #[test]
     fn sync_terminal_usage_applies_kiro_simulated_cache_context() {
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-sync-kiro-cache-context-1".to_string(),
             candidate_id: Some("cand-sync-kiro-cache-context-1".to_string()),
             provider_name: Some("Kiro".to_string()),
@@ -6947,6 +6983,7 @@ mod tests {
     #[test]
     fn sync_terminal_usage_treats_null_error_field_as_success() {
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-sync-null-error-1".to_string(),
             candidate_id: Some("cand-sync-null-error-1".to_string()),
             provider_name: Some("OpenAI".to_string()),
@@ -7179,6 +7216,7 @@ mod tests {
     #[test]
     fn usage_event_data_seed_preserves_headers_before_outcome_paths_use_it() {
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-seed-sanitize-1".to_string(),
             candidate_id: Some("cand-seed-sanitize-1".to_string()),
             provider_name: Some("OpenAI".to_string()),
@@ -7231,6 +7269,7 @@ mod tests {
     #[test]
     fn usage_event_data_seed_preserves_timing_and_runtime_body_metadata() {
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-seed-metadata-1".to_string(),
             candidate_id: Some("cand-seed-metadata-1".to_string()),
             provider_name: Some("OpenAI".to_string()),
@@ -7290,6 +7329,7 @@ mod tests {
     #[test]
     fn describing_request_bodies_matches_the_capturing_seed_apart_from_the_bodies() {
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-seed-describe-1".to_string(),
             candidate_id: Some("cand-seed-describe-1".to_string()),
             provider_name: Some("OpenAI".to_string()),
@@ -7360,6 +7400,7 @@ mod tests {
     #[test]
     fn describing_request_bodies_keeps_the_unavailable_marker_for_raw_bodies() {
         let mut plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-seed-describe-2".to_string(),
             candidate_id: None,
             provider_name: Some("OpenAI".to_string()),

@@ -412,6 +412,9 @@ pub struct RequestMeta {
     pub method: String,
     pub url: String,
     pub headers: std::collections::HashMap<String, String>,
+    /// Additional field lines following the scalar value; never comma-split.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_headers: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub stream: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -893,6 +896,7 @@ mod tests {
 
     fn request_meta(stream: bool) -> RequestMeta {
         RequestMeta {
+            additional_headers: Vec::new(),
             provider_id: None,
             endpoint_id: None,
             key_id: None,
@@ -1241,6 +1245,7 @@ mod tests {
     #[test]
     fn debug_does_not_render_tunnel_credentials_or_payload_bytes() {
         let meta = RequestMeta {
+            additional_headers: Vec::new(),
             provider_id: Some("provider".into()),
             endpoint_id: Some("endpoint".into()),
             key_id: Some("key".into()),

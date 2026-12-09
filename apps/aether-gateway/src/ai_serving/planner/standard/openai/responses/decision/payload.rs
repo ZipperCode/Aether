@@ -316,6 +316,7 @@ pub(crate) async fn maybe_build_local_openai_responses_decision_payload_for_cand
         "gateway built local openai responses decision payload"
     );
     let super::request::LocalOpenAiResponsesCandidatePayloadParts {
+        additional_headers,
         auth_header,
         auth_value,
         mapped_model,
@@ -371,6 +372,7 @@ pub(crate) async fn maybe_build_local_openai_responses_decision_payload_for_cand
         report_context: Some(report_context),
         auth_context: input.auth_context.clone(),
     });
+    decision.additional_headers = additional_headers;
     apply_provider_request_routing_policy_to_decision_with_websocket_mode(
         input,
         &mut decision,

@@ -1788,6 +1788,7 @@ mod tests {
         candidate_id: &str,
     ) -> aether_contracts::ExecutionPlan {
         aether_contracts::ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "trace-image-heartbeat-retry".to_string(),
             candidate_id: Some(candidate_id.to_string()),
             provider_name: Some("OpenAI".to_string()),
@@ -1998,6 +1999,7 @@ mod tests {
         client_api_format: &str,
     ) -> aether_contracts::ExecutionPlan {
         aether_contracts::ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "trace-standard-text-heartbeat-retry".to_string(),
             candidate_id: Some(candidate_id.to_string()),
             provider_name: Some("OpenAI".to_string()),
@@ -3130,6 +3132,7 @@ mod tests {
     fn test_responses_stream_attempt(request_id: &str, candidate_id: &str) -> AiStreamAttempt {
         AiStreamAttempt {
             plan: aether_contracts::ExecutionPlan {
+                additional_headers: Vec::new(),
                 request_id: request_id.to_string(),
                 candidate_id: Some(candidate_id.to_string()),
                 provider_name: Some("OpenAI".to_string()),

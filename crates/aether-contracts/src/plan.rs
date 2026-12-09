@@ -4,6 +4,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub const CODEX_REPEATABLE_HEADERS: [&str; 2] =
+    ["x-codex-exclude", "x-codex-exclude-stream-fields"];
+
 pub const EXECUTION_REQUEST_FOLLOW_REDIRECTS_HEADER: &str = "x-aether-execution-follow-redirects";
 pub const EXECUTION_REQUEST_HTTP1_ONLY_HEADER: &str = "x-aether-execution-http1-only";
 pub const EXECUTION_RESPONSE_BODY_MODE_HEADER: &str = "x-aether-execution-response-body-mode";
@@ -197,6 +200,9 @@ pub struct ExecutionPlan {
     pub url: String,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    /// Additional field lines following the scalar value; never comma-split.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_headers: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -297,6 +303,7 @@ mod tests {
     #[test]
     fn serializes_plan_with_json_body() {
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req_123".into(),
             candidate_id: Some("cand_123".into()),
             provider_name: Some("openai".into()),
@@ -384,6 +391,7 @@ mod tests {
     #[test]
     fn debug_redacts_plan_credentials_and_payloads() {
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-debug".into(),
             candidate_id: Some("candidate-debug".into()),
             provider_name: Some("provider".into()),

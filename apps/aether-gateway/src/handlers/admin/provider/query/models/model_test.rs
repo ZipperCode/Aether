@@ -2109,6 +2109,7 @@ async fn provider_query_execute_kiro_test_candidate(
     .ok_or_else(|| GatewayError::Internal("kiro request headers are unavailable".to_string()))?;
 
     let plan = ExecutionPlan {
+        additional_headers: Vec::new(),
         request_id: trace_id.to_string(),
         candidate_id: Some(format!("provider-query-{}", candidate.key.id)),
         provider_name: Some(provider.name.clone()),
@@ -2618,6 +2619,7 @@ async fn provider_query_execute_openai_image_test_candidate(
     );
 
     let plan = ExecutionPlan {
+        additional_headers: Vec::new(),
         request_id: trace_id.to_string(),
         candidate_id: Some(format!("provider-query-{}", candidate.key.id)),
         provider_name: Some(provider.name.clone()),
@@ -3013,6 +3015,7 @@ async fn provider_query_execute_antigravity_test_candidate(
     );
 
     let mut plan = ExecutionPlan {
+        additional_headers: Vec::new(),
         request_id: trace_id.to_string(),
         candidate_id: Some(format!("provider-query-{}", candidate.key.id)),
         provider_name: Some(provider.name.clone()),
@@ -3203,6 +3206,7 @@ async fn provider_query_execute_grok_test_candidate(
     };
 
     let plan = ExecutionPlan {
+        additional_headers: Vec::new(),
         request_id: trace_id.to_string(),
         candidate_id: Some(format!("provider-query-{}", candidate.key.id)),
         provider_name: Some(provider.name.clone()),
@@ -3893,6 +3897,7 @@ async fn provider_query_execute_standard_test_candidate(
     }
 
     let plan = ExecutionPlan {
+        additional_headers: Vec::new(),
         request_id: trace_id.to_string(),
         candidate_id: Some(format!("provider-query-{}", candidate.key.id)),
         provider_name: Some(provider.name.clone()),
@@ -4067,6 +4072,7 @@ async fn provider_query_execute_windsurf_test_candidate(
     };
 
     let plan = ExecutionPlan {
+        additional_headers: Vec::new(),
         request_id: trace_id.to_string(),
         candidate_id: Some(format!("provider-query-{}", candidate.key.id)),
         provider_name: Some(provider.name.clone()),

@@ -1081,6 +1081,7 @@ mod tests {
     /// 构造候选状态测试使用的最小稳定执行计划。
     fn sample_plan() -> ExecutionPlan {
         ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-request-candidate-seed-123".to_string(),
             candidate_id: None,
             provider_name: Some("openai".to_string()),

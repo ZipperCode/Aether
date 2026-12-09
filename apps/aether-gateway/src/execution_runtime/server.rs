@@ -1151,6 +1151,7 @@ mod tests {
 
     fn stream_plan(url: String) -> ExecutionPlan {
         ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-1".into(),
             candidate_id: Some("cand-1".into()),
             provider_name: Some("openai".into()),

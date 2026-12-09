@@ -199,6 +199,7 @@ async fn run_suite(
 
 fn relay_envelope(request_body_bytes: usize) -> Vec<u8> {
     let meta = protocol::RequestMeta {
+        additional_headers: Vec::new(),
         method: "POST".to_string(),
         url: "https://baseline.example/v1/chat/completions".to_string(),
         headers: std::collections::HashMap::from([(

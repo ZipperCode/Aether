@@ -1384,6 +1384,7 @@ mod tests {
                 ..UsageRuntimeConfig::default()
             });
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: request_id.to_string(),
             candidate_id: Some("candidate-deferred-upstream".to_string()),
             provider_name: Some("provider-a".to_string()),
@@ -1521,6 +1522,7 @@ mod tests {
             .expect("app state should build")
             .with_request_candidate_data_reader_for_tests(repository);
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: request_id.to_string(),
             candidate_id: Some("candidate-fallback".to_string()),
             provider_name: Some("provider-fallback".to_string()),

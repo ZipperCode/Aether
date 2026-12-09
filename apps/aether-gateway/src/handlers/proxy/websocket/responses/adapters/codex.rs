@@ -199,9 +199,9 @@ fn codex_direct_rebind_safety(event: &Value) -> ResponsesWebSocketRebindSafety {
         // upstream can safely emit its own current snapshot.
         return ResponsesWebSocketRebindSafety::Safe;
     }
-    if event_type == "error"
-        && event.pointer("/error/type").and_then(Value::as_str) == Some("usage_limit_reached")
-        && parse_codex_rate_limits(event).is_some()
+    if crate::orchestration::codex_subscription_sharing_terminal(event)
+        || (event_type == "error"
+            && aether_admin::provider::quota::codex_websocket_response_has_usage_limit_error(event))
     {
         // This terminal quota event has not been relayed yet. It can trigger
         // one transparent attempt on another key as long as no earlier public
@@ -306,10 +306,37 @@ fn is_codex_private_event_type(event: &Value) -> bool {
 }
 
 fn parse_codex_rate_limits(event: &Value) -> Option<Value> {
-    aether_admin::provider::quota::parse_codex_websocket_rate_limits_response(
-        event,
-        current_unix_secs(),
-    )
+    let now = current_unix_secs();
+    let chunks = event
+        .get("chunks")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten();
+    for terminal in std::iter::once(event).chain(chunks) {
+        if !matches!(
+            terminal.get("type").and_then(Value::as_str),
+            Some("error" | "response.failed")
+        ) {
+            continue;
+        }
+        if let Some(error) = crate::orchestration::codex_subscription_sharing_error(terminal) {
+            let retry_after = terminal
+                .get("headers")
+                .and_then(Value::as_object)
+                .and_then(|headers| {
+                    headers
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+                })
+                .and_then(|(_, value)| value.as_str());
+            return Some(crate::orchestration::codex_subscription_sharing_metadata(
+                error,
+                retry_after,
+                now,
+            ));
+        }
+    }
+    aether_admin::provider::quota::parse_codex_websocket_rate_limits_response(event, now)
 }
 
 #[cfg(test)]

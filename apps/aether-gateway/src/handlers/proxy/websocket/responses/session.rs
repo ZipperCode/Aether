@@ -1684,6 +1684,7 @@ mod tests {
                 ("chatgpt-account-id".to_string(), "account-id".to_string()),
                 ("content-type".to_string(), "application/json".to_string()),
             ]),
+            &[],
             "responses_websocket_headers_invalid",
         )
         .expect("headers should build");
@@ -2594,6 +2595,7 @@ mod tests {
 
     fn sample_decision() -> AiExecutionDecision {
         AiExecutionDecision {
+            additional_headers: Vec::new(),
             action: "local".to_string(),
             decision_kind: None,
             execution_strategy: None,

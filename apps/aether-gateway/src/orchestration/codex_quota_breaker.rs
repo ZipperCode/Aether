@@ -19,6 +19,112 @@ const CODEX_QUOTA_BREAKER_KEY_PREFIX: &str = "aether:codex:quota-breaker:v1";
 const CODEX_QUOTA_BREAKER_FALLBACK_TTL_SECONDS: u64 = 300;
 const CODEX_QUOTA_BREAKER_MAX_TTL_SECONDS: u64 = 31 * 24 * 60 * 60;
 
+/// The upstream may wrap the same error in HTTP JSON, an SSE terminal, or a WS frame.
+pub(crate) fn codex_subscription_sharing_error(body: &Value) -> Option<&Value> {
+    [
+        body.get("error"),
+        body.pointer("/response/error"),
+        body.pointer("/body/error"),
+        Some(body),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|error| {
+        error
+            .get("code")
+            .and_then(Value::as_str)
+            .is_some_and(|code| {
+                code.trim()
+                    .eq_ignore_ascii_case("subscription_sharing_usage_limit_exceeded")
+            })
+    })
+}
+
+pub(crate) fn codex_subscription_sharing_terminal(event: &Value) -> bool {
+    matches!(
+        event.get("type").and_then(Value::as_str),
+        Some("error" | "response.failed")
+    ) && codex_subscription_sharing_error(event).is_some()
+}
+
+/// Normalize only a structured rejection from an actual Codex candidate, never an ordinary
+/// invalid_request_error, a model output string, or a lookalike error from another provider.
+pub(crate) async fn codex_subscription_sharing_status(
+    state: &AppState,
+    plan: &aether_contracts::ExecutionPlan,
+    context: Option<&Value>,
+    status: u16,
+    body: Option<&Value>,
+) -> u16 {
+    if status == 429
+        || !body.is_some_and(|body| {
+            let rejection = status >= 400
+                || body.get("error").is_some_and(|error| !error.is_null())
+                || matches!(
+                    body.get("type").and_then(Value::as_str),
+                    Some("error" | "response.failed")
+                );
+            rejection && codex_subscription_sharing_error(body).is_some()
+        })
+    {
+        return status;
+    }
+    let codex = match context
+        .and_then(|c| c.pointer("/local_failover_policy/provider_type"))
+        .and_then(Value::as_str)
+    {
+        Some(ty) => ty.eq_ignore_ascii_case("codex"),
+        None => super::resolve_local_failover_policy(state, plan, context)
+            .await
+            .provider_type
+            .eq_ignore_ascii_case("codex"),
+    };
+    if codex {
+        429
+    } else {
+        status
+    }
+}
+
+/// A sharing limit has an account deadline, not a primary or secondary usage window.
+pub(crate) fn codex_subscription_sharing_metadata(
+    error: &Value,
+    retry_after: Option<&str>,
+    now: u64,
+) -> Value {
+    use aether_admin::provider::quota::coerce_json_u64;
+
+    let reset = error
+        .get("resets_at")
+        .and_then(coerce_json_u64)
+        .filter(|deadline| *deadline > now)
+        .or_else(|| {
+            error
+                .get("resets_in_seconds")
+                .and_then(coerce_json_u64)
+                .filter(|seconds| *seconds > 0)
+                .and_then(|seconds| now.checked_add(seconds))
+        })
+        .or_else(|| {
+            let hint = retry_after?.trim();
+            if let Ok(seconds) = hint.parse::<u64>() {
+                return now.checked_add(seconds).filter(|deadline| *deadline > now);
+            }
+            httpdate::parse_http_date(hint)
+                .ok()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|duration| duration.as_secs())
+                .filter(|deadline| *deadline > now)
+        });
+    let mut metadata =
+        json!({"subscription_sharing_limit": true, "allowed": false, "updated_at": now});
+    if let Some(reset) = reset {
+        metadata["account_reset_at"] = json!(reset);
+    }
+    metadata
+}
+
 /// Installs immediate runtime exclusions for a definitive Codex quota
 /// exhaustion signal.  When RuntimeState is backed by Redis the exclusions are
 /// shared by every gateway node; the in-memory backend still protects the
@@ -40,6 +146,14 @@ pub(crate) async fn install_codex_quota_exhaustion_breaker(
 
     let now_unix_ms = current_unix_ms();
     let now_unix_secs = now_unix_ms / 1_000;
+    if quota_metadata
+        .get("account_reset_at")
+        .and_then(Value::as_u64)
+        .is_some_and(|deadline| deadline <= now_unix_secs)
+    {
+        // A late terminal report must not restart an already elapsed sharing cooldown.
+        return Ok(false);
+    }
     let observed_at_unix_ms = report_context
         .and_then(|context| context.get("provider_response_headers_observed_at_unix_ms"))
         .and_then(aether_admin::provider::quota::coerce_json_u64)
@@ -279,6 +393,15 @@ pub(crate) fn codex_quota_exhaustion_reset_at(
     quota_metadata: &Value,
     now_unix_secs: u64,
 ) -> Option<u64> {
+    if quota_metadata
+        .get("subscription_sharing_limit")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return quota_metadata
+            .get("account_reset_at")
+            .and_then(Value::as_u64);
+    }
     codex_quota_exhaustion_reset_at_for_prefixes(
         quota_metadata,
         now_unix_secs,
@@ -460,6 +583,17 @@ mod tests {
         );
 
         assert_eq!(keys.len(), 2);
+    }
+
+    #[test]
+    fn cliproxy_compat_sharing_reset_hints_do_not_claim_quota_windows() {
+        let error = json!({"resets_at": 999, "resets_in_seconds": 45});
+        let metadata = super::codex_subscription_sharing_metadata(&error, Some("60"), 1000);
+        assert_eq!(codex_quota_breaker_ttl(&metadata, 1000), (45, Some(1045)));
+        assert!(metadata.get("primary_used_percent").is_none());
+        assert!(metadata.get("secondary_used_percent").is_none());
+        let metadata = super::codex_subscription_sharing_metadata(&json!({}), Some("60"), 1000);
+        assert_eq!(codex_quota_breaker_ttl(&metadata, 1000), (60, Some(1060)));
     }
 
     #[tokio::test]

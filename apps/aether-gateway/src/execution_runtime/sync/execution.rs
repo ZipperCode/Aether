@@ -3092,6 +3092,9 @@ async fn execute_execution_runtime_sync_impl(
                 body_json = Some(error_body_json);
             }
         }
+        result.status_code = crate::orchestration::codex_subscription_sharing_status(
+            state, &plan, report_context.as_ref(), result.status_code, body_json.as_ref(),
+        ).await;
         let local_failover_response_text = local_failover_response_text(
             body_json.as_ref(),
             &body_bytes,
@@ -4234,6 +4237,7 @@ mod tests {
 
     fn test_openai_image_plan(stream: bool) -> ExecutionPlan {
         ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-1".to_string(),
             candidate_id: Some("candidate-1".to_string()),
             provider_name: Some("OpenAI".to_string()),
@@ -4846,6 +4850,7 @@ mod tests {
 
     fn test_kiro_sync_plan() -> ExecutionPlan {
         ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-kiro-sync-cache-1".to_string(),
             candidate_id: Some("candidate-kiro-sync-cache-1".to_string()),
             provider_name: Some("Kiro".to_string()),

@@ -468,6 +468,7 @@ mod tests {
 
     fn test_plan(url: &str) -> ExecutionPlan {
         ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-upstream-target".to_string(),
             candidate_id: Some("cand-upstream-target".to_string()),
             provider_name: Some("provider".to_string()),

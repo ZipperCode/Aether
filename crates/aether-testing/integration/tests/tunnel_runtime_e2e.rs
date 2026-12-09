@@ -189,6 +189,7 @@ async fn relay_response(
 
 fn relay_probe_envelope() -> Vec<u8> {
     let meta = protocol::RequestMeta {
+        additional_headers: Vec::new(),
         provider_id: None,
         endpoint_id: None,
         key_id: None,

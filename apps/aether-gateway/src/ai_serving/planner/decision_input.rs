@@ -319,6 +319,11 @@ pub(crate) fn apply_provider_request_routing_policy_to_decision_with_websocket_m
         &mut provider_headers,
         &policy.mutation_plan,
     )?;
+    for patch in &policy.mutation_plan.header_patch {
+        decision
+            .additional_headers
+            .retain(|(name, _)| !name.eq_ignore_ascii_case(patch.name()));
+    }
     for (name, value) in protected_codex_headers {
         provider_headers.remove(name);
         if let Some(value) = value {
@@ -1759,6 +1764,7 @@ mod tests {
 
     fn sample_decision() -> AiExecutionDecision {
         AiExecutionDecision {
+            additional_headers: Vec::new(),
             action: "execution_runtime_sync_decision".to_string(),
             decision_kind: Some("openai_chat_sync".to_string()),
             execution_strategy: None,

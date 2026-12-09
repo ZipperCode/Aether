@@ -6088,6 +6088,63 @@ mod tests {
         );
     }
 
+    #[test]
+    fn cliproxy_compat_chat_tool_media_stays_with_its_gemini_call() {
+        let remote =
+            json!({"type": "image_url", "image_url": {"url": "https://example.org/b.png"}});
+        let body = json!({
+            "model": "gpt-source",
+            "messages": [{"role": "assistant", "tool_calls": [
+                {"id": "a", "type": "function", "function": {"name": "read", "arguments": "{}"}},
+                {"id": "b", "type": "function", "function": {"name": "draw", "arguments": "{}"}}
+            ]}, {"role": "tool", "tool_call_id": "b", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,/9j/4AAQ"}}
+            ]}, {"role": "tool", "tool_call_id": "a", "content": [
+                {"type": "text", "text": "first"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;charset=utf-8;base64,iVBORw0KGgo="}},
+                remote, {"type": "text", "text": "second"},
+                {"type": "image_url", "image_url": {"url": "data:image/webp;base64,UklGRg=="}}
+            ]}]
+        });
+        let converted = convert_request_pure("openai:chat", "gemini:generate_content", &body)
+            .expect("mixed tool results")
+            .value;
+        assert_eq!(
+            converted["contents"][1]["parts"],
+            json!([
+                {"functionResponse": {"id": "a", "name": "read", "response": {"result": format!("first\n{remote}\nsecond")}, "parts": [
+                    {"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}},
+                    {"inlineData": {"mimeType": "image/webp", "data": "UklGRg=="}}
+                ]}},
+                {"functionResponse": {"id": "b", "name": "draw", "response": {"result": ""}, "parts": [
+                    {"inlineData": {"mimeType": "image/jpeg", "data": "/9j/4AAQ"}}
+                ]}}
+            ])
+        );
+    }
+
+    #[test]
+    fn cliproxy_compat_chat_tool_results_without_inline_images_keep_their_shape() {
+        for content in [
+            json!([{"type": "text", "text": "plain"}]),
+            json!([{"type": "image_url", "image_url": {"url": "https://example.org/r.png"}}]),
+        ] {
+            let body = json!({"model": "gpt-source", "messages": [
+                {"role": "assistant", "tool_calls": [{"id": "r", "type": "function", "function": {"name": "read", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "r", "content": content}
+            ]});
+            let converted = convert_request_pure("openai:chat", "gemini:generate_content", &body)
+                .expect("legacy tool result")
+                .value;
+            assert_eq!(
+                converted["contents"][1]["parts"],
+                json!([{
+                    "functionResponse": {"id": "r", "name": "read", "response": {"result": content}}
+                }])
+            );
+        }
+    }
+
     /// 验证 Responses 并行工具结果按调用 ID 重排后再发给 Gemini。
     #[test]
     fn pure_openai_responses_to_gemini_aligns_parallel_tool_outputs() {

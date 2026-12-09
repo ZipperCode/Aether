@@ -433,8 +433,10 @@ fn responses_lite_static_config_after_rebind(
 
 pub(super) fn is_usage_limit_error_event(event: &Value) -> bool {
     let is_error = |value: &Value| {
-        value.get("type").and_then(Value::as_str) == Some("error")
-            && value.pointer("/error/type").and_then(Value::as_str) == Some("usage_limit_reached")
+        crate::orchestration::codex_subscription_sharing_terminal(value)
+            || (value.get("type").and_then(Value::as_str) == Some("error")
+                && value.pointer("/error/type").and_then(Value::as_str)
+                    == Some("usage_limit_reached"))
     };
     is_error(event)
         || event

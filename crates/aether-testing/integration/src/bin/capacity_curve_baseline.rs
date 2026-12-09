@@ -613,6 +613,7 @@ fn chat_probe_config(
 
 fn execution_plan(url: String, stream: bool) -> ExecutionPlan {
     ExecutionPlan {
+        additional_headers: Vec::new(),
         request_id: if stream {
             "capacity-curve-stream-request".to_string()
         } else {
@@ -705,6 +706,7 @@ fn build_delayed_upstream(sync_delay: Duration, stream_chunk_delay: Duration) ->
 
 fn relay_envelope() -> Vec<u8> {
     let meta = protocol::RequestMeta {
+        additional_headers: Vec::new(),
         method: "POST".to_string(),
         url: "https://capacity.example/v1/chat/completions".to_string(),
         headers: std::collections::HashMap::from([(

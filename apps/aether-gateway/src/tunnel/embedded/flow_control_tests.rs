@@ -35,6 +35,7 @@ async fn fixture(
 
 fn meta() -> protocol::RequestMeta {
     protocol::RequestMeta {
+        additional_headers: Vec::new(),
         provider_id: None,
         endpoint_id: None,
         key_id: None,

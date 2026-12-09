@@ -1178,6 +1178,8 @@ struct RelayRequestMeta {
     headers: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "is_false")]
     stream: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    additional_headers: Vec<(String, String)>,
     #[serde(skip_serializing_if = "Option::is_none")]
     request_timeout_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2124,6 +2126,7 @@ fn build_direct_tunnel_request_meta(
 ) -> tunnel_protocol::RequestMeta {
     let timeout_metadata = resolve_tunnel_timeout_metadata(plan);
     tunnel_protocol::RequestMeta {
+        additional_headers: plan.additional_headers.clone(),
         provider_id: Some(plan.provider_id.clone()),
         endpoint_id: Some(plan.endpoint_id.clone()),
         key_id: Some(plan.key_id.clone()),
@@ -2161,7 +2164,7 @@ async fn send_request_inner(
     let prepare_started_at = Instant::now();
     let method = plan.method.parse::<reqwest::Method>()?;
     let transport_controls = resolve_execution_transport_controls(&plan.headers);
-    let headers = build_request_headers(
+    let mut headers = build_request_headers(
         &plan.headers,
         plan.content_encoding.as_deref(),
         plan.body.body_bytes_b64.is_some(),
@@ -2178,6 +2181,7 @@ async fn send_request_inner(
     );
 
     if transport_profile_uses_browser_wreq(plan.transport_profile.as_ref()) {
+        append_codex_header_lines(&mut headers, &plan.additional_headers)?;
         return send_via_browser_wreq_transport(
             plan,
             method,
@@ -2206,6 +2210,7 @@ async fn send_request_inner(
         .map(DirectHttpResponse::Reqwest);
     }
 
+    append_codex_header_lines(&mut headers, &plan.additional_headers)?;
     let direct_transport_controls =
         direct_reqwest_effective_transport_controls(plan, transport_controls);
     if direct_h2c_fast_path_applies(plan, direct_transport_controls) {
@@ -3261,6 +3266,7 @@ async fn send_via_tunnel_relay(
     let timeout_secs = timeout_metadata.legacy_timeout_secs;
     let envelope = build_relay_envelope(
         RelayRequestMeta {
+            additional_headers: plan.additional_headers.clone(),
             provider_id: plan.provider_id.clone(),
             endpoint_id: plan.endpoint_id.clone(),
             key_id: plan.key_id.clone(),
@@ -5348,6 +5354,26 @@ fn parse_execution_proxy_url(raw_url: &str) -> Result<url::Url, ExecutionRuntime
     Ok(parsed)
 }
 
+pub(crate) fn append_codex_header_lines(
+    headers: &mut HeaderMap,
+    additional: &[(String, String)],
+) -> Result<(), ExecutionRuntimeTransportError> {
+    for (name, value) in additional {
+        if aether_contracts::CODEX_REPEATABLE_HEADERS.contains(&name.as_str())
+            && headers.contains_key(name)
+            && !value.trim().is_empty()
+        {
+            let field = HeaderValue::from_str(value)
+                .map_err(|_| ExecutionRuntimeTransportError::InvalidHeaderValue(name.clone()))?;
+            headers.append(
+                HeaderName::from_bytes(name.as_bytes()).expect("static Codex field name"),
+                field,
+            );
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn build_request_headers(
     headers: &BTreeMap<String, String>,
     content_encoding: Option<&str>,
@@ -6255,6 +6281,41 @@ mod tests {
         assert!(!materialized.contains_key("x-aether-future-control"));
     }
 
+    #[tokio::test]
+    async fn cliproxy_compat_http_posts_repeated_fields_as_separate_lines() {
+        let listener = crate::test_support::bind_loopback_listener().await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/v1/responses",
+            post(|headers: AxumHeaderMap| async move {
+                for name in aether_contracts::CODEX_REPEATABLE_HEADERS {
+                    let actual: Vec<_> = headers
+                        .get_all(name)
+                        .iter()
+                        .map(|v| v.to_str().unwrap())
+                        .collect();
+                    assert_eq!(actual, ["a,b", "tail"]);
+                }
+                "ok"
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut plan = direct_timeout_plan(
+            format!("http://{addr}/v1/responses"),
+            false,
+            ExecutionTimeouts::default(),
+        );
+        for name in aether_contracts::CODEX_REPEATABLE_HEADERS {
+            plan.headers.insert(name.into(), "a,b".into());
+            plan.additional_headers.push((name.into(), "tail".into()));
+        }
+        let bytes = serde_json::to_vec(&plan).unwrap();
+        let plan = serde_json::from_slice(&bytes).unwrap();
+        let response = super::send_request(&plan, b"{}".to_vec()).await.unwrap();
+        assert_eq!(response.status_code(), 200);
+        server.abort();
+    }
+
     #[test]
     fn provider_response_cannot_forge_local_runtime_miss_reason() {
         let mut headers = AxumHeaderMap::new();
@@ -7014,6 +7075,7 @@ mod tests {
     #[test]
     fn direct_reqwest_stream_http1_default_preserves_explicit_h2c_profile() {
         let mut plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-h2c-controls".into(),
             candidate_id: None,
             provider_name: Some("mock".into()),
@@ -7291,6 +7353,7 @@ mod tests {
             extra: None,
         };
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-prewarm".into(),
             candidate_id: Some("candidate-prewarm".into()),
             provider_name: Some("mock".into()),
@@ -7355,6 +7418,7 @@ mod tests {
             extra: None,
         };
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-large-prewarm".into(),
             candidate_id: Some("candidate-large-prewarm".into()),
             provider_name: Some("mock".into()),
@@ -7413,6 +7477,7 @@ mod tests {
             extra: None,
         };
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-h2c-fast-path-prewarm-skip".into(),
             candidate_id: Some("candidate-h2c-fast-path-prewarm-skip".into()),
             provider_name: Some("mock".into()),
@@ -7466,6 +7531,7 @@ mod tests {
             extra: None,
         };
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-ready-metrics".into(),
             candidate_id: Some("candidate-ready-metrics".into()),
             provider_name: Some("mock".into()),
@@ -7505,6 +7571,7 @@ mod tests {
     #[test]
     fn direct_reqwest_prewarm_skips_browser_transport() {
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-browser".into(),
             candidate_id: None,
             provider_name: Some("browser".into()),
@@ -7760,6 +7827,7 @@ mod tests {
 
     fn tunnel_timeout_plan(stream: bool) -> ExecutionPlan {
         ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-timeout".into(),
             candidate_id: None,
             provider_name: Some("provider".into()),
@@ -7792,6 +7860,7 @@ mod tests {
         timeouts: ExecutionTimeouts,
     ) -> ExecutionPlan {
         ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-direct-timeout".into(),
             candidate_id: None,
             provider_name: Some("provider".into()),
@@ -7961,6 +8030,7 @@ mod tests {
     #[test]
     fn relay_envelope_rejects_oversized_metadata_before_length_cast() {
         let meta = RelayRequestMeta {
+            additional_headers: Vec::new(),
             provider_id: "provider".to_string(),
             endpoint_id: "endpoint".to_string(),
             key_id: "key".to_string(),
@@ -8082,6 +8152,7 @@ mod tests {
         let execution_runtime = DirectSyncExecutionRuntime::new();
         let result = execution_runtime
             .execute_sync(&ExecutionPlan {
+                additional_headers: Vec::new(),
                 request_id: "req-1".into(),
                 candidate_id: Some("cand-1".into()),
                 provider_name: Some("openai".into()),
@@ -8172,6 +8243,7 @@ mod tests {
             extra: None,
         };
         let plan = |request_id: &str, key_id: &str| ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: request_id.into(),
             candidate_id: Some(format!("candidate-{request_id}")),
             provider_name: Some("antigravity".into()),
@@ -8256,6 +8328,7 @@ mod tests {
 
         let result = DirectSyncExecutionRuntime::new()
             .execute_sync(&ExecutionPlan {
+                additional_headers: Vec::new(),
                 request_id: "req-gemini-tool-config-wire".into(),
                 candidate_id: Some("cand-gemini-tool-config-wire".into()),
                 provider_name: Some("google".into()),
@@ -8726,6 +8799,7 @@ mod tests {
         });
 
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-browser-wreq".into(),
             candidate_id: None,
             provider_name: Some("grok".into()),
@@ -8854,6 +8928,7 @@ mod tests {
                 .expect("test server should run");
         });
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-grok-runtime".into(),
             candidate_id: Some("cand-grok".into()),
             provider_name: Some("grok".into()),
@@ -8920,6 +8995,7 @@ mod tests {
             .expect("app state should build")
             .with_data_state_for_tests(data);
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-manual-proxy-success".into(),
             candidate_id: None,
             provider_name: None,
@@ -8964,6 +9040,7 @@ mod tests {
             .expect("app state should build")
             .with_data_state_for_tests(data);
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-manual-proxy-failure".into(),
             candidate_id: None,
             provider_name: None,
@@ -9008,6 +9085,7 @@ mod tests {
             .expect("app state should build")
             .with_data_state_for_tests(data);
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-manual-proxy-http-error".into(),
             candidate_id: None,
             provider_name: None,
@@ -9052,6 +9130,7 @@ mod tests {
             .expect("app state should build")
             .with_data_state_for_tests(data);
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-manual-proxy-http-success".into(),
             candidate_id: None,
             provider_name: None,
@@ -9096,6 +9175,7 @@ mod tests {
             .expect("app state should build")
             .with_data_state_for_tests(data);
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-manual-proxy-stream-error".into(),
             candidate_id: None,
             provider_name: None,
@@ -9142,6 +9222,7 @@ mod tests {
             .expect("app state should build")
             .with_data_state_for_tests(data);
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-tunnel-proxy-stream-error".into(),
             candidate_id: None,
             provider_name: None,
@@ -9239,6 +9320,7 @@ mod tests {
         let execution_runtime = DirectSyncExecutionRuntime::new();
         let result = execution_runtime
             .execute_sync(&ExecutionPlan {
+                additional_headers: Vec::new(),
                 request_id: "req-1".into(),
                 candidate_id: None,
                 provider_name: None,
@@ -9349,6 +9431,7 @@ mod tests {
         let execution_runtime = DirectSyncExecutionRuntime::new();
         let error = execution_runtime
             .execute_sync(&ExecutionPlan {
+                additional_headers: Vec::new(),
                 request_id: "req-short-relay-secret".into(),
                 candidate_id: None,
                 provider_name: None,
@@ -9390,6 +9473,7 @@ mod tests {
         let execution_runtime = DirectSyncExecutionRuntime::new();
         let error = execution_runtime
             .execute_sync(&ExecutionPlan {
+                additional_headers: Vec::new(),
                 request_id: "req-missing-relay-secret".into(),
                 candidate_id: None,
                 provider_name: None,
@@ -9446,6 +9530,7 @@ mod tests {
         ));
 
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-local-tunnel-1".into(),
             candidate_id: Some("cand-local-tunnel-1".into()),
             provider_name: Some("openai".into()),
@@ -9595,6 +9680,7 @@ mod tests {
         let execution_runtime = DirectSyncExecutionRuntime::new();
         let result = execution_runtime
             .execute_sync(&ExecutionPlan {
+                additional_headers: Vec::new(),
                 request_id: "req-redirect-1".into(),
                 candidate_id: None,
                 provider_name: Some("provider_ops".into()),
@@ -9633,6 +9719,7 @@ mod tests {
 
     fn bounded_response_plan(url: String, limit: usize) -> ExecutionPlan {
         ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-bounded-response".into(),
             candidate_id: None,
             provider_name: Some("provider_ops".into()),
@@ -9803,6 +9890,7 @@ mod tests {
         let execution_runtime = DirectSyncExecutionRuntime::new();
         let result = execution_runtime
             .execute_sync(&ExecutionPlan {
+                additional_headers: Vec::new(),
                 request_id: "req-redirect-2".into(),
                 candidate_id: None,
                 provider_name: Some("provider_oauth".into()),
@@ -9882,6 +9970,7 @@ mod tests {
         let execution_runtime = DirectSyncExecutionRuntime::new();
         let result = execution_runtime
             .execute_sync(&ExecutionPlan {
+                additional_headers: Vec::new(),
                 request_id: "req-relay-http1-1".into(),
                 candidate_id: None,
                 provider_name: Some("provider_ops".into()),
@@ -9956,6 +10045,7 @@ mod tests {
         let execution_runtime = DirectSyncExecutionRuntime::new();
         let result = execution_runtime
             .execute_sync(&ExecutionPlan {
+                additional_headers: Vec::new(),
                 request_id: "req-tls-1".into(),
                 candidate_id: Some("cand-1".into()),
                 provider_name: Some("claude".into()),
@@ -10003,6 +10093,7 @@ mod tests {
             extra: None,
         };
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-h2c-1".into(),
             candidate_id: Some("cand-h2c-1".into()),
             provider_name: Some("mock".into()),
@@ -10094,6 +10185,7 @@ mod tests {
 
         let result = DirectSyncExecutionRuntime::new()
             .execute_sync(&ExecutionPlan {
+                additional_headers: Vec::new(),
                 request_id: "req-h2c-wire-1".into(),
                 candidate_id: Some("cand-h2c-wire-1".into()),
                 provider_name: Some("mock".into()),
@@ -10367,6 +10459,7 @@ mod tests {
         for encoding in ["gzip", "zstd"] {
             let result = execution_runtime
                 .execute_sync(&ExecutionPlan {
+                    additional_headers: Vec::new(),
                     request_id: format!("req-{encoding}-1"),
                     candidate_id: Some("cand-1".into()),
                     provider_name: Some("openai".into()),
@@ -10432,6 +10525,7 @@ mod tests {
         let execution_runtime = DirectSyncExecutionRuntime::new();
         let result = execution_runtime
             .execute_sync(&ExecutionPlan {
+                additional_headers: Vec::new(),
                 request_id: "req-ttfb-1".into(),
                 candidate_id: Some("cand-1".into()),
                 provider_name: Some("openai".into()),

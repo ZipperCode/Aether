@@ -351,8 +351,8 @@ async fn invalid_or_control_text_on_a_bound_socket_does_not_poison_the_next_vali
 }
 
 #[tokio::test]
-async fn downstream_credentials_and_handshake_headers_do_not_reach_upstream() -> Result<(), BoxError>
-{
+async fn cliproxy_compat_preserves_excludes_but_not_downstream_credentials_on_upgrade(
+) -> Result<(), BoxError> {
     const QUERY_CREDENTIAL: &str = "downstream-query-secret";
     const COOKIE_CREDENTIAL: &str = "downstream-cookie-secret";
     const PROXY_CREDENTIAL: &str = "downstream-proxy-secret";
@@ -389,6 +389,13 @@ async fn downstream_credentials_and_handshake_headers_do_not_reach_upstream() ->
         "x-downstream-connection-secret",
         http::HeaderValue::from_static(CONNECTION_SECRET),
     );
+    for name in aether_contracts::CODEX_REPEATABLE_HEADERS {
+        for value in ["one,two", " ", "three"] {
+            request
+                .headers_mut()
+                .append(name, http::HeaderValue::from_static(value));
+        }
+    }
 
     let mut client = harness.connect_request(request).await?;
     client
@@ -399,6 +406,10 @@ async fn downstream_credentials_and_handshake_headers_do_not_reach_upstream() ->
     let handshakes = harness.upstream.observed_handshakes().await;
     assert_eq!(handshakes.len(), 1);
     let handshake = &handshakes[0];
+    for name in aether_contracts::CODEX_REPEATABLE_HEADERS {
+        let fields: Vec<_> = handshake.headers.get_all(name).iter().collect();
+        assert_eq!(fields, ["one,two", "three"]);
+    }
     assert_eq!(
         handshake.request_target, "/v1/responses?client_version=0.145.2",
         "benign query state must survive while the downstream credential is removed"
@@ -660,11 +671,20 @@ async fn upstream_drop_mid_turn_reports_an_error_and_settles_the_usage_row() -> 
 #[tokio::test]
 async fn provider_quota_exhaustion_transparently_retries_onto_another_key() -> Result<(), BoxError>
 {
-    let harness = Harness::start_with_fixture(
-        UpstreamBehavior::QuotaExhaustedThenComplete,
-        ProviderFixture::CodexKeyPair,
-    )
-    .await?;
+    assert_quota_rebind(UpstreamBehavior::QuotaExhaustedThenComplete).await
+}
+
+#[tokio::test]
+async fn cliproxy_compat_ws_sharing_limit_replays_on_another_key_before_output(
+) -> Result<(), BoxError> {
+    assert_quota_rebind(UpstreamBehavior::SharingLimit {
+        after_output: false,
+    })
+    .await
+}
+
+async fn assert_quota_rebind(behavior: UpstreamBehavior) -> Result<(), BoxError> {
+    let harness = Harness::start_with_fixture(behavior, ProviderFixture::CodexKeyPair).await?;
     let mut client = harness.connect().await?;
 
     client
@@ -741,6 +761,30 @@ async fn provider_quota_exhaustion_transparently_retries_onto_another_key() -> R
     );
 
     client.close(None).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cliproxy_compat_ws_sharing_limit_after_output_forwards_original_failure(
+) -> Result<(), BoxError> {
+    let harness = Harness::start_with_fixture(
+        UpstreamBehavior::SharingLimit { after_output: true },
+        ProviderFixture::CodexKeyPair,
+    )
+    .await?;
+    let mut client = harness.connect().await?;
+    client
+        .send(response_create(json!({"input": "do not replay"})))
+        .await?;
+    let delta = receive_event(&mut client, "response.output_text.delta").await?;
+    assert_eq!(delta["delta"], "already visible");
+    let failed = receive_event(&mut client, "response.failed").await?;
+    assert_eq!(failed, codex_sharing_limit_frame());
+    let audits = harness
+        .usage_audits_where(1, "failed shared account", |a| !is_pending(a))
+        .await?;
+    assert!(audits.iter().any(|a| a.status_code == Some(429)));
+    assert_eq!(harness.upstream.connections(), 1);
     Ok(())
 }
 
@@ -1227,6 +1271,9 @@ enum UpstreamBehavior {
     /// 第一轮刻意不发 `response.created`：任何标准 `response.*` 事件都会让
     /// codex adapter 把这一轮判成 replay-unsafe，透明重试就不会发生。
     QuotaExhaustedThenComplete,
+    SharingLimit {
+        after_output: bool,
+    },
     /// 把收到的 `input` 原样回显成一个 delta，再正常完成。
     ///
     /// 上游看到的是脱敏后的 body，所以回显出来的就是占位符——正是响应侧还原要处理
@@ -1360,10 +1407,19 @@ async fn run_mock_upstream(
                         let _ = send_mock_created(&mut socket, &response_id).await;
                         break;
                     }
-                    UpstreamBehavior::QuotaExhaustedThenComplete => {
+                    UpstreamBehavior::QuotaExhaustedThenComplete
+                    | UpstreamBehavior::SharingLimit { .. } => {
                         if turn == 1 {
-                            let _ =
-                                send_mock_event(&mut socket, codex_quota_exhausted_error()).await;
+                            let error = match state.behavior {
+                                UpstreamBehavior::SharingLimit { after_output } => {
+                                    if after_output {
+                                        let _ = send_mock_event(&mut socket, json!({"type": "response.output_text.delta", "delta": "already visible"})).await;
+                                    }
+                                    codex_sharing_limit_frame()
+                                }
+                                _ => codex_quota_exhausted_error(),
+                            };
+                            let _ = send_mock_event(&mut socket, error).await;
                             break;
                         }
                         if send_mock_turn(&mut socket, &response_id).await.is_err() {
@@ -1431,6 +1487,12 @@ fn codex_quota_exhausted_error() -> Value {
             "resets_in_seconds": 3_600
         }
     })
+}
+
+fn codex_sharing_limit_frame() -> Value {
+    json!({"type": "response.failed", "status": 400, "response": {"status": "failed", "error": {
+        "type": "invalid_request_error", "code": "subscription_sharing_usage_limit_exceeded", "resets_in_seconds": 3600
+    }}})
 }
 
 async fn send_mock_created(socket: &mut WebSocket, response_id: &str) -> Result<(), axum::Error> {

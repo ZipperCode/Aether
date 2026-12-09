@@ -264,6 +264,7 @@ async fn execute_grok_quota_plan(
         "false".to_string(),
     );
     let plan = ExecutionPlan {
+        additional_headers: Vec::new(),
         request_id: format!("grok-quota:{}", transport.key.id),
         candidate_id: None,
         provider_name: Some("grok".to_string()),

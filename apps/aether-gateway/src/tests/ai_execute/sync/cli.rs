@@ -315,6 +315,11 @@ async fn gateway_executes_openai_responses_sync_via_local_decision_gate_with_loc
                 let raw_body = to_bytes(body, usize::MAX).await.expect("body should read");
                 let payload: serde_json::Value = serde_json::from_slice(&raw_body)
                     .expect("execution runtime payload should parse");
+                assert_eq!(payload["headers"]["x-codex-exclude"], "a,b");
+                assert_eq!(
+                    payload["additional_headers"],
+                    json!([["x-codex-exclude", "tail"]])
+                );
                 *seen_execution_runtime_inner
                     .lock()
                     .expect("mutex should lock") = Some(SeenExecutionRuntimeSyncRequest {
@@ -476,6 +481,9 @@ async fn gateway_executes_openai_responses_sync_via_local_decision_gate_with_loc
             format!("Bearer {client_api_key}"),
         )
         .header("x-client-rename", "rename-openai-cli")
+        .header("x-codex-exclude", "a,b")
+        .header("x-codex-exclude", " ")
+        .header("x-codex-exclude", "tail")
         .header("x-drop-me", "drop-openai-cli")
         .header(TRACE_ID_HEADER, "trace-openai-cli-local-123")
         .body("{\"model\":\"gpt-5\",\"input\":\"hello\",\"metadata\":{\"client\":\"desktop-openai-cli\"},\"store\":false}")

@@ -122,10 +122,14 @@ pub(crate) async fn analyze_local_candidate_failover_sync(
     }
 
     if let Some(error) = result.error.as_ref() {
-        if !error.retryable && !error.failover_recommended {
-            // An explicit execution error still owns the request-level stop
-            // decision, but a quota payload nested in the same response must
-            // remain available for the Key scheduling effect.
+        if !error.retryable
+            && !error.failover_recommended
+            && !analysis
+                .quota_exhaustion
+                .is_some_and(|quota| quota.is_codex_subscription_sharing())
+        {
+            // A generic non-retryable upstream 400 cannot override a confirmed resettable
+            // Codex sharing limit. Other explicit execution errors retain their stop behavior.
             return LocalFailoverAnalysis {
                 classification: LocalFailoverClassification::StopExecutionError,
                 decision: LocalFailoverDecision::StopLocalFailover,
@@ -489,6 +493,7 @@ mod tests {
 
     fn sample_plan() -> aether_contracts::ExecutionPlan {
         aether_contracts::ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-1".to_string(),
             candidate_id: Some("cand-1".to_string()),
             provider_name: Some("provider-1".to_string()),

@@ -171,6 +171,7 @@ pub fn build_ai_execution_plan_from_decision(
     let content_encoding = explicit_content_encoding
         .or_else(|| infer_ai_execution_plan_content_encoding(&parts, request_gzip.as_ref()));
     ExecutionPlan {
+        additional_headers: std::mem::take(&mut payload.additional_headers),
         request_id: parts.core.request_id,
         candidate_id: payload.candidate_id.take(),
         provider_name: payload.provider_name.take(),
@@ -243,6 +244,7 @@ pub fn build_ai_execution_decision_from_plan(
     parts: AiExecutionDecisionFromPlanParts,
 ) -> AiExecutionDecision {
     let ExecutionPlan {
+        additional_headers,
         request_id,
         candidate_id,
         provider_name,
@@ -279,6 +281,7 @@ pub fn build_ai_execution_decision_from_plan(
     } = body;
 
     AiExecutionDecision {
+        additional_headers,
         action: parts.action,
         decision_kind: parts.decision_kind,
         execution_strategy: Some(ai_execution_strategy_for_formats(
@@ -706,6 +709,7 @@ mod tests {
     #[test]
     fn build_ai_execution_decision_from_plan_maps_plan_fields() {
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "plan-request".to_string(),
             candidate_id: Some("candidate-1".to_string()),
             provider_name: Some("provider".to_string()),
@@ -757,6 +761,7 @@ mod tests {
     #[test]
     fn plan_decision_round_trip_preserves_raw_body_content_encoding() {
         let original = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "plan-request".to_string(),
             candidate_id: Some("candidate-1".to_string()),
             provider_name: Some("provider".to_string()),
@@ -838,6 +843,7 @@ mod tests {
 
     fn test_decision() -> AiExecutionDecision {
         AiExecutionDecision {
+            additional_headers: Vec::new(),
             action: "sync".to_string(),
             decision_kind: Some("test".to_string()),
             execution_strategy: None,

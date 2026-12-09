@@ -449,6 +449,7 @@ mod tests {
 
     fn test_stream_plan(request_id: &str) -> ExecutionPlan {
         ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: request_id.to_string(),
             candidate_id: None,
             provider_name: Some("Anthropic".to_string()),

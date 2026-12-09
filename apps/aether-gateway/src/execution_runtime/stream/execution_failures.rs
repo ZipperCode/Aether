@@ -648,6 +648,16 @@ pub(super) async fn handle_prefetch_provider_private_stream_error(
     retry_scope_out: Option<&mut AiAttemptRetryScope>,
     retry_fallback_out: Option<&mut Option<Response<Body>>>,
 ) -> Result<Option<Response<Body>>, GatewayError> {
+    let sharing_status = crate::orchestration::codex_subscription_sharing_status(
+        state,
+        plan,
+        report_context.as_ref(),
+        upstream_status_code,
+        Some(&body_json),
+    )
+    .await;
+    let sharing_limit = sharing_status == 429 && (200..300).contains(&upstream_status_code);
+    let status_code = if sharing_limit { 429 } else { status_code };
     let upstream_headers = headers.clone();
     headers.remove("content-encoding");
     headers.remove("content-length");
@@ -688,11 +698,29 @@ pub(super) async fn handle_prefetch_provider_private_stream_error(
         }
         if failure_disposition.preserve_upstream_error {
             if let Some(retry_fallback) = retry_fallback_out {
-                *retry_fallback = Some(attach_control_metadata_headers(
-                    crate::api::response::build_client_response_from_parts(
+                let (fallback_status, fallback_headers, fallback_body) = if sharing_limit {
+                    // No SSE bytes have been committed. Return the structured 429, not
+                    // the upstream's misleading bootstrap 200, if this was the last account.
+                    (
+                        status_code,
+                        &payload.headers,
+                        Body::from(
+                            serde_json::to_vec(&payload.body_json)
+                                .map_err(|error| GatewayError::Internal(error.to_string()))?,
+                        ),
+                    )
+                } else {
+                    (
                         upstream_status_code,
                         &upstream_headers,
                         Body::from(buffered_body.to_vec()),
+                    )
+                };
+                *retry_fallback = Some(attach_control_metadata_headers(
+                    crate::api::response::build_client_response_from_parts(
+                        fallback_status,
+                        fallback_headers,
+                        fallback_body,
                         trace_id,
                         Some(decision),
                     )?,
@@ -951,7 +979,7 @@ pub(super) async fn submit_midstream_stream_failure(
     telemetry: Option<ExecutionTelemetry>,
     buffered_body: &[u8],
     started_at_unix_ms: u64,
-    failure: StreamFailureReport,
+    mut failure: StreamFailureReport,
 ) {
     let background_report_kind =
         direct_stream_finalize_kind.and_then(resolve_core_error_background_report_kind);
@@ -959,6 +987,20 @@ pub(super) async fn submit_midstream_stream_failure(
     let report_kind =
         background_report_kind.unwrap_or_else(|| "execution_runtime_stream_error".to_string());
 
+    if failure.provider_body_json.is_some() {
+        let normalized = crate::orchestration::codex_subscription_sharing_status(
+            state,
+            plan,
+            report_context.as_ref(),
+            failure.status_code,
+            failure.provider_body_json.as_ref(),
+        )
+        .await;
+        if normalized != failure.status_code {
+            failure.status_code = normalized;
+            failure.upstream_status_code = Some(normalized);
+        }
+    }
     let candidate_status_code = failure.upstream_status_code;
     let payload = build_stream_failure_sync_payload(
         trace_id,

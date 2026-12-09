@@ -4736,6 +4736,7 @@ mod tests {
 
     fn windsurf_plan() -> ExecutionPlan {
         ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-windsurf".to_string(),
             candidate_id: Some("cand-windsurf".to_string()),
             provider_name: Some("Windsurf".to_string()),

@@ -272,6 +272,10 @@ where
     type Exhaustion = crate::executor::LocalExecutionExhaustion;
     type Error = GatewayError;
 
+    async fn should_skip_credential(&self, attempt: &T) -> Result<bool, Self::Error> {
+        Ok(codex_quota_blocks_http_attempt(self.state, attempt).await)
+    }
+
     async fn should_skip_attempt(&self, attempt: &T) -> Result<bool, Self::Error> {
         if pause_blocks_attempt(self.state, self.transfer_tracker, attempt).await {
             return Ok(true);
@@ -1012,6 +1016,31 @@ fn log_provider_transfer_limit_reached(
     );
 }
 
+async fn codex_quota_blocks_http_attempt<Attempt: AiExecutionAttempt>(
+    state: &AppState,
+    attempt: &Attempt,
+) -> bool {
+    let provider_type = attempt
+        .report_context_ref()
+        .and_then(|report| report.pointer("/local_failover_policy/provider_type"))
+        .and_then(serde_json::Value::as_str);
+    let plan = attempt.execution_plan();
+    match crate::orchestration::codex_quota_breaker_blocks_candidate(
+        state,
+        provider_type,
+        Some(&plan.key_id),
+        &plan.headers,
+    )
+    .await
+    {
+        Ok(blocked) => blocked,
+        Err(error) => {
+            crate::orchestration::log_codex_quota_breaker_check_failure(&error);
+            false
+        }
+    }
+}
+
 async fn pause_blocks_attempt<Attempt: AiExecutionAttempt>(
     state: &AppState,
     tracker: &ProviderTransferTracker,
@@ -1177,6 +1206,12 @@ where
             source.skip_provider(provider_id.as_str()).await?;
             continue;
         }
+        if port.should_skip_credential(&attempt).await? {
+            let key_id = attempt.execution_plan().key_id.clone();
+            port.mark_unused_attempts(vec![attempt]).await?;
+            source.skip_credential(&key_id).await?;
+            continue;
+        }
         port.record_attempt_started(&attempt).await?;
         let execute_started_at = std::time::Instant::now();
         let execution = match port.execute_attempt(&attempt).await {
@@ -1320,6 +1355,10 @@ where
     type Response = Response<Body>;
     type Exhaustion = crate::executor::LocalExecutionExhaustion;
     type Error = GatewayError;
+
+    async fn should_skip_credential(&self, attempt: &T) -> Result<bool, Self::Error> {
+        Ok(codex_quota_blocks_http_attempt(self.state, attempt).await)
+    }
 
     async fn should_skip_attempt(&self, attempt: &T) -> Result<bool, Self::Error> {
         if pause_blocks_attempt(self.state, self.transfer_tracker, attempt).await {
@@ -3300,6 +3339,7 @@ mod tests {
 
     fn test_plan(timeouts: Option<ExecutionTimeouts>) -> ExecutionPlan {
         ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req_watchdog".to_string(),
             candidate_id: Some("cand_watchdog".to_string()),
             provider_name: Some("provider".to_string()),

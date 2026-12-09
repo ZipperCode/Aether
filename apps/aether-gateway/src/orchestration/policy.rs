@@ -85,6 +85,17 @@ pub(crate) async fn resolve_local_failover_policy(
             provider_type: "antigravity".to_string(),
             ..LocalFailoverPolicy::default()
         },
+        Ok(None) | Err(_)
+            if report_context
+                .and_then(|report| report.pointer("/local_failover_policy/provider_type"))
+                .and_then(Value::as_str)
+                .is_some_and(|ty| ty.eq_ignore_ascii_case("codex")) =>
+        {
+            LocalFailoverPolicy {
+                provider_type: "codex".to_string(),
+                ..LocalFailoverPolicy::default()
+            }
+        }
         Ok(None) | Err(_) => LocalFailoverPolicy::default(),
     };
     let routing_policy =

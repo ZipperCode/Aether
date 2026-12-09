@@ -54,7 +54,9 @@ pub(crate) use self::classifier::{
 pub(crate) use self::codex_quota_breaker::{
     clear_codex_quota_breaker_after_refresh, codex_account_id_from_headers,
     codex_model_quota_exhaustion_reset_at, codex_quota_breaker_blocks_candidate,
-    codex_quota_exhaustion_reset_at, install_codex_quota_exhaustion_breaker,
+    codex_quota_exhaustion_reset_at, codex_subscription_sharing_error,
+    codex_subscription_sharing_metadata, codex_subscription_sharing_status,
+    codex_subscription_sharing_terminal, install_codex_quota_exhaustion_breaker,
     log_codex_quota_breaker_check_failure, log_codex_quota_breaker_install_failure,
 };
 pub(crate) use self::effects::{

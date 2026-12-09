@@ -88,6 +88,11 @@ where
         attempt: &Attempt,
     ) -> Result<AiAttemptExecutionOutcome<Self::Response>, Self::Error>;
 
+    /// A depleted account excludes this credential, not the provider's other candidates.
+    async fn should_skip_credential(&self, _attempt: &Attempt) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
+
     async fn should_skip_attempt(&self, _attempt: &Attempt) -> Result<bool, Self::Error> {
         Ok(false)
     }
@@ -139,6 +144,7 @@ where
         };
         if retry_filters.iter().any(|filter| filter.matches(&attempt))
             || port.should_skip_attempt(&attempt).await?
+            || port.should_skip_credential(&attempt).await?
         {
             port.mark_unused_attempts(vec![attempt]).await?;
             continue;
@@ -495,6 +501,7 @@ mod tests {
         TestAttempt {
             id,
             plan: aether_contracts::ExecutionPlan {
+                additional_headers: Vec::new(),
                 request_id: format!("request-{id}"),
                 candidate_id: Some(id.to_string()),
                 provider_name: Some("provider".to_string()),

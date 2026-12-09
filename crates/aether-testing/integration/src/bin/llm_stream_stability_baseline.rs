@@ -948,6 +948,7 @@ fn chunk_delay_for(
 fn relay_envelope(config: &LlmStreamStabilityConfig, stream_index: usize) -> Vec<u8> {
     let request_timeout = config.effective_request_timeout();
     let meta = protocol::RequestMeta {
+        additional_headers: Vec::new(),
         method: "POST".to_string(),
         url: "https://llm-stream-stability.example/v1/chat/completions".to_string(),
         headers: HashMap::from([

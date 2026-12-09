@@ -1015,6 +1015,7 @@ pub(super) fn build_provider_quota_execution_plan(
             body_ref: None,
         });
     ExecutionPlan {
+        additional_headers: Vec::new(),
         request_id,
         candidate_id: None,
         provider_name: Some(provider_name),

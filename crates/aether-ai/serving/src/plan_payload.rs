@@ -84,6 +84,7 @@ mod tests {
 
     fn test_plan() -> ExecutionPlan {
         ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req_1".to_string(),
             candidate_id: None,
             provider_name: Some("provider".to_string()),

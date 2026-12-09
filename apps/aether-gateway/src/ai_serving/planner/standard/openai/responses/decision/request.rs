@@ -182,6 +182,7 @@ pub(crate) struct LocalOpenAiResponsesCandidatePayloadParts {
     pub(super) provider_api_format: String,
     pub(super) provider_request_body: Value,
     pub(super) provider_request_headers: BTreeMap<String, String>,
+    pub(super) additional_headers: Vec<(String, String)>,
     pub(super) upstream_url: String,
     pub(super) execution_strategy: ExecutionStrategy,
     pub(super) conversion_mode: ConversionMode,
@@ -807,6 +808,7 @@ pub(crate) async fn resolve_local_openai_responses_candidate_payload_parts_with_
             return Ok(None);
         };
         crate::ai_serving::transport::StandardProviderRequestHeaders {
+            additional_headers: Vec::new(),
             headers,
             auth_header: auth_header.clone(),
             auth_value: auth_value.clone(),
@@ -910,6 +912,7 @@ pub(crate) async fn resolve_local_openai_responses_candidate_payload_parts_with_
     );
 
     Ok(Some(LocalOpenAiResponsesCandidatePayloadParts {
+        additional_headers: resolved_headers.additional_headers,
         auth_header: resolved_headers.auth_header,
         auth_value: resolved_headers.auth_value,
         mapped_model,
@@ -1068,6 +1071,7 @@ async fn build_antigravity_openai_responses_payload_parts(
         ai_local_execution_contract_for_formats(client_api_format, provider_api_format);
 
     Some(LocalOpenAiResponsesCandidatePayloadParts {
+        additional_headers: Vec::new(),
         auth_header: resolved.headers.auth_header,
         auth_value: resolved.headers.auth_value,
         mapped_model,
@@ -1220,6 +1224,7 @@ async fn build_gemini_cli_openai_responses_payload_parts(
         ai_local_execution_contract_for_formats(client_api_format, provider_api_format);
 
     Some(LocalOpenAiResponsesCandidatePayloadParts {
+        additional_headers: Vec::new(),
         auth_header: resolved.headers.auth_header,
         auth_value: resolved.headers.auth_value,
         mapped_model,
@@ -1350,6 +1355,7 @@ async fn build_windsurf_openai_responses_payload_parts(
         ai_local_execution_contract_for_formats(client_api_format, provider_api_format);
 
     Some(LocalOpenAiResponsesCandidatePayloadParts {
+        additional_headers: Vec::new(),
         auth_header,
         auth_value,
         mapped_model,
@@ -1562,6 +1568,7 @@ async fn resolve_openai_responses_to_openai_image_payload_parts(
         ai_local_execution_contract_for_formats(spec_metadata.api_format, provider_api_format);
 
     Some(LocalOpenAiResponsesCandidatePayloadParts {
+        additional_headers: Vec::new(),
         auth_header: prepared_candidate.auth_header,
         auth_value: prepared_candidate.auth_value,
         mapped_model: prepared_candidate.mapped_model,
@@ -2048,6 +2055,7 @@ async fn build_kiro_openai_responses_payload_parts(
     );
 
     Ok(Some(LocalOpenAiResponsesCandidatePayloadParts {
+        additional_headers: Vec::new(),
         auth_header,
         auth_value,
         mapped_model,

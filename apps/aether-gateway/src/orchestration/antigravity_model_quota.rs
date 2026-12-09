@@ -1281,6 +1281,35 @@ mod tests {
     }
 
     #[test]
+    fn cliproxy_compat_localized_reset_sets_deadline_but_not_quota_scope() {
+        let mut body = json!({"error": {"details": [{
+            "@type": "type.googleapis.com/google.rpc.LocalizedMessage",
+            "locale": "en-US",
+            "message": "Quota resets in 2h30m."
+        }]}});
+        assert!(classify_antigravity_model_quota_exhaustion(
+            "antigravity",
+            429,
+            Some(&body.to_string())
+        )
+        .is_none());
+        body["error"]["details"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "QUOTA_EXHAUSTED"
+            }));
+        let body = body.to_string();
+        assert!(
+            classify_antigravity_model_quota_exhaustion("antigravity", 429, Some(&body)).is_some()
+        );
+        assert_eq!(
+            antigravity_model_quota_deadline_unix_secs(None, Some(&body), 300, 1_000),
+            10_000
+        );
+    }
+
+    #[test]
     fn deadline_prefers_upstream_reset_then_configured_fallback() {
         let headers =
             std::collections::BTreeMap::from([("retry-after".to_string(), "42".to_string())]);

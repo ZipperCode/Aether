@@ -241,7 +241,7 @@ pub(super) async fn relay_bound_connection(
                 };
                 let parsed_upstream_frame = match &upstream_message {
                     WreqWsMessage::Text(text) => {
-                        ParsedResponsesWebSocketFrame::parse(text.as_str()).ok()
+                        ParsedResponsesWebSocketFrame::parse_for_adapter(text.as_str(), bound.adapter.kind()).ok()
                     }
                     _ => None,
                 };

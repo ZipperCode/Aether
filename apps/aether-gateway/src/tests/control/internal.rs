@@ -251,6 +251,7 @@ fn relay_request_meta(
     stream_first_byte_timeout_ms: Option<u64>,
 ) -> RequestMeta {
     RequestMeta {
+        additional_headers: Vec::new(),
         provider_id: Some("provider-1".to_string()),
         endpoint_id: Some("endpoint-1".to_string()),
         key_id: Some("key-1".to_string()),

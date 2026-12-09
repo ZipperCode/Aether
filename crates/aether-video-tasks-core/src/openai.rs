@@ -323,6 +323,7 @@ impl OpenAiVideoTaskSeed {
 
         Some(LocalVideoTaskContentAction::StreamPlan(Box::new(
             ExecutionPlan {
+                additional_headers: Vec::new(),
                 request_id: trace_id.to_string(),
                 candidate_id: None,
                 provider_name: self.transport.provider_name.clone(),
@@ -431,6 +432,7 @@ impl OpenAiVideoTaskSeed {
 
         Some(LocalVideoTaskFollowUpPlan {
             plan: ExecutionPlan {
+                additional_headers: Vec::new(),
                 request_id: trace_id.to_string(),
                 candidate_id: None,
                 provider_name: self.transport.provider_name.clone(),
@@ -500,6 +502,7 @@ impl OpenAiVideoTaskSeed {
         headers.remove("content-length");
 
         Some(ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: trace_id.to_string(),
             candidate_id: None,
             provider_name: self.transport.provider_name.clone(),
@@ -563,6 +566,7 @@ impl OpenAiVideoTaskSeed {
 
         Some(LocalVideoTaskFollowUpPlan {
             plan: ExecutionPlan {
+                additional_headers: Vec::new(),
                 request_id: trace_id.to_string(),
                 candidate_id: None,
                 provider_name: self.transport.provider_name.clone(),
@@ -661,6 +665,7 @@ impl OpenAiVideoTaskSeed {
 
         Some(LocalVideoTaskFollowUpPlan {
             plan: ExecutionPlan {
+                additional_headers: Vec::new(),
                 request_id: trace_id.to_string(),
                 candidate_id: None,
                 provider_name: self.transport.provider_name.clone(),

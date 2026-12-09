@@ -7114,6 +7114,14 @@ async fn execute_stream_from_frame_stream_with_retry_scope(
             } else {
                 decode_stream_error_body(&headers, &provider_error_body)
             };
+        let status_code = crate::orchestration::codex_subscription_sharing_status(
+            state,
+            &plan,
+            report_context.as_ref(),
+            status_code,
+            provider_body_json.as_ref(),
+        )
+        .await;
         let client_status_code = stream_client_error_status_code_for_upstream_status(status_code);
         let wrapped_binary_body_json = if provider_private_error_decoded {
             None
@@ -10260,6 +10268,7 @@ pub(crate) mod tests {
 
     fn direct_stream_test_plan(request_id: &str, url: String) -> ExecutionPlan {
         ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: request_id.to_string(),
             candidate_id: Some(format!("candidate-{request_id}")),
             provider_name: Some("codex".to_string()),
@@ -10422,6 +10431,7 @@ pub(crate) mod tests {
 
     fn codex_cyber_policy_plan(request_id: &str) -> ExecutionPlan {
         ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: request_id.to_string(),
             candidate_id: Some(format!("candidate-{request_id}")),
             provider_name: Some("codex".to_string()),
@@ -10451,12 +10461,15 @@ pub(crate) mod tests {
         }
     }
 
+    const CYBER_FAILURE_SSE: &str = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"type\":\"invalid_request\",\"message\":\"cyber policy rejected the request\",\"code\":\"cyber_policy_violation\",\"param\":\"input\"}}}\n\n";
+
     /// 构造 Responses 失败流；可选择现场裸错误，或控制标准终端错误前是否已有客户端可见事件。
-    async fn execute_prefetched_codex_cyber_policy_failure(
+    async fn execute_prefetched_codex_failure(
+        upstream_error: &'static str,
         continue_failover: bool,
         include_opaque_event: bool,
         bare_error: bool,
-    ) -> Option<axum::http::Response<Body>> {
+    ) -> AiAttemptExecutionOutcome<axum::http::Response<Body>> {
         let request_id = if continue_failover {
             "req-cyber-policy-retry"
         } else {
@@ -10477,7 +10490,6 @@ pub(crate) mod tests {
             "event: response.created\ndata: {\"type\":\"response.created\"}\n\n"
         };
         let upstream_opaque = "event: response.future.delta\ndata: {\"type\":\"response.future.delta\",\"sequence_number\":7,\"future_field\":{\"enabled\":true}}\n\n";
-        let upstream_error = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"type\":\"invalid_request\",\"message\":\"cyber policy rejected the request\",\"code\":\"cyber_policy_violation\",\"param\":\"input\"}}}\n\n";
         let frame_stream = stream! {
             yield Ok::<Bytes, std::io::Error>(ndjson_frame(StreamFrame {
                 frame_type: StreamFrameType::Headers,
@@ -10519,7 +10531,9 @@ pub(crate) mod tests {
         }
         .boxed();
 
-        execute_stream_from_frame_stream(
+        let mut scope = AiAttemptRetryScope::Provider;
+        let mut fallback_response = None;
+        let response = execute_stream_from_frame_stream_with_retry_scope(
             &state,
             plan,
             &format!("trace-{request_id}"),
@@ -10542,10 +10556,21 @@ pub(crate) mod tests {
             RequestStageTrace::from_env(),
             true,
             frame_stream,
+            false,
+            None,
+            Some(&mut scope),
+            Some(&mut fallback_response),
             None,
         )
         .await
-        .expect("execution should succeed")
+        .expect("execution should succeed");
+        match response {
+            Some(response) => AiAttemptExecutionOutcome::Responded(response),
+            None => AiAttemptExecutionOutcome::Retry {
+                scope,
+                fallback_response,
+            },
+        }
     }
 
     async fn execute_prefetched_transport_failure(
@@ -11334,6 +11359,7 @@ pub(crate) mod tests {
     /// 构造测试用原生 Anthropic SSE 计划，验证其语义门不受 Gemini 分支影响。
     pub(super) fn native_anthropic_stream_plan(request_id: &str) -> ExecutionPlan {
         ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: request_id.to_string(),
             candidate_id: Some(format!("candidate-{request_id}")),
             provider_name: Some("custom".to_string()),
@@ -11367,6 +11393,7 @@ pub(crate) mod tests {
     /// 构造 Antigravity Gemini SSE 测试计划，固定为 Responses 客户端的跨格式路径。
     fn antigravity_gemini_stream_plan(request_id: &str) -> ExecutionPlan {
         ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: request_id.to_string(),
             candidate_id: Some(format!("candidate-{request_id}")),
             provider_name: Some("antigravity".to_string()),
@@ -14070,12 +14097,127 @@ pub(crate) mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn cliproxy_compat_http_400_skips_sibling_key_but_serves_another_account() {
+        use crate::execution_runtime::antigravity_signature::tests::signature_server_with_rejection;
+        use crate::executor::{execute_sync_plan_and_reports, LocalExecutionRequestOutcome};
+
+        let body = json!({"error": {"type": "invalid_request_error", "code": "subscription_sharing_usage_limit_exceeded", "resets_in_seconds": 90}});
+        let server = signature_server_with_rejection(false, vec![400, 200], body).await;
+        use aether_data_contracts::repository::provider_catalog::ProviderCatalogWriteRepository;
+
+        let mut attempts = Vec::new();
+        for (index, account) in ["depleted", "depleted", "independent"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut plan = codex_cyber_policy_plan("sharing-http");
+            plan.key_id = format!("key-{index}");
+            plan.candidate_id = Some(format!("candidate-{index}"));
+            plan.url = server.url.clone();
+            plan.stream = false;
+            plan.body = RequestBody::from_json(json!({"model": "test", "input": "ping"}));
+            plan.headers
+                .insert("chatgpt-account-id".into(), account.into());
+            plan.headers
+                .insert("authorization".into(), format!("Bearer test-{index}"));
+            let report_context = Some(json!({"local_failover_policy": {"provider_type": "codex"},
+                "request_id": plan.request_id, "candidate_id": plan.candidate_id, "candidate_index": index,
+                "retry_index": 0, "key_id": plan.key_id, "provider_request_headers": {"chatgpt-account-id": account},
+                "provider_api_format": plan.provider_api_format, "client_api_format": plan.client_api_format}));
+            attempts.push(aether_ai_serving::AiSyncAttempt {
+                plan,
+                report_kind: None,
+                report_context,
+            });
+        }
+        let catalog = provider_catalog_for_plan(&attempts[0].plan, None);
+        for attempt in &attempts[1..] {
+            let plan = &attempt.plan;
+            let key = StoredProviderCatalogKey::new(
+                plan.key_id.clone(),
+                plan.provider_id.clone(),
+                plan.key_id.clone(),
+                "api_key".into(),
+                None,
+                true,
+            )
+            .unwrap();
+            catalog.create_key(&key).await.unwrap();
+        }
+        let state = AppState::new().unwrap().with_data_state_for_tests(
+            crate::data::GatewayDataState::with_request_candidate_and_usage_repository_for_tests(
+                Arc::new(InMemoryRequestCandidateRepository::default()),
+                Arc::new(InMemoryUsageReadRepository::default()),
+            )
+            .with_provider_catalog_reader(Arc::new(catalog))
+            .with_encryption_key_for_tests(DEVELOPMENT_ENCRYPTION_KEY),
+        );
+        let (parts, _) = http::Request::builder()
+            .uri("/v1/responses")
+            .body(())
+            .unwrap()
+            .into_parts();
+        let outcome = Box::pin(execute_sync_plan_and_reports(
+            &state,
+            &parts,
+            "sharing-http",
+            &test_decision(),
+            "openai_responses_sync",
+            attempts,
+        ))
+        .await
+        .unwrap();
+        let LocalExecutionRequestOutcome::Responded(response) = outcome else {
+            panic!("expected replacement response")
+        };
+        assert_eq!(response.status(), 200);
+        let requests = server.requests.lock().unwrap();
+        let accounts: Vec<_> = requests
+            .iter()
+            .map(|(headers, _)| headers["chatgpt-account-id"].to_str().unwrap())
+            .collect();
+        assert_eq!(accounts, ["depleted", "independent"]);
+    }
+
+    #[tokio::test]
+    async fn cliproxy_compat_codex_sse_sharing_limit_retries_only_before_output() {
+        const ERROR: &str = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"code\":\"subscription_sharing_usage_limit_exceeded\",\"resets_in_seconds\":45}}\n\n";
+        let AiAttemptExecutionOutcome::Retry {
+            scope,
+            fallback_response: Some(error),
+        } = execute_prefetched_codex_failure(ERROR, false, false, false).await
+        else {
+            panic!("expected precommit sharing failure to retain a retry fallback");
+        };
+        assert_eq!(scope, AiAttemptRetryScope::Credential);
+        assert_eq!(error.status(), 429);
+        let fallback = to_bytes(error.into_body(), 4096).await.unwrap();
+        let fallback: Value = serde_json::from_slice(&fallback).unwrap();
+        assert_eq!(
+            fallback["error"]["code"],
+            "subscription_sharing_usage_limit_exceeded"
+        );
+        let AiAttemptExecutionOutcome::Responded(response) =
+            execute_prefetched_codex_failure(ERROR, false, true, false).await
+        else {
+            panic!("a committed stream must not replay");
+        };
+        assert_eq!(response.status(), 200);
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert!(text.contains("response.future.delta"));
+        assert!(text.ends_with(ERROR));
+    }
+
     /// 验证同格式 Responses 的不透明事件和 terminal error 在 observer 后仍逐字返回。
     #[tokio::test]
     async fn prefetched_codex_cyber_policy_violation_stops_failover_by_default() {
-        let response = execute_prefetched_codex_cyber_policy_failure(false, true, false)
-            .await
-            .expect("default Codex cyber policy handling should return the provider error");
+        let AiAttemptExecutionOutcome::Responded(response) =
+            execute_prefetched_codex_failure(CYBER_FAILURE_SSE, false, true, false).await
+        else {
+            panic!("default Codex cyber policy handling should return the provider error");
+        };
 
         assert_eq!(response.status().as_u16(), 200);
         let body = to_bytes(response.into_body(), usize::MAX)
@@ -14097,23 +14239,19 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn prefetched_codex_cyber_policy_violation_retries_when_routing_strategy_is_enabled() {
-        assert!(
-            execute_prefetched_codex_cyber_policy_failure(true, false, false)
-                .await
-                .is_none(),
-            "enabling cyber failover should retry the next candidate"
-        );
+        assert!(matches!(
+            execute_prefetched_codex_failure(CYBER_FAILURE_SSE, true, false, false).await,
+            AiAttemptExecutionOutcome::Retry { .. }
+        ));
     }
 
     /// 验证同格式 Responses 的首段裸错误会在提交客户端 HTTP 200 前进入既有候选重试。
     #[tokio::test]
     async fn same_format_responses_prefetch_retries_bare_error_before_committing_success() {
-        assert!(
-            execute_prefetched_codex_cyber_policy_failure(true, false, true)
-                .await
-                .is_none(),
-            "bare Responses error should retry before a client response is committed"
-        );
+        assert!(matches!(
+            execute_prefetched_codex_failure(CYBER_FAILURE_SSE, true, false, true).await,
+            AiAttemptExecutionOutcome::Retry { .. }
+        ));
     }
 
     #[tokio::test]
@@ -14755,6 +14893,7 @@ pub(crate) mod tests {
             "kiro_simulated_cache_enabled": true,
         });
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-kiro-cache-stream".into(),
             candidate_id: Some("cand-kiro-cache-stream".into()),
             provider_name: Some("Kiro".into()),
@@ -14871,6 +15010,7 @@ pub(crate) mod tests {
             "messages": second_messages
         });
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-kiro-cache-stream-long-tail".into(),
             candidate_id: Some("cand-kiro-cache-stream-long-tail".into()),
             provider_name: Some("Kiro".into()),
@@ -14977,6 +15117,7 @@ pub(crate) mod tests {
             "kiro_simulated_cache_enabled": true,
         });
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-kiro-non-cache".into(),
             candidate_id: Some("cand-kiro-non-cache".into()),
             provider_name: Some("Kiro".into()),
@@ -15097,6 +15238,7 @@ pub(crate) mod tests {
             "kiro_simulated_cache_enabled": true,
         });
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-kiro-existing-cache".into(),
             candidate_id: Some("cand-kiro-existing-cache".into()),
             provider_name: Some("Kiro".into()),
@@ -15176,6 +15318,7 @@ pub(crate) mod tests {
             "original_request_body": request_body,
         });
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-kiro-summary-cache-disabled".into(),
             candidate_id: Some("cand-kiro-summary-cache-disabled".into()),
             provider_name: Some("Kiro".into()),
@@ -15257,6 +15400,7 @@ pub(crate) mod tests {
             "kiro_simulated_cache_enabled": true
         });
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-kiro-billed-input".into(),
             candidate_id: Some("cand-kiro-billed-input".into()),
             provider_name: Some("Kiro".into()),
@@ -15336,6 +15480,7 @@ pub(crate) mod tests {
             ]
         });
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-kiro-seed".into(),
             candidate_id: Some("cand-kiro-seed".into()),
             provider_name: Some("Kiro".into()),
@@ -15396,6 +15541,7 @@ pub(crate) mod tests {
             ]
         });
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-kiro-cache-seed".into(),
             candidate_id: Some("cand-kiro-cache-seed".into()),
             provider_name: Some("Kiro".into()),
@@ -15468,6 +15614,7 @@ pub(crate) mod tests {
             ]
         });
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-kiro-cache-disabled".into(),
             candidate_id: Some("cand-kiro-cache-disabled".into()),
             provider_name: Some("Kiro".into()),
@@ -16390,6 +16537,7 @@ pub(crate) mod tests {
     #[test]
     fn strict_client_formats_disallow_proxy_generated_sse_control_blocks() {
         let mut plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-openai-keepalive".into(),
             candidate_id: Some("cand-openai-keepalive".into()),
             provider_name: Some("openai".into()),
@@ -16679,6 +16827,7 @@ pub(crate) mod tests {
                 ..UsageRuntimeConfig::default()
             });
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-responses-tool-midstream-error".into(),
             candidate_id: Some("cand-responses-tool-midstream-error".into()),
             provider_name: Some("openai".into()),
@@ -16817,6 +16966,7 @@ pub(crate) mod tests {
     async fn openai_image_stream_ignores_plan_total_timeout() {
         let state = AppState::new().expect("app state should build");
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-image-stream-timeout".into(),
             candidate_id: Some("cand-image-stream-timeout".into()),
             provider_name: Some("codex".into()),
@@ -16913,6 +17063,7 @@ pub(crate) mod tests {
                 ..UsageRuntimeConfig::default()
             });
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-windsurf-connect-error".into(),
             candidate_id: Some("cand-windsurf-connect-error".into()),
             provider_name: Some("windsurf".into()),
@@ -17061,6 +17212,7 @@ pub(crate) mod tests {
                 ..UsageRuntimeConfig::default()
             });
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-windsurf-connect-429".into(),
             candidate_id: Some("cand-windsurf-connect-429".into()),
             provider_name: Some("windsurf".into()),
@@ -17199,6 +17351,7 @@ pub(crate) mod tests {
                 ..UsageRuntimeConfig::default()
             });
             let plan = ExecutionPlan {
+                additional_headers: Vec::new(),
                 request_id: "req-client-drop-cancels-upstream".into(),
                 candidate_id: Some("cand-client-drop-cancels-upstream".into()),
                 provider_name: Some("openai".into()),
@@ -17415,6 +17568,7 @@ pub(crate) mod tests {
                 ..UsageRuntimeConfig::default()
             });
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-split-done-close-success".into(),
             candidate_id: Some("cand-split-done-close-success".into()),
             provider_name: Some("openai".into()),
@@ -17566,6 +17720,7 @@ pub(crate) mod tests {
                 ..UsageRuntimeConfig::default()
             });
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-image-done-close-success".into(),
             candidate_id: Some("cand-image-done-close-success".into()),
             provider_name: Some("openai".into()),
@@ -17740,6 +17895,7 @@ pub(crate) mod tests {
         let usage_repository = Arc::new(InMemoryUsageReadRepository::default());
         let request_candidate_repository = Arc::new(InMemoryRequestCandidateRepository::default());
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-live-stream-first-data".into(),
             candidate_id: Some("cand-live-stream-first-data".into()),
             provider_name: Some("openai".into()),
@@ -17907,6 +18063,7 @@ pub(crate) mod tests {
         let usage_repository = Arc::new(InMemoryUsageReadRepository::default());
         let request_candidate_repository = Arc::new(InMemoryRequestCandidateRepository::default());
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-live-stream-first-event".into(),
             candidate_id: Some("cand-live-stream-first-event".into()),
             provider_name: Some("openai".into()),
@@ -18055,6 +18212,7 @@ pub(crate) mod tests {
         });
 
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-remote-runtime-sync-json-stream".into(),
             candidate_id: Some("cand-remote-runtime-sync-json-stream".into()),
             provider_name: Some("openai".into()),
@@ -18170,6 +18328,7 @@ pub(crate) mod tests {
         let usage_repository = Arc::new(InMemoryUsageReadRepository::default());
         let request_candidate_repository = Arc::new(InMemoryRequestCandidateRepository::default());
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-remote-runtime-stream-redirect".into(),
             candidate_id: Some("cand-remote-runtime-stream-redirect".into()),
             provider_name: Some("ChatGPTWeb".into()),
@@ -18369,6 +18528,7 @@ pub(crate) mod tests {
         });
 
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-remote-runtime-image-sync-json-stream".into(),
             candidate_id: Some("cand-remote-runtime-image-sync-json-stream".into()),
             provider_name: Some("openai".into()),
@@ -18462,6 +18622,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn execute_execution_runtime_stream_sanitizes_local_tunnel_error_before_first_data() {
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-client-stream-error-1".into(),
             candidate_id: Some("cand-client-stream-error-1".into()),
             provider_name: Some("openai".into()),
@@ -18595,6 +18756,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn execute_execution_runtime_stream_emits_terminal_sse_error_event_after_body_started() {
         let plan = ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-client-stream-sse-error-1".into(),
             candidate_id: Some("cand-client-stream-sse-error-1".into()),
             provider_name: Some("openai".into()),

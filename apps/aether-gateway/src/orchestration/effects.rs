@@ -734,6 +734,50 @@ async fn record_scheduling_state_effect(
     context: LocalExecutionEffectContext<'_>,
     effect: LocalSchedulingStateEffect<'_>,
 ) {
+    if effect
+        .quota_exhaustion
+        .is_some_and(LocalQuotaExhaustionEvidence::is_codex_subscription_sharing)
+    {
+        // Unlike persistent billing exhaustion this is a resettable account limit. Use only
+        // the existing account/key breaker; never suspend the credential or invent a window.
+        if context
+            .report_context
+            .and_then(|ctx| ctx.pointer("/codex_websocket_rate_limits/subscription_sharing_limit"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            // The adapter observed the frame (including its embedded Retry-After). Its breaker
+            // must not be overwritten by a later settlement using HTTP headers only.
+            return;
+        }
+        let body = effect
+            .response_text
+            .and_then(|text| serde_json::from_str::<Value>(text).ok());
+        if let Some(error) = body
+            .as_ref()
+            .and_then(super::codex_subscription_sharing_error)
+        {
+            let retry_after = effect.headers.and_then(|headers| {
+                headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+                    .map(|(_, value)| value.as_str())
+            });
+            let metadata =
+                super::codex_subscription_sharing_metadata(error, retry_after, current_unix_secs());
+            if let Err(error) = super::install_codex_quota_exhaustion_breaker(
+                state,
+                context.report_context,
+                &metadata,
+                "subscription_sharing",
+            )
+            .await
+            {
+                super::log_codex_quota_breaker_install_failure(&error);
+            }
+        }
+        return;
+    }
     let Some(expected_fingerprint) = report_context_string_field(
         context.report_context,
         PROVIDER_KEY_CREDENTIAL_FINGERPRINT_REPORT_FIELD,
@@ -2918,6 +2962,7 @@ mod tests {
 
     fn sample_plan() -> ExecutionPlan {
         ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-1".to_string(),
             candidate_id: Some("cand-1".to_string()),
             provider_name: Some("openai".to_string()),
@@ -3071,6 +3116,7 @@ mod tests {
 
     fn sample_codex_plan() -> ExecutionPlan {
         ExecutionPlan {
+            additional_headers: Vec::new(),
             request_id: "req-codex-1".to_string(),
             candidate_id: Some("cand-codex-1".to_string()),
             provider_name: Some("codex".to_string()),

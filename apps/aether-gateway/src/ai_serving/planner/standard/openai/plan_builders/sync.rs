@@ -271,6 +271,7 @@ mod tests {
 
     fn sample_responses_payload() -> AiExecutionDecision {
         AiExecutionDecision {
+            additional_headers: Vec::new(),
             action: "sync".to_string(),
             decision_kind: Some("openai_responses_sync".to_string()),
             execution_strategy: None,
@@ -384,6 +385,7 @@ mod tests {
             .into_parts()
             .0;
         let payload = AiExecutionDecision {
+            additional_headers: Vec::new(),
             action: "sync".to_string(),
             decision_kind: Some("openai_chat_sync".to_string()),
             execution_strategy: None,
@@ -456,6 +458,7 @@ mod tests {
             .into_parts()
             .0;
         let payload = AiExecutionDecision {
+            additional_headers: Vec::new(),
             action: "sync".to_string(),
             decision_kind: Some("openai_chat_sync".to_string()),
             execution_strategy: None,

@@ -23,8 +23,9 @@ use wreq::ws::message::{CloseFrame as WreqCloseFrame, Message as WreqWsMessage};
 
 use crate::ai_serving::AiExecutionDecision;
 use crate::execution_runtime::transport::{
-    build_browser_wreq_client, build_request_headers, normalize_execution_proxy_url,
-    validate_execution_upstream_url, ExecutionSafeDnsResolver, ExecutionTransportControls,
+    append_codex_header_lines, build_browser_wreq_client, build_request_headers,
+    normalize_execution_proxy_url, validate_execution_upstream_url, ExecutionSafeDnsResolver,
+    ExecutionTransportControls,
 };
 use crate::frontdoor_loop_guard::gateway_frontdoor_self_loop_guard_error;
 use crate::handlers::proxy::websocket::session::{
@@ -64,8 +65,11 @@ pub(crate) async fn connect_upstream_websocket(
         errors.upstream_url_invalid,
         errors.frontdoor_self_loop,
     )?;
-    let headers =
-        websocket_handshake_headers(&decision.provider_request_headers, errors.headers_invalid)?;
+    let headers = websocket_handshake_headers(
+        &decision.provider_request_headers,
+        &decision.additional_headers,
+        errors.headers_invalid,
+    )?;
     let client = build_websocket_client(decision, errors)?;
     let response = client
         .websocket(upstream_url.as_str())
@@ -162,6 +166,7 @@ pub(crate) fn websocket_upstream_url(
 
 pub(crate) fn websocket_handshake_headers(
     provider_headers: &BTreeMap<String, String>,
+    additional_headers: &[(String, String)],
     invalid_code: &'static str,
 ) -> Result<HeaderMap, &'static str> {
     // `build_request_headers` already strips `Connection` itself. Read the
@@ -175,6 +180,7 @@ pub(crate) fn websocket_handshake_headers(
         .collect::<Vec<_>>();
     let mut headers =
         build_request_headers(provider_headers, None, false).map_err(|_| invalid_code)?;
+    append_codex_header_lines(&mut headers, additional_headers).map_err(|_| invalid_code)?;
     for name in connection_scoped_names {
         headers.remove(name);
     }
@@ -864,6 +870,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cliproxy_compat_upstream_upgrade_preserves_codex_field_lines() {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+        let listener = crate::test_support::bind_loopback_listener().await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upstream = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_hdr_async(stream, |request: &Request, response: Response| {
+                for name in aether_contracts::CODEX_REPEATABLE_HEADERS {
+                    let values: Vec<_> = request
+                        .headers()
+                        .get_all(name)
+                        .iter()
+                        .map(|v| v.to_str().unwrap())
+                        .collect();
+                    assert_eq!(values, ["a,b", "second"]);
+                }
+                Ok(response)
+            })
+            .await
+            .unwrap();
+        });
+        let decision: AiExecutionDecision = serde_json::from_value(serde_json::json!({
+            "action":"proxy", "upstream_url":format!("ws://{addr}/v1/responses"),
+            "provider_request_headers":{"x-codex-exclude":"a,b", "x-codex-exclude-stream-fields":"a,b"},
+            "additional_headers":[["x-codex-exclude","second"],["x-codex-exclude-stream-fields","second"]]
+        })).unwrap();
+        let errors = UpstreamWebSocketErrorCodes {
+            upstream_url_missing: "missing",
+            upstream_url_invalid: "invalid",
+            frontdoor_self_loop: "loop",
+            headers_invalid: "headers",
+            client_build_failed: "client",
+            proxy_invalid: "proxy",
+            tunnel_proxy_unsupported: "tunnel",
+            handshake_failed: "handshake",
+            upgrade_rejected: "rejected",
+            upgrade_failed: "upgrade",
+        };
+        let result = super::connect_upstream_websocket(
+            &decision,
+            crate::handlers::proxy::websocket::session::RESPONSES_WEBSOCKET_SESSION_LIMITS,
+            errors,
+        )
+        .await;
+        upstream.await.unwrap();
+        result.unwrap();
+    }
+
+    #[tokio::test]
     async fn websocket_client_build_defers_provider_dns_for_all_transport_profiles() {
         let errors = UpstreamWebSocketErrorCodes {
             upstream_url_missing: "missing",
@@ -1163,7 +1218,7 @@ mod tests {
             ("x-provider-header".to_string(), "safe".to_string()),
         ]);
 
-        let headers = websocket_handshake_headers(&provider_headers, "invalid")
+        let headers = websocket_handshake_headers(&provider_headers, &[], "invalid")
             .expect("provider headers should be valid");
 
         assert_eq!(

@@ -28,7 +28,18 @@ pub(super) struct ParsedResponsesWebSocketFrame<'a> {
 }
 
 impl<'a> ParsedResponsesWebSocketFrame<'a> {
+    #[cfg(test)]
     pub(super) fn parse(raw_text: &'a str) -> serde_json::Result<Self> {
+        Self::parse_for_adapter(
+            raw_text,
+            crate::orchestration::ResponsesWebSocketAdapter::Standard,
+        )
+    }
+
+    pub(super) fn parse_for_adapter(
+        raw_text: &'a str,
+        adapter: crate::orchestration::ResponsesWebSocketAdapter,
+    ) -> serde_json::Result<Self> {
         let event = serde_json::from_str::<Value>(raw_text)?;
         let events = protocol_events_of(&event);
         let started = events.iter().copied().any(event_is_started);
@@ -39,7 +50,14 @@ impl<'a> ParsedResponsesWebSocketFrame<'a> {
             .iter()
             .copied()
             .find_map(|candidate| terminal_for_event(candidate).map(|term| (candidate, term)));
-        let terminal = terminal_entry.map(|(_, terminal)| terminal);
+        let terminal = terminal_entry.map(|(event, mut terminal)| {
+            if adapter == crate::orchestration::ResponsesWebSocketAdapter::Codex
+                && crate::orchestration::codex_subscription_sharing_terminal(event)
+            {
+                terminal.status_code = 429;
+            }
+            terminal
+        });
         // The terminal event describes the turn's outcome, so it is the one
         // worth naming in logs and recording as the terminal error body.
         let event_type = terminal_entry

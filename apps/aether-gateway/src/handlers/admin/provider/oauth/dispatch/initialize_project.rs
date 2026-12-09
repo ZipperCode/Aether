@@ -466,6 +466,7 @@ async fn execute_single_onboard_user(
     );
 
     let plan = ExecutionPlan {
+        additional_headers: Vec::new(),
         request_id: "antigravity-onboard-user".to_string(),
         candidate_id: None,
         provider_name: Some(ANTIGRAVITY_PROVIDER_TYPE.to_string()),
