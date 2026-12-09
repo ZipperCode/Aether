@@ -11,15 +11,15 @@
           @click="router.push({ name: 'ProviderManagement' })"
         >
           <ArrowLeft class="h-4 w-4" />
-          <span>提供商管理</span>
+          <span>{{ t('ui.providerManagement') }}</span>
         </Button>
         <div class="h-4 w-px bg-border" />
         <h1 class="text-base sm:text-lg font-semibold text-foreground truncate">
-          Key 诊断
+          {{ t('providers.keyDiagnostics.title') }}
         </h1>
       </div>
       <p class="text-xs text-muted-foreground">
-        展示各上游 Key 最近一次真实业务故障或调度跳过快照，支持单号直测连通性与按需清除
+        {{ t('providers.keyDiagnostics.subtitle') }}
       </p>
     </div>
 
@@ -57,7 +57,7 @@
             {{ error }}
           </p>
           <p class="text-xs text-muted-foreground">
-            请检查网关连接或权限后重试
+            {{ t('providers.keyDiagnostics.errorHint') }}
           </p>
         </div>
         <Button
@@ -65,7 +65,7 @@
           size="sm"
           @click="loadDiagnostics"
         >
-          重试
+          {{ t('providers.keyDiagnostics.retry') }}
         </Button>
       </div>
 
@@ -101,7 +101,7 @@
             size="sm"
             @click="resetFilters"
           >
-            重置筛选
+            {{ t('ui.resetFilters') }}
           </Button>
           <Button
             v-if="view === 'issues' && !hasActiveFilters"
@@ -109,7 +109,7 @@
             size="sm"
             @click="setView('all')"
           >
-            查看全部 Key
+            {{ t('providers.keyDiagnostics.viewAllKeys') }}
           </Button>
         </div>
       </div>
@@ -127,28 +127,28 @@
                   :checked="allClearableSelected"
                   :indeterminate="selectedClearableKeyIds.length > 0 && !allClearableSelected"
                   :disabled="clearableItems.length === 0"
-                  aria-label="全选当前页可清除诊断的 Key"
+                  :aria-label="t('providers.keyDiagnostics.selectAllClearableAria')"
                   data-testid="key-diagnostics-select-all"
                   @update:checked="toggleSelectAllClearable"
                 />
               </TableHead>
               <TableHead class="w-[21%] px-3">
-                提供商 / Key
+                {{ t('providers.keyDiagnostics.colProviderKey') }}
               </TableHead>
               <TableHead class="w-[84px] px-2">
-                类型
+                {{ t('providers.keyDiagnostics.colType') }}
               </TableHead>
               <TableHead class="px-3">
-                最近诊断原因
+                {{ t('providers.keyDiagnostics.colReason') }}
               </TableHead>
               <TableHead class="w-[18%] px-3">
-                模型 / 请求
+                {{ t('providers.keyDiagnostics.colModelRequest') }}
               </TableHead>
               <TableHead class="w-[96px] px-2 text-right">
-                发生时间
+                {{ t('providers.keyDiagnostics.colObservedAt') }}
               </TableHead>
               <TableHead class="w-[116px] pl-2 pr-4 text-right">
-                操作
+                {{ t('providers.keyDiagnostics.colActions') }}
               </TableHead>
             </TableRow>
           </TableHeader>
@@ -162,7 +162,7 @@
                 <Checkbox
                   :checked="selectedKeyIds.includes(item.key_id)"
                   :disabled="item.last_diagnostic === null"
-                  :aria-label="`选择 ${item.key_name || item.key_id}`"
+                  :aria-label="t('providers.keyDiagnostics.selectKeyAria', { name: item.key_name || item.key_id })"
                   :data-testid="`key-diagnostic-select-${item.key_id}`"
                   @update:checked="toggleSelectKey(item.key_id, $event)"
                 />
@@ -207,7 +207,7 @@
                   v-else
                   class="text-xs text-muted-foreground"
                 >
-                  无异常
+                  {{ t('providers.keyDiagnostics.noIssues') }}
                 </span>
               </TableCell>
 
@@ -262,10 +262,10 @@
                     <span class="font-medium">
                       {{
                         testResultsByKeyId[item.key_id].testing
-                          ? '直测中…'
+                          ? t('providers.keyDiagnostics.testRunning')
                           : testResultsByKeyId[item.key_id].status === 'success'
-                            ? '直测通过'
-                            : '直测失败'
+                            ? t('providers.keyDiagnostics.testPassed')
+                            : t('providers.keyDiagnostics.testFailed')
                       }}
                     </span>
                     <span
@@ -357,7 +357,7 @@
                     @click="handleTestKey(item)"
                   >
                     <Play class="h-3 w-3" />
-                    <span>测试</span>
+                    <span>{{ t('providers.keyDiagnostics.actionTest') }}</span>
                   </Button>
                   <Button
                     v-if="item.last_diagnostic"
@@ -368,7 +368,7 @@
                     :data-testid="`key-diagnostic-clear-${item.key_id}`"
                     @click="handleClearSingle(item)"
                   >
-                    清除
+                    {{ t('providers.keyDiagnostics.actionClear') }}
                   </Button>
                 </div>
               </TableCell>
@@ -452,10 +452,10 @@
           >
             {{
               testResultsByKeyId[item.key_id].testing
-                ? '直测中…'
+                ? t('providers.keyDiagnostics.testRunning')
                 : testResultsByKeyId[item.key_id].status === 'success'
-                  ? `直测通过 (${testResultsByKeyId[item.key_id].latencyMs ?? 0}ms)`
-                  : (testResultsByKeyId[item.key_id].errorMessage || '直测失败')
+                  ? t('providers.keyDiagnostics.testPassedWithLatency', { latency: testResultsByKeyId[item.key_id].latencyMs ?? 0 })
+                  : (testResultsByKeyId[item.key_id].errorMessage || t('providers.keyDiagnostics.testFailed'))
             }}
           </div>
 
@@ -468,7 +468,7 @@
               @click="handleTestKey(item)"
             >
               <Play class="h-3 w-3" />
-              <span>测试</span>
+              <span>{{ t('providers.keyDiagnostics.actionTest') }}</span>
             </Button>
             <Button
               v-if="item.last_diagnostic"
@@ -478,7 +478,7 @@
               :disabled="Boolean(clearingKeyIds[item.key_id])"
               @click="handleClearSingle(item)"
             >
-              清除
+              {{ t('providers.keyDiagnostics.actionClear') }}
             </Button>
           </div>
         </div>
@@ -524,9 +524,11 @@ import {
 } from '@/features/providers/utils/keyDiagnostics'
 import { useToast } from '@/composables/useToast'
 import { parseApiError } from '@/utils/errorParser'
+import { useI18n } from '@/i18n'
 
 const router = useRouter()
 const toast = useToast()
+const { t } = useI18n()
 
 const {
   items,

@@ -4843,9 +4843,8 @@ VALUES ($1, $2, $3, 0, 0, $4::jsonb)
     #[ignore = "requires AETHER_TEST_DATABASE_URL and PostgreSQL migrations"]
     async fn live_key_diagnostic_upsert_clear_preserves_config_and_stable_pagination() {
         use aether_data_contracts::repository::provider_catalog::{
-            ProviderCatalogReadRepository, ProviderCatalogWriteRepository, ProviderKeyDiagnostic,
-            ProviderKeyDiagnosticKind, ProviderKeyDiagnosticRecord, ProviderKeyDiagnosticsQuery,
-            ProviderKeyDiagnosticsView,
+            ProviderKeyDiagnostic, ProviderKeyDiagnosticKind, ProviderKeyDiagnosticRecord,
+            ProviderKeyDiagnosticsQuery, ProviderKeyDiagnosticsView,
         };
 
         let database_url = std::env::var("AETHER_TEST_DATABASE_URL")
@@ -5018,7 +5017,7 @@ VALUES ($1, $2, $3, 0, 0, true, $4::json)
 
         // Clear must not touch config or scheduling snapshot fields.
         let stored_key_1 = repository
-            .list_keys_by_ids(&[key_1.clone()])
+            .list_keys_by_ids(std::slice::from_ref(&key_1))
             .await
             .expect("key 1 should still load");
         assert_eq!(stored_key_1.len(), 1);

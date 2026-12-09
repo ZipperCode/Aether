@@ -132,13 +132,13 @@
           variant="ghost"
           size="sm"
           class="h-8 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground"
-          title="Key 诊断"
-          aria-label="Key 诊断"
+          :title="t('providers.keyDiagnostics.title')"
+          :aria-label="t('providers.keyDiagnostics.title')"
           data-testid="open-key-diagnostics-btn"
           @click="$emit('openKeyDiagnostics')"
         >
           <Stethoscope class="w-3.5 h-3.5" />
-          <span class="hidden sm:inline">Key 诊断</span>
+          <span class="hidden sm:inline">{{ t('providers.keyDiagnostics.title') }}</span>
         </Button>
         <Button
           variant="ghost"

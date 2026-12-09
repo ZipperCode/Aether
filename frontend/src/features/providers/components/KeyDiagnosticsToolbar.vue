@@ -6,7 +6,7 @@
         <div
           class="inline-flex items-center rounded-lg border border-border/60 bg-muted/30 p-0.5 shrink-0"
           role="tablist"
-          aria-label="诊断视图切换"
+          :aria-label="t('providers.keyDiagnostics.viewSwitchAria')"
         >
           <button
             type="button"
@@ -21,7 +21,7 @@
             "
             @click="$emit('update:view', 'issues')"
           >
-            异常 Key
+            {{ t('providers.keyDiagnostics.viewIssues') }}
           </button>
           <button
             type="button"
@@ -36,12 +36,12 @@
             "
             @click="$emit('update:view', 'all')"
           >
-            全部 Key
+            {{ t('providers.keyDiagnostics.viewAll') }}
           </button>
         </div>
 
         <span class="text-xs text-muted-foreground tabular-nums whitespace-nowrap">
-          共 {{ total }} 条
+          {{ t('providers.keyDiagnostics.totalCount', { total }) }}
         </span>
       </div>
 
@@ -54,14 +54,14 @@
           >
             <SelectTrigger
               class="h-8 border-border/60 bg-muted/30 px-2 text-xs"
-              aria-label="按提供商筛选"
+              :aria-label="t('providers.keyDiagnostics.providerFilterAria')"
               data-testid="key-diagnostics-provider-filter"
             >
-              <SelectValue placeholder="全部提供商" />
+              <SelectValue :placeholder="t('providers.keyDiagnostics.allProviders')" />
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="all">
-                全部提供商
+                {{ t('providers.keyDiagnostics.allProviders') }}
               </SelectItem>
               <SelectItem
                 v-for="provider in providerOptions"
@@ -78,7 +78,7 @@
           <Input
             :model-value="model"
             type="text"
-            placeholder="模型名"
+            :placeholder="t('providers.keyDiagnostics.modelPlaceholder')"
             data-testid="key-diagnostics-model-input"
             class="w-32 lg:w-28 h-8 text-xs bg-muted/30 border-border/50 focus:border-primary/50"
             @update:model-value="$emit('update:model', String($event))"
@@ -91,7 +91,7 @@
           <Input
             :model-value="search"
             type="text"
-            placeholder="搜索 Key / 原因 / 请求 ID"
+            :placeholder="t('providers.keyDiagnostics.searchPlaceholder')"
             data-testid="key-diagnostics-search-input"
             class="w-full sm:w-44 lg:w-40 xl:w-48 pl-8 pr-2.5 h-8 text-xs bg-muted/30 border-border/50 focus:border-primary/50"
             @update:model-value="$emit('update:search', String($event))"
@@ -104,8 +104,8 @@
           variant="ghost"
           size="icon"
           class="h-8 w-8 shrink-0"
-          title="重置筛选"
-          aria-label="重置筛选"
+          :title="t('ui.resetFilters')"
+          :aria-label="t('ui.resetFilters')"
           data-testid="key-diagnostics-reset-filters"
           @click="$emit('resetFilters')"
         >
@@ -123,7 +123,7 @@
           @click="$emit('batchClear')"
         >
           <Trash2 class="h-3.5 w-3.5" />
-          <span>清除已选{{ selectedCount > 0 ? ` (${selectedCount})` : '' }}</span>
+          <span>{{ selectedCount > 0 ? t('providers.keyDiagnostics.clearSelectedWithCount', { count: selectedCount }) : t('providers.keyDiagnostics.clearSelected') }}</span>
         </Button>
 
         <RefreshButton
@@ -148,7 +148,7 @@ import SelectTrigger from '@/components/ui/select-trigger.vue'
 import SelectValue from '@/components/ui/select-value.vue'
 import type { ProviderKeyDiagnosticsView } from '@/api/endpoints/providers'
 import type { KeyDiagnosticProviderOption } from '../composables/useProviderKeyDiagnostics'
-
+import { useI18n } from '@/i18n'
 defineProps<{
   view: ProviderKeyDiagnosticsView
   total: number
@@ -172,4 +172,6 @@ defineEmits<{
   'batchClear': []
   'refresh': []
 }>()
+
+const { t } = useI18n()
 </script>
