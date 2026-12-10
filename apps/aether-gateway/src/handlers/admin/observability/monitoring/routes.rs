@@ -18,6 +18,7 @@ use super::cache_model_mapping::{
 use super::cache_mutations::{
     build_admin_monitoring_cache_affinity_delete_response,
     build_admin_monitoring_cache_flush_response,
+    build_admin_monitoring_cache_invalidate_routing_response,
     build_admin_monitoring_cache_provider_delete_response,
     build_admin_monitoring_cache_users_delete_response,
     build_admin_monitoring_model_mapping_delete_model_response,
@@ -30,6 +31,7 @@ use super::resilience::{
     build_admin_monitoring_resilience_circuit_history_response,
     build_admin_monitoring_resilience_status_response,
 };
+use super::scheduling_audit::build_admin_monitoring_scheduling_audit_response;
 use super::trace::{
     build_admin_monitoring_trace_provider_stats_response,
     build_admin_monitoring_trace_request_response,
@@ -95,6 +97,9 @@ pub(crate) async fn maybe_build_local_admin_monitoring_response(
         AdminMonitoringRoute::CacheFlush => Ok(Some(
             build_admin_monitoring_cache_flush_response(state).await?,
         )),
+        AdminMonitoringRoute::CacheInvalidateRouting => Ok(Some(
+            build_admin_monitoring_cache_invalidate_routing_response(state).await?,
+        )),
         AdminMonitoringRoute::CacheProviderDelete => Ok(Some(
             build_admin_monitoring_cache_provider_delete_response(state, request_context).await?,
         )),
@@ -155,6 +160,9 @@ pub(crate) async fn maybe_build_local_admin_monitoring_response(
             "provider",
             &admin_monitoring_audit_target_id(request_context),
         ))),
+        AdminMonitoringRoute::SchedulingAudit => Ok(Some(
+            build_admin_monitoring_scheduling_audit_response(state, request_context).await?,
+        )),
     }
 }
 

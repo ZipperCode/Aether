@@ -42,6 +42,7 @@ members = [
     "crates/aether-http",
     "crates/aether-runtime/base",
     "crates/aether-testing/testkit",
+    "crates/aether-mcp",
 ]
 default-members = [
     "apps/aether-gateway",
@@ -96,6 +97,7 @@ aether-tunnel = { path = "apps/aether-tunnel" }
 aether-http = { path = "crates/aether-http" }
 aether-runtime = { path = "crates/aether-runtime/base" }
 aether-testkit = { path = "crates/aether-testing/testkit" }
+aether-mcp = { path = "crates/aether-mcp" }
 aes = "0.8"
 aes-gcm = "0.10"
 aws-lc-rs = { version = "1.16.2", default-features = false, features = ["alloc", "aws-lc-sys"] }

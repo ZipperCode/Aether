@@ -1943,6 +1943,54 @@ mod tests {
         );
     }
 
+    #[test]
+    fn scheduling_audit_and_invalidate_routing_require_expected_monitoring_permissions() {
+        let audit_decision = GatewayControlDecision::synthetic(
+            "/api/admin/monitoring/scheduling-audit".to_string(),
+            Some("admin_proxy".to_string()),
+            Some("monitoring".to_string()),
+            Some("scheduling_audit".to_string()),
+            Some("admin:monitoring".to_string()),
+        );
+        assert_eq!(
+            management_token_required_permission(&http::Method::GET, &audit_decision).as_deref(),
+            Some("admin:monitoring:read")
+        );
+        let read_perms = vec!["admin:monitoring:read".to_string()];
+        assert!(validate_management_token_admin_route_permission(
+            &http::Method::GET,
+            &audit_decision,
+            Some(&read_perms),
+        )
+        .is_ok());
+
+        let invalidate_decision = GatewayControlDecision::synthetic(
+            "/api/admin/monitoring/cache/invalidate-routing".to_string(),
+            Some("admin_proxy".to_string()),
+            Some("monitoring".to_string()),
+            Some("monitoring_cache_invalidate_routing".to_string()),
+            Some("admin:monitoring".to_string()),
+        );
+        assert_eq!(
+            management_token_required_permission(&http::Method::POST, &invalidate_decision)
+                .as_deref(),
+            Some("admin:monitoring:write")
+        );
+        assert!(validate_management_token_admin_route_permission(
+            &http::Method::POST,
+            &invalidate_decision,
+            Some(&read_perms),
+        )
+        .is_err());
+        let write_perms = vec!["admin:monitoring:write".to_string()];
+        assert!(validate_management_token_admin_route_permission(
+            &http::Method::POST,
+            &invalidate_decision,
+            Some(&write_perms),
+        )
+        .is_ok());
+    }
+
     fn extract_admin_route_scopes(source: &'static str) -> BTreeSet<&'static str> {
         let mut scopes = BTreeSet::new();
         let mut remaining = source;

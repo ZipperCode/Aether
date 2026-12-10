@@ -126,8 +126,25 @@ struct FrontendStaticState {
     index_html: PathBuf,
 }
 
+fn mcp_enabled_from_env() -> bool {
+    !std::env::var("AETHER_MCP_ENABLED")
+        .ok()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .is_some_and(|value| matches!(value.as_str(), "false" | "0" | "no" | "off"))
+}
+
+fn default_mcp_admin_base_url() -> String {
+    let port = std::env::var("APP_PORT")
+        .ok()
+        .and_then(|value| value.trim().parse::<u16>().ok())
+        .filter(|port| *port > 0)
+        .unwrap_or(8000);
+    format!("http://127.0.0.1:{port}")
+}
+
 pub fn build_router_with_state(state: AppState) -> Router {
     let cors_state = state.clone();
+    let explicit_mcp_base_url = state.mcp_admin_base_url().map(str::to_string);
     let mut router = Router::<AppState>::new();
     router = api::mount_core_routes(router);
     router = api::mount_operational_routes(router, state.clone());
@@ -138,8 +155,15 @@ pub fn build_router_with_state(state: AppState) -> Router {
     router = api::mount_admin_routes(router);
     let mut router = router
         .route("/{*path}", any(proxy_request))
-        .layer(axum::middleware::from_fn(middleware::access_log_middleware))
         .with_state(state);
+    if mcp_enabled_from_env() {
+        let mut mcp_config = aether_mcp::McpServerConfig::from_env(default_mcp_admin_base_url());
+        if let Some(base_url) = explicit_mcp_base_url {
+            mcp_config.admin_base_url = base_url;
+        }
+        router = router.merge(aether_mcp::build_mcp_router(mcp_config));
+    }
+    let mut router = router.layer(axum::middleware::from_fn(middleware::access_log_middleware));
     if cors_state.frontdoor_cors().is_some() {
         router = router.layer(axum::middleware::from_fn_with_state(
             cors_state,
@@ -189,6 +213,8 @@ fn frontend_path_bypasses_static(path: &str) -> bool {
             | "/codex/models/"
             | crate::constants::READYZ_PATH
     ) || path.starts_with("/api/")
+        || path == "/mcp"
+        || path.starts_with("/mcp/")
         || path.starts_with("/v1/")
         || path == "/openai/v1/videos"
         || path.starts_with("/openai/v1/videos/")
@@ -305,5 +331,96 @@ pub async fn serve_tcp(bind: &str) -> Result<(), Box<dyn std::error::Error>> {
                 tracing::trace!(error = ?error, "compatibility gateway connection closed with error");
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod mcp_mount_tests {
+    use super::*;
+    use axum::http::StatusCode;
+    use axum::routing::get;
+    use axum::Json;
+    use serde_json::json;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn static_frontend_bypasses_mcp_paths() {
+        assert!(frontend_path_bypasses_static("/mcp"));
+        assert!(frontend_path_bypasses_static("/mcp/session"));
+        assert!(frontend_path_bypasses_static("/api/mcp"));
+    }
+
+    #[tokio::test]
+    async fn gateway_mounts_mcp_and_api_mcp_endpoints() {
+        let mock_admin = Router::new().route(
+            "/api/admin/system/version",
+            get(|headers: axum::http::HeaderMap| async move {
+                let valid = headers
+                    .get(axum::http::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    == Some("Bearer ae-test-token");
+                if valid {
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "version": "0.1.0-gateway-test" })),
+                    )
+                } else {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({ "detail": "unauthorized" })),
+                    )
+                }
+            }),
+        );
+        let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let admin_addr = admin_listener.local_addr().unwrap();
+        let admin_handle = tokio::spawn(async move {
+            let _ = axum::serve(admin_listener, mock_admin).await;
+        });
+
+        let state = AppState::new()
+            .expect("state should build")
+            .with_mcp_admin_base_url(format!("http://{admin_addr}"));
+        let gateway_router = build_router_with_state(state);
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let gw_handle = tokio::spawn(async move {
+            let _ = axum::serve(gw_listener, gateway_router).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // Unauthenticated request to /mcp -> 401
+        let unauth = client
+            .post(format!("http://{gw_addr}/mcp"))
+            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Authenticated tools/call server_info via /api/mcp -> 200
+        let ok = client
+            .post(format!("http://{gw_addr}/api/mcp"))
+            .bearer_auth("ae-test-token")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "server_info", "arguments": {} }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let body: serde_json::Value = ok.json().await.unwrap();
+        assert_eq!(body["result"]["isError"], false);
+        assert_eq!(
+            body["result"]["structuredContent"]["aether"]["version"],
+            "0.1.0-gateway-test"
+        );
+
+        gw_handle.abort();
+        admin_handle.abort();
     }
 }

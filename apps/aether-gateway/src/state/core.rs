@@ -479,6 +479,7 @@ impl AppState {
             pool_quota_probe_replenish: Arc::new(
                 crate::maintenance::PoolQuotaProbeReplenishCoordinator::default(),
             ),
+            mcp_admin_base_url: None,
             #[cfg(test)]
             turnstile_siteverify_url_override: None,
             #[cfg(test)]
@@ -668,6 +669,16 @@ impl AppState {
     pub fn with_http_connection_budget(mut self, budget: Arc<HttpConnectionBudget>) -> Self {
         self.http_connection_budget = Some(budget);
         self
+    }
+
+    pub fn with_mcp_admin_base_url(mut self, base_url: impl Into<String>) -> Self {
+        let trimmed = base_url.into().trim().trim_end_matches('/').to_string();
+        self.mcp_admin_base_url = (!trimmed.is_empty()).then_some(trimmed);
+        self
+    }
+
+    pub(crate) fn mcp_admin_base_url(&self) -> Option<&str> {
+        self.mcp_admin_base_url.as_deref()
     }
 
     pub fn with_request_concurrency_limit(mut self, limit: usize) -> Self {

@@ -34,12 +34,14 @@ pub enum AdminMonitoringRoute {
     ResilienceCircuitHistory,
     TraceRequest,
     TraceProviderStats,
+    SchedulingAudit,
     CacheStats,
     CacheAffinity,
     CacheAffinities,
     CacheUsersDelete,
     CacheAffinityDelete,
     CacheFlush,
+    CacheInvalidateRouting,
     CacheProviderDelete,
     CacheConfig,
     CacheMetrics,
@@ -1132,6 +1134,7 @@ pub fn match_admin_monitoring_route(
                 Some(AdminMonitoringRoute::CacheModelMappingStats)
             }
             "/api/admin/monitoring/cache/redis-keys" => Some(AdminMonitoringRoute::CacheRedisKeys),
+            "/api/admin/monitoring/scheduling-audit" => Some(AdminMonitoringRoute::SchedulingAudit),
             _ if matches_dynamic_segments(path, "/api/admin/monitoring/user-behavior/", 1) => {
                 Some(AdminMonitoringRoute::UserBehavior)
             }
@@ -1148,6 +1151,12 @@ pub fn match_admin_monitoring_route(
             }
             _ if matches_dynamic_segments(path, "/api/admin/monitoring/cache/affinity/", 1) => {
                 Some(AdminMonitoringRoute::CacheAffinity)
+            }
+            _ => None,
+        },
+        http::Method::POST => match path {
+            "/api/admin/monitoring/cache/invalidate-routing" => {
+                Some(AdminMonitoringRoute::CacheInvalidateRouting)
             }
             _ => None,
         },
@@ -1245,4 +1254,56 @@ fn matches_dynamic_segments(path: &str, prefix: &str, dynamic_segments: usize) -
         .filter(|segment| !segment.is_empty())
         .collect::<Vec<_>>();
     segments.len() == dynamic_segments
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{match_admin_monitoring_route, AdminMonitoringRoute};
+    use axum::http;
+
+    #[test]
+    fn matches_scheduling_audit_and_invalidate_routing_routes() {
+        assert_eq!(
+            match_admin_monitoring_route(
+                &http::Method::GET,
+                "/api/admin/monitoring/scheduling-audit",
+            ),
+            Some(AdminMonitoringRoute::SchedulingAudit)
+        );
+        assert_eq!(
+            match_admin_monitoring_route(
+                &http::Method::GET,
+                "/api/admin/monitoring/scheduling-audit/",
+            ),
+            Some(AdminMonitoringRoute::SchedulingAudit)
+        );
+        assert_eq!(
+            match_admin_monitoring_route(
+                &http::Method::POST,
+                "/api/admin/monitoring/scheduling-audit",
+            ),
+            None
+        );
+        assert_eq!(
+            match_admin_monitoring_route(
+                &http::Method::POST,
+                "/api/admin/monitoring/cache/invalidate-routing",
+            ),
+            Some(AdminMonitoringRoute::CacheInvalidateRouting)
+        );
+        assert_eq!(
+            match_admin_monitoring_route(
+                &http::Method::POST,
+                "/api/admin/monitoring/cache/invalidate-routing/",
+            ),
+            Some(AdminMonitoringRoute::CacheInvalidateRouting)
+        );
+        assert_eq!(
+            match_admin_monitoring_route(
+                &http::Method::GET,
+                "/api/admin/monitoring/cache/invalidate-routing",
+            ),
+            None
+        );
+    }
 }

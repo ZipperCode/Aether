@@ -2587,6 +2587,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let public_base_url = resolve_local_http_base_url(app_port)?;
     let frontdoor_health_url = format!("{public_base_url}/_gateway/health");
     let shutdown_state = state.clone();
+    let state = if env_var_trimmed("AETHER_MCP_ADMIN_BASE_URL").is_none() {
+        state.with_mcp_admin_base_url(public_base_url.clone())
+    } else {
+        state
+    };
     let api_router = build_router_with_state(state);
 
     // Compose the final router: API routes + optional static file serving.

@@ -423,3 +423,191 @@ async fn admin_monitoring_cache_stats_returns_local_payload() {
         json!(300)
     );
 }
+
+#[tokio::test]
+async fn admin_monitoring_scheduling_audit_aggregates_and_filters_candidates() {
+    use super::super::test_support::{sample_candidate, sample_inactive_provider};
+    use aether_data::repository::candidates::InMemoryRequestCandidateRepository;
+    use aether_data_contracts::repository::candidates::RequestCandidateStatus;
+    use aether_data_contracts::repository::provider_catalog::StoredProviderCatalogProvider;
+
+    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    let mut p1 = sample_provider();
+    p1.provider_priority = 10;
+    let mut p3 = StoredProviderCatalogProvider::new(
+        "provider-3".to_string(),
+        "Claude".to_string(),
+        None,
+        "custom".to_string(),
+    )
+    .expect("provider should build");
+    p3.provider_priority = 20;
+    let p2_inactive = sample_inactive_provider();
+
+    let mut c1 = sample_candidate(
+        "cand-1",
+        "req-1",
+        0,
+        RequestCandidateStatus::Failed,
+        Some(10),
+        Some(150),
+        Some(429),
+    );
+    c1.created_at_unix_ms = now_ms.saturating_sub(1_000);
+    c1.error_type = Some("rate_limit".to_string());
+    c1.extra_data = Some(json!({
+        "global_model_name": "gpt-5.4",
+        "client_api_format": "openai:responses",
+        "provider_name": "OpenAI"
+    }));
+
+    let mut c2 = sample_candidate(
+        "cand-2",
+        "req-1",
+        1,
+        RequestCandidateStatus::Success,
+        Some(11),
+        Some(250),
+        Some(200),
+    );
+    c2.provider_id = Some("provider-3".to_string());
+    c2.created_at_unix_ms = now_ms.saturating_sub(900);
+    c2.extra_data = Some(json!({
+        "global_model_name": "gpt-5.4",
+        "client_api_format": "openai:responses",
+        "provider_name": "Claude"
+    }));
+
+    let mut c3 = sample_candidate(
+        "cand-3",
+        "req-2",
+        0,
+        RequestCandidateStatus::Skipped,
+        None,
+        None,
+        None,
+    );
+    c3.created_at_unix_ms = now_ms.saturating_sub(800);
+    c3.skip_reason = Some("circuit_open".to_string());
+    c3.extra_data = Some(json!({
+        "global_model_name": "claude-sonnet-4",
+        "client_api_format": "claude:messages",
+        "provider_name": "OpenAI"
+    }));
+
+    let now_secs = chrono::Utc::now().timestamp();
+    let mut u1 = sample_usage(
+        "req-1",
+        "provider-3",
+        "Claude",
+        30,
+        0.05,
+        "success",
+        Some(200),
+        now_secs - 10,
+    );
+    u1.model = "gpt-5.4".to_string();
+    u1.api_format = Some("openai:responses".to_string());
+    let mut u2 = sample_usage(
+        "req-2",
+        "provider-1",
+        "OpenAI",
+        10,
+        0.01,
+        "failed",
+        Some(503),
+        now_secs - 5,
+    );
+    u2.model = "claude-sonnet-4".to_string();
+    u2.api_format = Some("claude:messages".to_string());
+
+    let candidates_repo = Arc::new(InMemoryRequestCandidateRepository::seed(vec![c1, c2, c3]));
+    let catalog_repo = Arc::new(InMemoryProviderCatalogReadRepository::seed(
+        vec![p1, p2_inactive, p3],
+        vec![],
+        vec![],
+    ));
+    let usage_repo = Arc::new(InMemoryUsageReadRepository::seed(vec![u1, u2]));
+
+    let state = AppState::new()
+        .expect("state should build")
+        .with_data_state_for_tests(
+            crate::data::GatewayDataState::with_provider_catalog_and_request_candidate_reader_for_tests(
+                catalog_repo,
+                candidates_repo,
+            )
+            .with_usage_reader(usage_repo),
+        );
+
+    let context = request_context(
+        http::Method::GET,
+        "/api/admin/monitoring/scheduling-audit?model=gpt-5&api_format=openai:responses&hours=24&limit=500",
+    );
+    let response = local_monitoring_response(&state, &context)
+        .await
+        .expect("handler should not error")
+        .expect("scheduling-audit route should be handled locally");
+    assert_eq!(response.status(), http::StatusCode::OK);
+
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body should read");
+    let payload: serde_json::Value = serde_json::from_slice(&body).expect("json body should parse");
+    assert_eq!(payload["window_hours"], json!(24));
+    assert_eq!(payload["sampled_candidates"], json!(2));
+    assert_eq!(payload["sampled_requests"], json!(1));
+    assert_eq!(payload["chain_length_histogram"]["2"], json!(1));
+    assert_eq!(
+        payload["priority_tier_summary"]["active_providers_count"],
+        json!(2)
+    );
+    assert_eq!(
+        payload["priority_tier_summary"]["distinct_priority_count"],
+        json!(2)
+    );
+    let by_provider = payload["by_provider"]
+        .as_array()
+        .expect("by_provider array");
+    assert_eq!(by_provider.len(), 2);
+    let p1_row = by_provider
+        .iter()
+        .find(|row| row["provider_id"] == "provider-1")
+        .expect("provider-1 row");
+    assert_eq!(p1_row["status_429"], json!(1));
+    assert_eq!(p1_row["avg_latency_ms"], json!(150.0));
+}
+
+#[tokio::test]
+async fn admin_monitoring_cache_invalidate_routing_clears_caches_and_advances_epoch() {
+    let state = AppState::new().expect("state should build");
+    let context = request_context(
+        http::Method::POST,
+        "/api/admin/monitoring/cache/invalidate-routing",
+    );
+    let response = local_monitoring_response(&state, &context)
+        .await
+        .expect("handler should not error")
+        .expect("invalidate-routing route should be handled locally");
+
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body should read");
+    let payload: serde_json::Value = serde_json::from_slice(&body).expect("json body should parse");
+    assert_eq!(payload["status"], json!("ok"));
+    assert_eq!(
+        payload["invalidated"]["provider_routing_caches"],
+        json!(true)
+    );
+    assert_eq!(payload["invalidated"]["model_routing_caches"], json!(true));
+    assert_eq!(
+        payload["invalidated"]["provider_quota_candidate_caches"],
+        json!(true)
+    );
+    assert!(
+        payload["invalidated"]["scheduler_affinity_epoch"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+}

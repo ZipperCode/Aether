@@ -17,6 +17,7 @@ mod cache_types;
 mod resilience;
 mod route_filters;
 mod routes;
+mod scheduling_audit;
 #[cfg(test)]
 pub(crate) mod test_support;
 mod trace;

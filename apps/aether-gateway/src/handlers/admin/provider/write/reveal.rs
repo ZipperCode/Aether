@@ -106,6 +106,31 @@ fn provider_oauth_export_payload(
         }
         payload.insert(key.clone(), value.clone());
     }
+    if !normalized_provider_type.is_empty() && !payload.contains_key("provider_type") {
+        payload.insert("provider_type".to_string(), json!(normalized_provider_type));
+    }
+    for (canonical_key, alias_key) in [
+        ("refresh_token", "refreshToken"),
+        ("access_token", "accessToken"),
+        ("project_id", "projectId"),
+    ] {
+        if !json_map_has_non_empty_string(&payload, &[canonical_key]) {
+            if let Some(value) = payload
+                .get(alias_key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|inner| !inner.is_empty())
+                .map(str::to_string)
+            {
+                payload.insert(canonical_key.to_string(), json!(value));
+            }
+        }
+    }
+    if !payload.contains_key("expires_at") {
+        if let Some(value) = payload.get("expiresAt").cloned() {
+            payload.insert("expires_at".to_string(), value);
+        }
+    }
     if !json_map_has_non_empty_string(&payload, &["access_token", "accessToken"]) {
         if let Some(access_token) = fallback_access_token
             .map(str::trim)
@@ -115,16 +140,38 @@ fn provider_oauth_export_payload(
             payload.insert("access_token".to_string(), json!(access_token));
         }
     }
-    if normalized_provider_type == "kiro" && !payload.contains_key("email") {
-        if let Some(email) = upstream_metadata
-            .and_then(serde_json::Value::as_object)
-            .and_then(|meta| meta.get("kiro"))
-            .and_then(serde_json::Value::as_object)
-            .and_then(|meta| meta.get("email"))
-            .and_then(serde_json::Value::as_str)
-            .filter(|value| !value.trim().is_empty())
-        {
-            payload.insert("email".to_string(), json!(email));
+    if let Some(provider_meta) = upstream_metadata
+        .and_then(serde_json::Value::as_object)
+        .and_then(|meta| {
+            meta.get(normalized_provider_type.as_str())
+                .and_then(serde_json::Value::as_object)
+                .or_else(|| {
+                    meta.iter()
+                        .find(|(key, _)| key.eq_ignore_ascii_case(&normalized_provider_type))
+                        .and_then(|(_, value)| value.as_object())
+                })
+        })
+    {
+        if !json_map_has_non_empty_string(&payload, &["email"]) {
+            if let Some(email) = provider_meta
+                .get("email")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                payload.insert("email".to_string(), json!(email));
+            }
+        }
+        if !json_map_has_non_empty_string(&payload, &["project_id", "projectId"]) {
+            if let Some(project_id) = provider_meta
+                .get("project_id")
+                .or_else(|| provider_meta.get("projectId"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                payload.insert("project_id".to_string(), json!(project_id));
+            }
         }
     }
     payload
@@ -333,5 +380,43 @@ mod tests {
             payload.get("headers"),
             Some(&json!({"authorization": "Bearer imported-session"}))
         );
+    }
+
+    #[test]
+    fn oauth_export_key_normalizes_camel_case_and_antigravity_project_id() {
+        let auth_config = json!({
+            "refreshToken": "1//0g-refresh-token",
+            "accessToken": "ya29.access-token",
+            "expiresAt": 1_800_000_000u64,
+        })
+        .as_object()
+        .cloned()
+        .expect("auth_config should be an object");
+        let upstream_metadata = json!({
+            "antigravity": {
+                "email": "ag@example.com",
+                "project_id": "proj-ag-123"
+            }
+        });
+
+        let payload = provider_oauth_export_payload(
+            "antigravity",
+            &auth_config,
+            Some(&upstream_metadata),
+            None,
+        );
+
+        assert_eq!(payload.get("provider_type"), Some(&json!("antigravity")));
+        assert_eq!(
+            payload.get("refresh_token"),
+            Some(&json!("1//0g-refresh-token"))
+        );
+        assert_eq!(
+            payload.get("access_token"),
+            Some(&json!("ya29.access-token"))
+        );
+        assert_eq!(payload.get("expires_at"), Some(&json!(1_800_000_000u64)));
+        assert_eq!(payload.get("email"), Some(&json!("ag@example.com")));
+        assert_eq!(payload.get("project_id"), Some(&json!("proj-ag-123")));
     }
 }

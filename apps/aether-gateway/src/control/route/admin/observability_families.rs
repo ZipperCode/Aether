@@ -741,6 +741,33 @@ pub(super) fn classify_admin_observability_family_route(
             "admin:monitoring",
             false,
         ))
+    } else if method == http::Method::GET
+        && matches!(
+            normalized_path,
+            "/api/admin/monitoring/scheduling-audit" | "/api/admin/monitoring/scheduling-audit/"
+        )
+    {
+        Some(classified(
+            "admin_proxy",
+            "monitoring",
+            "scheduling_audit",
+            "admin:monitoring",
+            false,
+        ))
+    } else if method == http::Method::POST
+        && matches!(
+            normalized_path,
+            "/api/admin/monitoring/cache/invalidate-routing"
+                | "/api/admin/monitoring/cache/invalidate-routing/"
+        )
+    {
+        Some(classified(
+            "admin_proxy",
+            "monitoring",
+            "monitoring_cache_invalidate_routing",
+            "admin:monitoring",
+            false,
+        ))
     } else if (method == http::Method::GET || method == http::Method::DELETE)
         && normalized_path.starts_with("/api/admin/monitoring/cache")
     {

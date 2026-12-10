@@ -907,6 +907,12 @@ impl GatewayDataState {
     }
 
     #[cfg(test)]
+    pub(crate) fn with_usage_reader(mut self, repository: Arc<dyn UsageReadRepository>) -> Self {
+        self.usage_reader = Some(repository);
+        self
+    }
+
+    #[cfg(test)]
     pub(crate) fn with_routing_group_repository_for_tests<T>(mut self, repository: Arc<T>) -> Self
     where
         T: RoutingGroupReadRepository + RoutingGroupWriteRepository + 'static,

@@ -468,6 +468,7 @@ pub struct AppState {
     pub(crate) provider_delete_tasks: Arc<StdMutex<HashMap<String, LocalProviderDeleteTaskState>>>,
     pub(crate) pool_quota_probe_replenish:
         Arc<crate::maintenance::PoolQuotaProbeReplenishCoordinator>,
+    pub(crate) mcp_admin_base_url: Option<String>,
     #[cfg(test)]
     pub(crate) turnstile_siteverify_url_override: Option<String>,
     #[cfg(test)]
