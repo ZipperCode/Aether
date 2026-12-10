@@ -838,6 +838,7 @@ pub async fn probe_gemini_models_list(
 
 /// Probe a single `(api_format, model)` combination against `base_url` with strict body validation
 /// and automatic UA client-fingerprint gate retry.
+#[allow(clippy::too_many_arguments)]
 pub async fn probe_format_for_model(
     client: &ProbeClient,
     api_format: &str,

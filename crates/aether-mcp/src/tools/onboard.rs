@@ -2136,7 +2136,7 @@ impl McpTool for UpsertProviderKeysTool {
 
         // Classify incoming keys (also deduplicating duplicates within the same batch).
         enum KeyOp {
-            Create(KeySpecInput, String),
+            Create(Box<KeySpecInput>, String),
             Update(String, Value, String),
             DupSkip,
         }
@@ -2170,7 +2170,7 @@ impl McpTool for UpsertProviderKeysTool {
                     planned_ops.push(KeyOp::DupSkip);
                 }
             } else {
-                planned_ops.push(KeyOp::Create(spec.clone(), hash));
+                planned_ops.push(KeyOp::Create(Box::new(spec.clone()), hash));
             }
         }
 

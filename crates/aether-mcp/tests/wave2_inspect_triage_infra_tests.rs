@@ -1224,27 +1224,30 @@ async fn dedupe_and_merge_disables_source_only_when_conservation_passes() {
         out_ok.data["group_reports"][0]["conservation"]["conserved"],
         true
     );
-    assert_eq!(*st_ok.cache_invalidated.lock().unwrap(), true);
+    assert!(*st_ok.cache_invalidated.lock().unwrap());
 
     // Verify migrated key had auto_fetch_models=false and filtered allow_auth_channel_mismatch_formats
-    let created = st_ok.created_keys.lock().unwrap();
-    assert_eq!(created.len(), 1);
-    assert_eq!(created[0]["auto_fetch_models"], false);
-    assert_eq!(
-        created[0]["allow_auth_channel_mismatch_formats"],
-        json!(["openai:chat"])
-    );
+    {
+        let created = st_ok.created_keys.lock().unwrap();
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0]["auto_fetch_models"], false);
+        assert_eq!(
+            created[0]["allow_auth_channel_mismatch_formats"],
+            json!(["openai:chat"])
+        );
+    }
 
     // Source provider disabled with canonical merge description
-    let disabled = st_ok.disabled_providers.lock().unwrap();
-    assert_eq!(disabled.len(), 1);
-    assert_eq!(disabled[0].0, "p-src");
-    assert_eq!(disabled[0].1["is_active"], false);
-    assert!(disabled[0].1["description"]
-        .as_str()
-        .unwrap()
-        .contains("Merged duplicate provider into RelayPrimary (p-surv)"));
-
+    {
+        let disabled = st_ok.disabled_providers.lock().unwrap();
+        assert_eq!(disabled.len(), 1);
+        assert_eq!(disabled[0].0, "p-src");
+        assert_eq!(disabled[0].1["is_active"], false);
+        assert!(disabled[0].1["description"]
+            .as_str()
+            .unwrap()
+            .contains("Merged duplicate provider into RelayPrimary (p-surv)"));
+    }
     h_ok.abort();
 
     // Case B: Conservation FAILS (key silently dropped on survivor) -> MUST ABORT and NOT disable source!
@@ -1529,7 +1532,7 @@ async fn manage_proxy_nodes_and_client_keys_and_system_work_end_to_end() {
         .await
         .unwrap();
     assert!(!inv.is_error);
-    assert_eq!(*st.cache_invalidated.lock().unwrap(), true);
+    assert!(*st.cache_invalidated.lock().unwrap());
 
     handle.abort();
 }
@@ -1691,7 +1694,7 @@ async fn audit_disabled_entities_splits_buckets_skips_merged_and_reenables_with_
         .unwrap();
     assert_eq!(exec.data["dry_run"], false);
     assert_eq!(exec.data["routing_cache_invalidated"], true);
-    assert_eq!(*cache_inv.lock().unwrap(), true);
+    assert!(*cache_inv.lock().unwrap());
     assert_eq!(
         *reenabled_providers.lock().unwrap(),
         vec!["p-dis-ka".to_string()]

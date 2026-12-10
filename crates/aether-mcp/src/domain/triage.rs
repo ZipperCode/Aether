@@ -356,12 +356,8 @@ fn has_meaningful_200_payload(parsed: &Value, raw_trimmed: &str) -> bool {
                     Value::Array(arr) if !arr.is_empty() => return true,
                     Value::String(s) if !s.trim().is_empty() => return true,
                     Value::Bool(_) | Value::Number(_) | Value::Object(_) => return true,
-                    Value::Array(_) => {
-                        // Empty `data: []` on `/models` is still a valid authenticated JSON payload
-                        if key == "data" || key == "models" {
-                            return true;
-                        }
-                    }
+                    // Empty `data: []` on `/models` is still a valid authenticated JSON payload
+                    Value::Array(_) if key == "data" || key == "models" => return true,
                     _ => {}
                 }
             }

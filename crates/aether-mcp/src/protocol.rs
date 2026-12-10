@@ -100,6 +100,7 @@ pub struct ToolCallResult {
 }
 
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum DispatchOutcome {
     Accepted,
     Response {
