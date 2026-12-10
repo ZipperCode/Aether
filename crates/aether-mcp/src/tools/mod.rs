@@ -1,3 +1,5 @@
+pub mod analytics;
+pub mod crud;
 pub mod infra;
 pub mod inspect;
 pub mod models;
@@ -71,4 +73,6 @@ pub fn register_all_tools(registry: &mut ToolRegistry) {
     triage::register_tools(registry);
     oauth::register_tools(registry);
     infra::register_tools(registry);
+    crud::register_tools(registry);
+    analytics::register_tools(registry);
 }

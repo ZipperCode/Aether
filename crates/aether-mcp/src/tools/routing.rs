@@ -938,7 +938,7 @@ impl McpTool for TuneProviderSchedulingTool {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["update_provider", "tier_converge", "update_key", "clear_cooldown", "reset_cost", "reset_cycle_stats"],
+                    "enum": ["pool_status", "update_provider", "tier_converge", "update_key", "clear_cooldown", "reset_cost", "reset_cycle_stats"],
                     "default": "update_provider"
                 },
                 "provider_id": { "type": "string" },
@@ -987,6 +987,7 @@ impl McpTool for TuneProviderSchedulingTool {
         let action =
             extract_str(&args, &["action"]).unwrap_or_else(|| "update_provider".to_string());
         match action.as_str() {
+            "pool_status" => self.handle_pool_status(ctx, &args).await,
             "update_provider" => self.handle_update_provider(ctx, &args).await,
             "tier_converge" => self.handle_tier_converge(ctx, &args).await,
             "update_key" => self.handle_update_key(ctx, &args).await,
@@ -1001,6 +1002,40 @@ impl McpTool for TuneProviderSchedulingTool {
 }
 
 impl TuneProviderSchedulingTool {
+    async fn handle_pool_status(
+        &self,
+        ctx: &ToolContext,
+        args: &Value,
+    ) -> Result<ToolOutput, McpError> {
+        let provider_id = extract_str(args, &["provider_id"]);
+        let presets = ctx.admin.get_scheduling_presets().await.ok();
+
+        if let Some(pid) = provider_id {
+            let status = ctx.admin.get_provider_pool_status(&pid).await?;
+            let scores = ctx.admin.get_pool_scores(&pid).await.ok();
+            return Ok(ToolOutput::ok_with_summary(
+                format!("Retrieved pool status and scores for provider {pid}."),
+                json!({
+                    "action": "pool_status",
+                    "provider_id": pid,
+                    "pool_status": status,
+                    "pool_scores": scores,
+                    "scheduling_presets": presets,
+                }),
+            ));
+        }
+
+        let overview = ctx.admin.get_pool_overview().await?;
+        Ok(ToolOutput::ok_with_summary(
+            "Retrieved gateway-wide pool overview and scheduling preset catalog.",
+            json!({
+                "action": "pool_status",
+                "pool_overview": overview,
+                "scheduling_presets": presets,
+            }),
+        ))
+    }
+
     async fn handle_update_provider(
         &self,
         ctx: &ToolContext,

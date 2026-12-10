@@ -1,6 +1,6 @@
 # Aether 内嵌 MCP Server 接入指南
 
-Aether 在 `aether-gateway` 进程内原生嵌入了基于 **Streamable HTTP** 协议的 MCP Server（`crates/aether-mcp`），用于将日常 AI 网关运维动作（供应商诊断、模型映射对齐、路由调优、号池分诊、OAuth 账号池探活与迁移、Codex 重置卡管理等）以 22 个高语义工作流工具开放给 MCP 客户端。
+Aether 在 `aether-gateway` 进程内原生嵌入了基于 **Streamable HTTP** 协议的 MCP Server（`crates/aether-mcp`），提供 **27 个工具**（工作流编排 + 完整基础 CRUD + 使用记录日志分析），覆盖供应商、号池、模型、路由、OAuth 账号池与运行日志排障。
 
 ---
 
@@ -93,13 +93,13 @@ curl -sS -X POST "https://aether-prod.example.com/mcp" \
   }'
 ```
 
-收到包含 `protocolVersion` 与 `mcp-session-id` 响应头即表示连接与鉴权正常，随后可调用 `server_info` 确认 `registered_tools_count == 22`。
+收到包含 `protocolVersion` 与 `mcp-session-id` 响应头即表示连接与鉴权正常，随后可调用 `server_info` 确认 `registered_tools_count == 27`。
 
 ---
 
-## 4. 22 个 Tool 分类速查表
+## 4. 27 个 Tool 分类速查表
 
-### A. 观测与诊断（4）
+### A. 观测、诊断与使用记录日志分析（5）
 
 | Tool | 性质 | 用途 |
 |---|---|---|
@@ -107,6 +107,7 @@ curl -sS -X POST "https://aether-prod.example.com/mcp" \
 | `inspect_provider` | 只读 | 全景查看单个供应商（摘要/端点/全量分页 Keys/模型/号池状态）或按条件筛选供应商列表 |
 | `diagnose_scheduling` | 只读 | 汇总调度审计、路由预览与 trace 链路，定位模型未命中或异常降级原因 |
 | `verify_serving` | 只读 | 对指定模型/供应商发起端到端推理与能力验证，输出可核验结果 |
+| `analyze_usage_logs` | 只读 | 使用记录日志与运行分析：聚合失败画像/错误分布/慢请求/提供商性能/模型排行，支持按多维过滤查询记录、单条 `detail + trace` 调度链路下钻、活跃流式请求与管理审计日志 |
 
 ### B. 上游探测、接入与端点维护（4）
 
@@ -130,7 +131,7 @@ curl -sS -X POST "https://aether-prod.example.com/mcp" \
 | Tool | 性质 | 用途 |
 |---|---|---|
 | `manage_routing_profile` | 变更（默认 `dry_run=true`） | 增量合并路由分组 `config_json`（不覆盖未提及策略与规则） |
-| `tune_provider_scheduling` | 变更（默认 `dry_run=true`） | 调整供应商调度预设、`pool_advanced`、failover 规则与单 Key 冷却/成本重置 |
+| `tune_provider_scheduling` | 查询 / 变更（写操作默认 `dry_run=true`） | 查看全站/单商号池实时状态、分值与预设目录（`pool_status`），调整调度预设、`pool_advanced`、failover 规则与单 Key 冷却/成本/周期重置 |
 | `batch_manage_pool_keys` | 变更（默认 `dry_run=true`） | 分片（≤100）批量启停、调参或清理号池 Key |
 
 ### E. 健康分诊与去重合并（3）
@@ -155,6 +156,15 @@ curl -sS -X POST "https://aether-prod.example.com/mcp" \
 |---|---|---|
 | `manage_proxy_nodes` | 查询 / 变更（写操作默认 `dry_run=true`） | 管理与测试手动代理节点 |
 | `manage_client_keys_and_system` | 查询 / 变更（写操作默认 `dry_run=true`） | 管理客户端 API Key、系统配置项与系统只读状态检查 |
+
+### H. 核心资源基础 CRUD（4）
+
+| Tool | 性质 | 用途 |
+|---|---|---|
+| `manage_providers` | 查询 / 变更（写操作默认 `dry_run=true`） | 提供商与端点完整 CRUD：创建、改名/启停/代理/头/配置深合并、带活跃 Key 与路由引用检查的安全删除、端点增删改查 |
+| `manage_provider_keys` | 查询 / 变更（写操作默认 `dry_run=true`） | 无需明文即可按 `key_id` 精准 CRUD：列表/详情（全脱敏）、RMW 修改、按 `key_ids` 启停、显式删 Key（强制先 `0600` 归档）、清除配额熔断/OAuth 失效标记 |
+| `manage_provider_models` | 查询 / 变更（写操作默认 `dry_run=true`） | 提供商模型记录精准 CRUD：筛选查询、单条/批量创建、改 `global_model_id`/启停、单删/批删、精准维护 `endpoint_ids` 绑定 |
+| `manage_global_models` | 查询 / 变更（写操作默认 `dry_run=true`） | 全局模型完整 CRUD：列表/详情、创建、RMW 编辑与 `model_mappings` 增删改（强制 Rust regex + 防降级校验）、带引用护栏删除、映射预览与归属提供商查询 |
 
 ---
 

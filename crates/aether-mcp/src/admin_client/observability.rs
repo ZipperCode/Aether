@@ -76,6 +76,54 @@ impl AdminClient {
         self.get_json(&format!("/api/admin/usage/{rid}")).await
     }
 
+    pub async fn get_usage_stats(&self, query: &[(&str, String)]) -> Result<Value, McpError> {
+        self.get_json_query("/api/admin/usage/stats", query).await
+    }
+
+    pub async fn get_active_usage_requests(
+        &self,
+        query: &[(&str, String)],
+    ) -> Result<Value, McpError> {
+        self.get_json_query("/api/admin/usage/active", query).await
+    }
+
+    pub async fn get_usage_aggregation_stats(
+        &self,
+        query: &[(&str, String)],
+    ) -> Result<Value, McpError> {
+        self.get_json_query("/api/admin/usage/aggregation/stats", query)
+            .await
+    }
+
+    pub async fn get_stats_error_distribution(
+        &self,
+        query: &[(&str, String)],
+    ) -> Result<Value, McpError> {
+        self.get_json_query("/api/admin/stats/errors/distribution", query)
+            .await
+    }
+
+    pub async fn get_stats_provider_performance(
+        &self,
+        query: &[(&str, String)],
+    ) -> Result<Value, McpError> {
+        self.get_json_query("/api/admin/stats/performance/providers", query)
+            .await
+    }
+
+    pub async fn get_stats_model_leaderboard(
+        &self,
+        query: &[(&str, String)],
+    ) -> Result<Value, McpError> {
+        self.get_json_query("/api/admin/stats/leaderboard/models", query)
+            .await
+    }
+
+    pub async fn list_admin_audit_logs(&self, query: &[(&str, String)]) -> Result<Value, McpError> {
+        self.get_json_query("/api/admin/monitoring/audit-logs", query)
+            .await
+    }
+
     pub async fn get_monitoring_trace(
         &self,
         request_id: &str,

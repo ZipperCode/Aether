@@ -171,10 +171,15 @@ async fn e2e_streamable_http_registers_all_22_tools_with_valid_schemas() {
         "manage_codex_reset_credits",
         "manage_proxy_nodes",
         "manage_client_keys_and_system",
+        "manage_providers",
+        "manage_provider_keys",
+        "manage_provider_models",
+        "manage_global_models",
+        "analyze_usage_logs",
     ]
     .into_iter()
     .collect();
-    assert_eq!(expected.len(), 22);
+    assert_eq!(expected.len(), 27);
 
     let mut seen = BTreeSet::new();
     for tool in tools {
@@ -202,13 +207,13 @@ async fn e2e_streamable_http_registers_all_22_tools_with_valid_schemas() {
 
     let seen_refs: BTreeSet<&str> = seen.iter().map(String::as_str).collect();
     assert_eq!(seen_refs, expected, "registered tool set mismatch");
-    assert_eq!(tools.len(), 22);
+    assert_eq!(tools.len(), 27);
 
     let info = call_mcp_tool(&client, &mcp_url, &session_id, "server_info", json!({})).await;
     assert_eq!(
         info.pointer("/mcp_server/registered_tools_count")
             .and_then(Value::as_u64),
-        Some(22),
+        Some(27),
         "server_info={info}"
     );
 }
