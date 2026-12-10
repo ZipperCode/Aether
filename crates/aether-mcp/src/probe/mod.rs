@@ -3,6 +3,11 @@
 //! Wave 2a populates `engine`, `formats`, `vendors`, and `oauth_antigravity` submodules on top of
 //! `ProbeConfig` and `ProbeClient`.
 
+pub mod engine;
+pub mod formats;
+pub mod oauth_antigravity;
+pub mod vendors;
+
 use crate::error::McpError;
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -50,6 +55,17 @@ impl ProbeClient {
             builder = builder.proxy(proxy);
         }
         let http = builder
+            .build()
+            .map_err(|err| McpError::Transport(format!("failed to build probe client: {err}")))?;
+        Ok(Self { config, http })
+    }
+
+    /// Builds a probe client bypassing system/environment HTTP proxies (useful for loopback targets).
+    pub fn new_no_proxy(config: ProbeConfig) -> Result<Self, McpError> {
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(config.timeout)
+            .user_agent(&config.user_agent)
             .build()
             .map_err(|err| McpError::Transport(format!("failed to build probe client: {err}")))?;
         Ok(Self { config, http })
