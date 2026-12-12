@@ -140,6 +140,143 @@ where
     reconcile_provider_model_whitelist_availability(state, provider_id).await
 }
 
+/// 针对单条 Global Model 同步指定 Provider 的模型关联、Endpoint 绑定与可用性。
+/// 不会触碰同一 Provider 下其他无关模型，避免误重建已被人工解绑的模型。
+pub async fn sync_single_global_model_provider_association<S>(
+    state: &S,
+    provider_id: &str,
+    global_model: &StoredAdminGlobalModel,
+    current_allowed_models: &[String],
+    discovered_models: &[Value],
+    allow_unbound_models: bool,
+) -> Result<(), S::Error>
+where
+    S: ModelFetchAssociationStore + Sync + ?Sized,
+{
+    if !state.has_global_model_reader()
+        || !state.has_global_model_writer()
+        || !global_model.is_active
+    {
+        return Ok(());
+    }
+
+    let mut provider_models = state
+        .list_admin_provider_models(&AdminProviderModelListQuery {
+            provider_id: provider_id.to_string(),
+            is_active: None,
+            offset: 0,
+            limit: 10_000,
+        })
+        .await?;
+    let mut existing_linked_models = collect_linked_provider_models(&provider_models, global_model);
+
+    if existing_linked_models.is_empty() {
+        let matched_allowed_models = current_allowed_models
+            .iter()
+            .filter(|allowed_model| {
+                global_model_matches_allowed_models(
+                    &global_model.name,
+                    global_model.config.as_ref(),
+                    std::slice::from_ref(*allowed_model),
+                )
+            })
+            .collect::<Vec<_>>();
+        if matched_allowed_models.is_empty()
+            || (discovered_models.is_empty() && !allow_unbound_models)
+        {
+            return Ok(());
+        }
+        let already_covered = provider_models.iter().any(|model| {
+            model.provider_model_name == global_model.name
+                || provider_model_matches_discovered_model(model, &global_model.name)
+                || matched_allowed_models
+                    .iter()
+                    .any(|allowed| provider_model_matches_discovered_model(model, allowed))
+        });
+        if already_covered {
+            return Ok(());
+        }
+
+        let (record, prospective_model) =
+            build_prospective_provider_model(provider_id, global_model)
+                .map_err(|err| state.model_fetch_internal_error(err.to_string()))?;
+        let endpoint_ids =
+            discovered_endpoint_ids_for_provider_model(&prospective_model, discovered_models);
+        if endpoint_ids.is_empty() {
+            if allow_unbound_models {
+                state.create_admin_provider_model(&record).await?;
+            }
+            return Ok(());
+        }
+        let mutation = CreateAdminProviderModelWithBindingsRecord::new(
+            record,
+            endpoint_ids,
+            "discovered".to_string(),
+        )
+        .map_err(|err| state.model_fetch_internal_error(err.to_string()))?;
+        match state
+            .create_admin_provider_model_with_bindings(&mutation)
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(err) => {
+                provider_models = state
+                    .list_admin_provider_models(&AdminProviderModelListQuery {
+                        provider_id: provider_id.to_string(),
+                        is_active: None,
+                        offset: 0,
+                        limit: 10_000,
+                    })
+                    .await?;
+                let concurrent_exists = provider_models.iter().any(|model| {
+                    model.global_model_id == global_model.id
+                        || model.provider_model_name == global_model.name
+                        || provider_model_matches_discovered_model(model, &global_model.name)
+                });
+                if !concurrent_exists {
+                    return Err(err);
+                }
+                existing_linked_models =
+                    collect_linked_provider_models(&provider_models, global_model);
+                if existing_linked_models.is_empty() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    sync_endpoint_bindings_for_provider_models(
+        state,
+        &existing_linked_models,
+        discovered_models,
+        false,
+        &[],
+    )
+    .await?;
+    reconcile_provider_models_availability(state, provider_id, &existing_linked_models).await
+}
+
+fn collect_linked_provider_models(
+    provider_models: &[StoredAdminProviderModel],
+    global_model: &StoredAdminGlobalModel,
+) -> Vec<StoredAdminProviderModel> {
+    provider_models
+        .iter()
+        .filter(|model| model.global_model_id == global_model.id)
+        .cloned()
+        .map(|mut model| {
+            // 使用本次写入后的最新 Global Model 定义，避免内存仓储快照残留旧别名配置。
+            model.global_model_name = Some(global_model.name.clone());
+            model.global_model_display_name = Some(global_model.display_name.clone());
+            model.global_model_default_price_per_request = global_model.default_price_per_request;
+            model.global_model_default_tiered_pricing = global_model.default_tiered_pricing.clone();
+            model.global_model_supported_capabilities = global_model.supported_capabilities.clone();
+            model.global_model_config = global_model.config.clone();
+            model
+        })
+        .collect()
+}
+
 async fn sync_provider_model_endpoint_bindings<S>(
     state: &S,
     provider_id: &str,
@@ -161,7 +298,27 @@ where
             limit: 10_000,
         })
         .await?;
-    if provider_models.is_empty() {
+    sync_endpoint_bindings_for_provider_models(
+        state,
+        &provider_models,
+        discovered_models,
+        replace_automatic,
+        authoritative_endpoint_ids,
+    )
+    .await
+}
+
+async fn sync_endpoint_bindings_for_provider_models<S>(
+    state: &S,
+    provider_models: &[StoredAdminProviderModel],
+    discovered_models: &[Value],
+    replace_automatic: bool,
+    authoritative_endpoint_ids: &[String],
+) -> Result<(), S::Error>
+where
+    S: ModelFetchAssociationStore + Sync + ?Sized,
+{
+    if provider_models.is_empty() || (discovered_models.is_empty() && !replace_automatic) {
         return Ok(());
     }
     let model_ids = provider_models
@@ -180,7 +337,7 @@ where
     }
     for model in provider_models {
         let disabled_endpoints = disabled_endpoints_by_model.get(&model.id);
-        let endpoint_ids = discovered_endpoint_ids_for_provider_model(&model, discovered_models)
+        let endpoint_ids = discovered_endpoint_ids_for_provider_model(model, discovered_models)
             .into_iter()
             .filter(|endpoint_id| {
                 disabled_endpoints.is_none_or(|disabled| !disabled.contains(endpoint_id))
@@ -399,49 +556,9 @@ where
         }) {
             continue;
         }
-        let record = UpsertAdminProviderModelRecord::new(
-            Uuid::new_v4().to_string(),
-            provider_id.to_string(),
-            global_model.id.clone(),
-            global_model.name.clone(),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            true,
-            true,
-            None,
-        )
-        .map_err(|err| state.model_fetch_internal_error(err.to_string()))?;
-        let prospective_model = StoredAdminProviderModel {
-            id: record.id.clone(),
-            provider_id: record.provider_id.clone(),
-            global_model_id: record.global_model_id.clone(),
-            provider_model_name: record.provider_model_name.clone(),
-            provider_model_mappings: record.provider_model_mappings.clone(),
-            price_per_request: record.price_per_request,
-            tiered_pricing: record.tiered_pricing.clone(),
-            supports_vision: record.supports_vision,
-            supports_function_calling: record.supports_function_calling,
-            supports_streaming: record.supports_streaming,
-            supports_extended_thinking: record.supports_extended_thinking,
-            supports_image_generation: record.supports_image_generation,
-            is_active: record.is_active,
-            is_available: record.is_available,
-            config: record.config.clone(),
-            created_at_unix_ms: None,
-            updated_at_unix_secs: None,
-            global_model_name: Some(global_model.name.clone()),
-            global_model_display_name: Some(global_model.display_name.clone()),
-            global_model_default_price_per_request: global_model.default_price_per_request,
-            global_model_default_tiered_pricing: global_model.default_tiered_pricing.clone(),
-            global_model_supported_capabilities: global_model.supported_capabilities.clone(),
-            global_model_config: global_model.config.clone(),
-        };
+        let (record, prospective_model) =
+            build_prospective_provider_model(provider_id, &global_model)
+                .map_err(|err| state.model_fetch_internal_error(err.to_string()))?;
         let endpoint_ids =
             discovered_endpoint_ids_for_provider_model(&prospective_model, discovered_models);
         if endpoint_ids.is_empty() {
@@ -494,6 +611,58 @@ where
     Ok(())
 }
 
+fn build_prospective_provider_model(
+    provider_id: &str,
+    global_model: &StoredAdminGlobalModel,
+) -> Result<
+    (UpsertAdminProviderModelRecord, StoredAdminProviderModel),
+    aether_data_contracts::DataLayerError,
+> {
+    let record = UpsertAdminProviderModelRecord::new(
+        Uuid::new_v4().to_string(),
+        provider_id.to_string(),
+        global_model.id.clone(),
+        global_model.name.clone(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        true,
+        true,
+        None,
+    )?;
+    let prospective_model = StoredAdminProviderModel {
+        id: record.id.clone(),
+        provider_id: record.provider_id.clone(),
+        global_model_id: record.global_model_id.clone(),
+        provider_model_name: record.provider_model_name.clone(),
+        provider_model_mappings: record.provider_model_mappings.clone(),
+        price_per_request: record.price_per_request,
+        tiered_pricing: record.tiered_pricing.clone(),
+        supports_vision: record.supports_vision,
+        supports_function_calling: record.supports_function_calling,
+        supports_streaming: record.supports_streaming,
+        supports_extended_thinking: record.supports_extended_thinking,
+        supports_image_generation: record.supports_image_generation,
+        is_active: record.is_active,
+        is_available: record.is_available,
+        config: record.config.clone(),
+        created_at_unix_ms: None,
+        updated_at_unix_secs: None,
+        global_model_name: Some(global_model.name.clone()),
+        global_model_display_name: Some(global_model.display_name.clone()),
+        global_model_default_price_per_request: global_model.default_price_per_request,
+        global_model_default_tiered_pricing: global_model.default_tiered_pricing.clone(),
+        global_model_supported_capabilities: global_model.supported_capabilities.clone(),
+        global_model_config: global_model.config.clone(),
+    };
+    Ok((record, prospective_model))
+}
+
 /// 基于一个 Provider 的全部 active Key 白名单统一核对模型可用性；批量抓取每个 Provider 只调用一次。
 pub async fn reconcile_provider_model_whitelist_availability<S>(
     state: &S,
@@ -503,6 +672,31 @@ where
     S: ModelFetchAssociationStore + Sync + ?Sized,
 {
     if !state.has_global_model_reader() || !state.has_global_model_writer() {
+        return Ok(());
+    }
+    let provider_models = state
+        .list_admin_provider_models(&AdminProviderModelListQuery {
+            provider_id: provider_id.to_string(),
+            is_active: None,
+            offset: 0,
+            limit: 10_000,
+        })
+        .await?;
+    reconcile_provider_models_availability(state, provider_id, &provider_models).await
+}
+
+async fn reconcile_provider_models_availability<S>(
+    state: &S,
+    provider_id: &str,
+    provider_models: &[StoredAdminProviderModel],
+) -> Result<(), S::Error>
+where
+    S: ModelFetchAssociationStore + Sync + ?Sized,
+{
+    if provider_models.is_empty()
+        || !state.has_global_model_reader()
+        || !state.has_global_model_writer()
+    {
         return Ok(());
     }
     let active_keys = state
@@ -519,17 +713,9 @@ where
         .iter()
         .flat_map(|key| json_string_list(key.allowed_models.as_ref()))
         .collect::<BTreeSet<_>>();
-    let provider_models = state
-        .list_admin_provider_models(&AdminProviderModelListQuery {
-            provider_id: provider_id.to_string(),
-            is_active: None,
-            offset: 0,
-            limit: 10_000,
-        })
-        .await?;
 
     for model in provider_models {
-        let matcher = ProviderModelNameMatcher::new(&model);
+        let matcher = ProviderModelNameMatcher::new(model);
         let is_available = all_allowed_models
             .iter()
             .any(|allowed_model| matcher.matches(allowed_model));
@@ -538,7 +724,7 @@ where
         }
 
         // 关联配置可能包含人工定价和格式映射，只同步动态可用状态。
-        let record = provider_model_record_with_availability(&model, is_available)
+        let record = provider_model_record_with_availability(model, is_available)
             .map_err(|err| state.model_fetch_internal_error(err.to_string()))?;
         state.update_admin_provider_model(&record).await?;
     }
@@ -1314,5 +1500,49 @@ mod tests {
         .expect("association should succeed");
 
         assert!(state.created.lock().expect("created").is_empty());
+    }
+
+    #[tokio::test]
+    async fn sync_single_global_model_only_links_target_model_and_preserves_disabled_bindings() {
+        let target_model = StoredAdminGlobalModel {
+            id: "global-new".to_string(),
+            name: "gpt-5-mini".to_string(),
+            display_name: "GPT 5 Mini".to_string(),
+            is_active: true,
+            default_price_per_request: None,
+            default_tiered_pricing: None,
+            supported_capabilities: None,
+            config: None,
+            created_at_unix_ms: None,
+            updated_at_unix_secs: None,
+            provider_count: 0,
+            active_provider_count: 0,
+            usage_count: 0,
+        };
+        let unrelated_unlinked_model = global_model();
+        let state = AssociationTestStore {
+            global_models: Mutex::new(vec![unrelated_unlinked_model, target_model.clone()]),
+            ..AssociationTestStore::default()
+        };
+
+        super::sync_single_global_model_provider_association(
+            &state,
+            "provider-1",
+            &target_model,
+            &["gpt-5".to_string(), "gpt-5-mini".to_string()],
+            &[
+                json!({ "id": "gpt-5", "endpoint_ids": ["ep-1"] }),
+                json!({ "id": "gpt-5-mini", "endpoint_ids": ["ep-2"] }),
+            ],
+            false,
+        )
+        .await
+        .expect("single-model sync should succeed");
+
+        let created = state.created.lock().expect("created mutex");
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0].model.global_model_id, "global-new");
+        assert_eq!(created[0].model.provider_model_name, "gpt-5-mini");
+        assert_eq!(created[0].endpoint_ids, vec!["ep-2".to_string()]);
     }
 }

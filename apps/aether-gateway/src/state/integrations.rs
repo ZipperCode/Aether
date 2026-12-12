@@ -721,8 +721,9 @@ impl ModelFetchRuntimeState for AppState {
             .kv_set(
                 &cache_key,
                 serialized,
+                // 保留 2 个抓取周期，避免临近下一轮定时抓取前缓存短暂过期导致新建模型缺少 Endpoint 证据。
                 Some(std::time::Duration::from_secs(
-                    model_fetch_interval_minutes().saturating_mul(60),
+                    model_fetch_interval_minutes().saturating_mul(120),
                 )),
             )
             .await

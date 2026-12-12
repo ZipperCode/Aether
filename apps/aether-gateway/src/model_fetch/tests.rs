@@ -18,7 +18,10 @@ use axum::routing::any;
 use axum::{extract::Request, Json, Router};
 use serde_json::json;
 
-use super::{perform_model_fetch_for_key, perform_model_fetch_once, ModelFetchRunSummary};
+use super::{
+    perform_model_fetch_for_key, perform_model_fetch_once, sync_global_model_provider_associations,
+    ModelFetchRunSummary,
+};
 use crate::AppState;
 
 async fn start_server(app: Router) -> (String, tokio::task::JoinHandle<()>) {
@@ -1992,4 +1995,359 @@ async fn auto_publish_discovered_models_skips_supplemented_codex_image_models() 
         updated_keys[0].allowed_models,
         Some(json!(["gpt-basic-test", "gpt-image-next-release"]))
     );
+}
+
+#[tokio::test]
+async fn sync_global_model_uses_cached_discovery_endpoints_and_scopes_to_target_model() {
+    let provider = sample_provider("provider-multi");
+    let endpoint_chat = sample_endpoint("provider-multi", "endpoint-chat", "https://example.com");
+    let endpoint_responses = StoredProviderCatalogEndpoint::new(
+        "endpoint-responses".to_string(),
+        "provider-multi".to_string(),
+        "openai:responses".to_string(),
+        Some("openai".to_string()),
+        Some("responses".to_string()),
+        true,
+    )
+    .expect("responses endpoint should build")
+    .with_transport_fields(
+        "https://example.com".to_string(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("responses transport should build");
+    let endpoint_inactive = StoredProviderCatalogEndpoint::new(
+        "endpoint-inactive".to_string(),
+        "provider-multi".to_string(),
+        "openai:chat".to_string(),
+        Some("openai".to_string()),
+        Some("chat".to_string()),
+        false,
+    )
+    .expect("inactive endpoint should build")
+    .with_transport_fields(
+        "https://example.com".to_string(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("inactive transport should build");
+    let mut key = sample_key("provider-multi", "key-multi");
+    key.api_formats = None;
+    key.allowed_models = Some(json!(["gpt-5-new", "gpt-other"]));
+
+    let provider_catalog_repository = Arc::new(InMemoryProviderCatalogReadRepository::seed(
+        vec![provider],
+        vec![endpoint_chat, endpoint_responses, endpoint_inactive],
+        vec![key],
+    ));
+    let global_model_repository = Arc::new(
+        InMemoryGlobalModelReadRepository::seed(Vec::new())
+            .with_admin_global_models(vec![
+                sample_global_model("global-new", "gpt-5-new", &[]),
+                sample_global_model("global-other", "gpt-other", &[]),
+            ])
+            .with_endpoint_provider_ids([
+                ("endpoint-chat", "provider-multi"),
+                ("endpoint-responses", "provider-multi"),
+                ("endpoint-inactive", "provider-multi"),
+            ]),
+    );
+    let state = AppState::new()
+        .expect("gateway should build")
+        .with_data_state_for_tests(
+            crate::data::GatewayDataState::disabled()
+                .attach_provider_catalog_repository_for_tests(Arc::clone(
+                    &provider_catalog_repository,
+                ))
+                .with_global_model_repository_for_tests(Arc::clone(&global_model_repository)),
+        );
+    state
+        .runtime_state()
+        .kv_set(
+            "upstream_models:provider-multi:key-multi",
+            json!([
+                {
+                    "id": "gpt-5-new",
+                    "endpoint_ids": ["endpoint-responses", "endpoint-inactive", "endpoint-deleted"]
+                },
+                {
+                    "id": "gpt-other",
+                    "endpoint_ids": ["endpoint-chat"]
+                }
+            ])
+            .to_string(),
+            Some(Duration::from_secs(300)),
+        )
+        .await
+        .expect("cache should seed");
+
+    sync_global_model_provider_associations(&state, "global-new")
+        .await
+        .expect("sync should succeed");
+
+    let provider_models = global_model_repository
+        .list_admin_provider_models(&AdminProviderModelListQuery {
+            provider_id: "provider-multi".to_string(),
+            is_active: None,
+            offset: 0,
+            limit: 20,
+        })
+        .await
+        .expect("provider models should list");
+    assert_eq!(provider_models.len(), 1);
+    assert_eq!(provider_models[0].global_model_id, "global-new");
+    assert_eq!(provider_models[0].provider_model_name, "gpt-5-new");
+
+    let bindings = global_model_repository
+        .list_model_endpoint_bindings(&[provider_models[0].id.clone()])
+        .await
+        .expect("bindings should list");
+    let active_endpoint_ids = bindings
+        .into_iter()
+        .filter(|binding| binding.is_active)
+        .map(|binding| binding.endpoint_id)
+        .collect::<Vec<_>>();
+    assert_eq!(active_endpoint_ids, vec!["endpoint-responses".to_string()]);
+}
+
+#[tokio::test]
+async fn sync_global_model_falls_back_to_single_endpoint_and_skips_ambiguous_multi_endpoint() {
+    let provider_single = StoredProviderCatalogProvider::new(
+        "provider-single".to_string(),
+        "antigravity".to_string(),
+        Some("https://example.com".to_string()),
+        "antigravity".to_string(),
+    )
+    .expect("single provider should build")
+    .with_transport_fields(true, false, true, None, None, None, None, None, None);
+    let endpoint_single = StoredProviderCatalogEndpoint::new(
+        "endpoint-gemini".to_string(),
+        "provider-single".to_string(),
+        "gemini:generate_content".to_string(),
+        Some("gemini".to_string()),
+        Some("generate_content".to_string()),
+        true,
+    )
+    .expect("single endpoint should build")
+    .with_transport_fields(
+        "https://example.com".to_string(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("single transport should build");
+    let mut key_single = sample_key("provider-single", "key-single");
+    key_single.api_formats = None;
+    key_single.allowed_models = Some(json!(["gemini-2.5-pro"]));
+
+    let provider_ambiguous = sample_provider("provider-ambiguous");
+    let endpoint_chat = sample_endpoint("provider-ambiguous", "ep-chat", "https://example.com");
+    let endpoint_responses = StoredProviderCatalogEndpoint::new(
+        "ep-responses".to_string(),
+        "provider-ambiguous".to_string(),
+        "openai:responses".to_string(),
+        Some("openai".to_string()),
+        Some("responses".to_string()),
+        true,
+    )
+    .expect("responses endpoint should build")
+    .with_transport_fields(
+        "https://example.com".to_string(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("responses transport should build");
+    let mut key_ambiguous = sample_key("provider-ambiguous", "key-ambiguous");
+    key_ambiguous.api_formats = None;
+    key_ambiguous.allowed_models = Some(json!(["gemini-2.5-pro"]));
+
+    let provider_catalog_repository = Arc::new(InMemoryProviderCatalogReadRepository::seed(
+        vec![provider_single, provider_ambiguous],
+        vec![endpoint_single, endpoint_chat, endpoint_responses],
+        vec![key_single, key_ambiguous],
+    ));
+    let global_model_repository = Arc::new(
+        InMemoryGlobalModelReadRepository::seed(Vec::new())
+            .with_admin_global_models(vec![sample_global_model(
+                "global-gemini",
+                "gemini-2.5-pro",
+                &[],
+            )])
+            .with_endpoint_provider_ids([
+                ("endpoint-gemini", "provider-single"),
+                ("ep-chat", "provider-ambiguous"),
+                ("ep-responses", "provider-ambiguous"),
+            ]),
+    );
+    let state = AppState::new()
+        .expect("gateway should build")
+        .with_data_state_for_tests(
+            crate::data::GatewayDataState::disabled()
+                .attach_provider_catalog_repository_for_tests(Arc::clone(
+                    &provider_catalog_repository,
+                ))
+                .with_global_model_repository_for_tests(Arc::clone(&global_model_repository)),
+        );
+
+    sync_global_model_provider_associations(&state, "global-gemini")
+        .await
+        .expect("sync should succeed");
+
+    let single_models = global_model_repository
+        .list_admin_provider_models(&AdminProviderModelListQuery {
+            provider_id: "provider-single".to_string(),
+            is_active: None,
+            offset: 0,
+            limit: 20,
+        })
+        .await
+        .expect("single provider models should list");
+    assert_eq!(single_models.len(), 1);
+    let single_bindings = global_model_repository
+        .list_model_endpoint_bindings(&[single_models[0].id.clone()])
+        .await
+        .expect("single bindings should list");
+    assert_eq!(single_bindings.len(), 1);
+    assert_eq!(single_bindings[0].endpoint_id, "endpoint-gemini");
+
+    let ambiguous_models = global_model_repository
+        .list_admin_provider_models(&AdminProviderModelListQuery {
+            provider_id: "provider-ambiguous".to_string(),
+            is_active: None,
+            offset: 0,
+            limit: 20,
+        })
+        .await
+        .expect("ambiguous provider models should list");
+    assert!(ambiguous_models.is_empty());
+}
+
+#[tokio::test]
+async fn sync_global_model_codex_uses_persisted_metadata_when_cache_missing() {
+    let provider = StoredProviderCatalogProvider::new(
+        "provider-codex".to_string(),
+        "codex".to_string(),
+        Some("https://chatgpt.com/backend-api/codex".to_string()),
+        "codex".to_string(),
+    )
+    .expect("codex provider should build")
+    .with_transport_fields(true, false, true, None, None, None, None, None, None);
+    let endpoint_responses = StoredProviderCatalogEndpoint::new(
+        "ep-codex-responses".to_string(),
+        "provider-codex".to_string(),
+        "openai:responses".to_string(),
+        Some("openai".to_string()),
+        Some("responses".to_string()),
+        true,
+    )
+    .expect("responses endpoint should build")
+    .with_transport_fields(
+        "https://chatgpt.com/backend-api/codex".to_string(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("responses transport should build");
+    let endpoint_image = StoredProviderCatalogEndpoint::new(
+        "ep-codex-image".to_string(),
+        "provider-codex".to_string(),
+        "openai:image".to_string(),
+        Some("openai".to_string()),
+        Some("image".to_string()),
+        true,
+    )
+    .expect("image endpoint should build")
+    .with_transport_fields(
+        "https://chatgpt.com/backend-api/codex".to_string(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("image transport should build");
+    let mut key = sample_key("provider-codex", "key-codex");
+    key.auth_type = "oauth".to_string();
+    key.api_formats = Some(json!(["openai:responses", "openai:image"]));
+    key.allowed_models = Some(json!(["gpt-5.3-codex"]));
+    key.upstream_metadata = Some(json!({
+        "codex_models": {
+            "cards": {
+                "gpt-5.3-codex": { "supported_in_api": true }
+            }
+        }
+    }));
+
+    let provider_catalog_repository = Arc::new(InMemoryProviderCatalogReadRepository::seed(
+        vec![provider],
+        vec![endpoint_responses, endpoint_image],
+        vec![key],
+    ));
+    let global_model_repository = Arc::new(
+        InMemoryGlobalModelReadRepository::seed(Vec::new())
+            .with_admin_global_models(vec![sample_global_model(
+                "global-codex",
+                "gpt-5.3-codex",
+                &[],
+            )])
+            .with_endpoint_provider_ids([
+                ("ep-codex-responses", "provider-codex"),
+                ("ep-codex-image", "provider-codex"),
+            ]),
+    );
+    let state = AppState::new()
+        .expect("gateway should build")
+        .with_data_state_for_tests(
+            crate::data::GatewayDataState::disabled()
+                .attach_provider_catalog_repository_for_tests(Arc::clone(
+                    &provider_catalog_repository,
+                ))
+                .with_global_model_repository_for_tests(Arc::clone(&global_model_repository)),
+        );
+
+    sync_global_model_provider_associations(&state, "global-codex")
+        .await
+        .expect("sync should succeed");
+
+    let provider_models = global_model_repository
+        .list_admin_provider_models(&AdminProviderModelListQuery {
+            provider_id: "provider-codex".to_string(),
+            is_active: None,
+            offset: 0,
+            limit: 20,
+        })
+        .await
+        .expect("codex provider models should list");
+    assert_eq!(provider_models.len(), 1);
+    let bindings = global_model_repository
+        .list_model_endpoint_bindings(&[provider_models[0].id.clone()])
+        .await
+        .expect("codex bindings should list");
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].endpoint_id, "ep-codex-responses");
 }

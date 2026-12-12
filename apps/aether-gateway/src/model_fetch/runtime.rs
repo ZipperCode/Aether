@@ -3,6 +3,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use aether_data_contracts::repository::global_models::{
+    StoredAdminGlobalModel, StoredAdminProviderModel,
+};
 use aether_data_contracts::repository::provider_catalog::{
     ProviderCatalogUpstreamMetadataNamespaceUpdate, StoredProviderCatalogEndpoint,
     StoredProviderCatalogModelFetchCandidate, StoredProviderCatalogProvider,
@@ -13,11 +16,11 @@ use aether_model_fetch::{
     json_string_list, load_codex_image_models, model_catalog_upstream_metadata,
     model_fetch_interval_minutes, model_fetch_startup_delay_seconds, model_fetch_startup_enabled,
     pool_auto_publish_discovered_models_enabled, preset_models_for_provider,
-    reconcile_provider_model_whitelist_availability,
+    provider_model_matches_discovered_model, reconcile_provider_model_whitelist_availability,
     selected_models_fetch_endpoints_for_api_formats, supplement_codex_management_models,
     sync_provider_model_discovery_associations, sync_provider_model_whitelist_associations,
-    upstream_metadata_namespace_updates, ModelFetchAssociationStore, ModelFetchRunSummary,
-    CODEX_IMAGE_API_FORMAT,
+    sync_single_global_model_provider_association, upstream_metadata_namespace_updates,
+    ModelFetchAssociationStore, ModelFetchRunSummary, CODEX_IMAGE_API_FORMAT,
 };
 use futures_util::stream::{self, StreamExt};
 use serde_json::{json, Value};
@@ -127,20 +130,29 @@ pub(crate) async fn sync_global_model_provider_associations(
         .map(|provider| provider.id.clone())
         .collect::<Vec<_>>();
     let active_provider_ids = provider_ids.iter().cloned().collect::<BTreeSet<_>>();
-    let provider_ids_with_endpoints = state
+    let mut endpoints_by_provider = BTreeMap::<String, Vec<StoredProviderCatalogEndpoint>>::new();
+    for endpoint in state
         .list_provider_catalog_endpoints_by_provider_ids(&provider_ids)
         .await?
-        .into_iter()
-        .map(|endpoint| endpoint.provider_id)
-        .collect::<BTreeSet<_>>();
-    let linked_provider_ids = state
+    {
+        endpoints_by_provider
+            .entry(endpoint.provider_id.clone())
+            .or_default()
+            .push(endpoint);
+    }
+    let mut linked_models_by_provider = BTreeMap::<String, Vec<StoredAdminProviderModel>>::new();
+    for model in state
         .list_admin_provider_models_by_global_model_id(global_model_id)
         .await?
-        .into_iter()
-        .map(|model| model.provider_id)
-        .collect::<BTreeSet<_>>();
+    {
+        linked_models_by_provider
+            .entry(model.provider_id.clone())
+            .or_default()
+            .push(model);
+    }
 
-    let mut allowed_models_by_provider = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut keys_by_provider =
+        BTreeMap::<String, Vec<StoredProviderCatalogModelFetchCandidate>>::new();
     for key in state
         .list_model_fetch_candidates_by_provider_ids(&provider_ids)
         .await
@@ -148,41 +160,80 @@ pub(crate) async fn sync_global_model_provider_associations(
         .into_iter()
         .filter(|key| key.is_active && active_provider_ids.contains(&key.provider_id))
     {
-        allowed_models_by_provider
-            .entry(key.provider_id)
+        keys_by_provider
+            .entry(key.provider_id.clone())
             .or_default()
-            .extend(json_string_list(key.allowed_models.as_ref()));
+            .push(key);
     }
 
     let targets = providers
         .into_iter()
         .filter_map(|provider| {
-            let allowed_models = allowed_models_by_provider
-                .remove(&provider.id)
-                .unwrap_or_default()
-                .into_iter()
-                .collect::<Vec<_>>();
-            let should_sync = linked_provider_ids.contains(&provider.id)
-                || global_model_matches_allowed_models(
+            let active_keys = keys_by_provider.remove(&provider.id).unwrap_or_default();
+            let mut allowed_models = BTreeSet::new();
+            let mut matching_keys = Vec::new();
+            for key in &active_keys {
+                let key_allowed_models = json_string_list(key.allowed_models.as_ref());
+                if global_model_matches_allowed_models(
                     &global_model.name,
                     global_model.config.as_ref(),
-                    &allowed_models,
-                );
-            let allow_unbound_models = !provider_ids_with_endpoints.contains(&provider.id);
-            should_sync.then_some((provider.id, allowed_models, allow_unbound_models))
+                    &key_allowed_models,
+                ) {
+                    matching_keys.push(key.clone());
+                }
+                allowed_models.extend(key_allowed_models);
+            }
+            let linked_models = linked_models_by_provider
+                .remove(&provider.id)
+                .unwrap_or_default();
+            let should_sync = !linked_models.is_empty() || !matching_keys.is_empty();
+            if !should_sync {
+                return None;
+            }
+            let endpoints = endpoints_by_provider
+                .remove(&provider.id)
+                .unwrap_or_default();
+            let allow_unbound_models = endpoints.is_empty();
+            Some((
+                provider,
+                endpoints,
+                active_keys,
+                matching_keys,
+                linked_models,
+                allowed_models.into_iter().collect::<Vec<_>>(),
+                allow_unbound_models,
+            ))
         })
         .collect::<Vec<_>>();
 
+    let global_model_ref = &global_model;
     let results = stream::iter(targets.into_iter().map(
-        |(provider_id, allowed_models, allow_unbound_models)| async move {
-            sync_provider_model_whitelist_associations(
+        |(
+            provider,
+            endpoints,
+            active_keys,
+            matching_keys,
+            linked_models,
+            allowed_models,
+            allow_unbound_models,
+        )| async move {
+            let discovered_models = resolve_global_model_sync_discovered_models(
                 state,
-                &provider_id,
+                &provider,
+                global_model_ref,
+                &endpoints,
+                &active_keys,
+                &matching_keys,
+                &linked_models,
+            )
+            .await;
+            sync_single_global_model_provider_association(
+                state,
+                &provider.id,
+                global_model_ref,
                 &allowed_models,
-                &[],
+                &discovered_models,
                 allow_unbound_models,
-                false,
-                &[],
             )
             .await
         },
@@ -194,6 +245,188 @@ pub(crate) async fn sync_global_model_provider_associations(
         result.map_err(GatewayError::Internal)?;
     }
     Ok(())
+}
+
+async fn resolve_global_model_sync_discovered_models(
+    state: &AppState,
+    provider: &StoredProviderCatalogProvider,
+    global_model: &StoredAdminGlobalModel,
+    endpoints: &[StoredProviderCatalogEndpoint],
+    active_keys: &[StoredProviderCatalogModelFetchCandidate],
+    matching_keys: &[StoredProviderCatalogModelFetchCandidate],
+    linked_models: &[StoredAdminProviderModel],
+) -> Vec<Value> {
+    let active_endpoints = endpoints
+        .iter()
+        .filter(|endpoint| endpoint.is_active)
+        .collect::<Vec<_>>();
+    if active_endpoints.is_empty() {
+        return Vec::new();
+    }
+    let active_endpoint_ids = active_endpoints
+        .iter()
+        .map(|endpoint| endpoint.id.as_str())
+        .collect::<BTreeSet<_>>();
+
+    // 1. 优先复用已有上游发现缓存中的精确 Endpoint 证据；大号池下已覆盖全部激活 Endpoint 时提前短路。
+    let cache_keys = if matching_keys.is_empty() {
+        active_keys
+    } else {
+        matching_keys
+    };
+    let mut matched_cached_models = Vec::new();
+    let mut covered_endpoint_ids = BTreeSet::<String>::new();
+    for key in cache_keys {
+        let cache_key = format!("upstream_models:{}:{}", provider.id, key.id);
+        let Some(raw) = state
+            .runtime_state()
+            .kv_get(&cache_key)
+            .await
+            .ok()
+            .flatten()
+        else {
+            continue;
+        };
+        let Ok(models) = serde_json::from_str::<Vec<Value>>(&raw) else {
+            continue;
+        };
+        for item in models {
+            let Some(model_id) = item.get("id").and_then(Value::as_str).map(str::trim) else {
+                continue;
+            };
+            if model_id.is_empty() {
+                continue;
+            }
+            let matches_target = global_model_matches_allowed_models(
+                &global_model.name,
+                global_model.config.as_ref(),
+                &[model_id.to_string()],
+            ) || linked_models
+                .iter()
+                .any(|model| provider_model_matches_discovered_model(model, model_id));
+            if !matches_target {
+                continue;
+            }
+            let valid_endpoint_ids = json_string_list(item.get("endpoint_ids"))
+                .into_iter()
+                .filter(|endpoint_id| active_endpoint_ids.contains(endpoint_id.as_str()))
+                .collect::<Vec<_>>();
+            if valid_endpoint_ids.is_empty() {
+                continue;
+            }
+            covered_endpoint_ids.extend(valid_endpoint_ids.iter().cloned());
+            let mut filtered_item = item;
+            if let Some(object) = filtered_item.as_object_mut() {
+                object.insert("endpoint_ids".to_string(), json!(valid_endpoint_ids));
+            }
+            matched_cached_models.push(filtered_item);
+        }
+        if covered_endpoint_ids.len() >= active_endpoint_ids.len() {
+            break;
+        }
+    }
+    if !matched_cached_models.is_empty() {
+        return aggregate_models_for_cache(&matched_cached_models);
+    }
+
+    // 2. 缓存缺失/冷启动时，仅对 DB 中 allowed_models 已证明上游支持的 Provider 做无歧义本地推导。
+    if matching_keys.is_empty() {
+        return Vec::new();
+    }
+
+    if provider.provider_type.trim().eq_ignore_ascii_case("codex")
+        && matching_keys.iter().any(|key| {
+            key.upstream_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get("codex_models"))
+                .and_then(|catalog| catalog.get("cards"))
+                .and_then(Value::as_object)
+                .is_some_and(|cards| {
+                    let card_ids = cards.keys().cloned().collect::<Vec<_>>();
+                    global_model_matches_allowed_models(
+                        &global_model.name,
+                        global_model.config.as_ref(),
+                        &card_ids,
+                    )
+                })
+        })
+    {
+        let responses_endpoint_ids = active_endpoints
+            .iter()
+            .filter(|endpoint| {
+                crate::ai_serving::normalize_api_format_alias(&endpoint.api_format)
+                    == "openai:responses"
+            })
+            .map(|endpoint| endpoint.id.clone())
+            .collect::<Vec<_>>();
+        if !responses_endpoint_ids.is_empty() {
+            return vec![json!({
+                "id": global_model.name,
+                "endpoint_ids": responses_endpoint_ids,
+            })];
+        }
+    }
+
+    let key_allowed_endpoints = active_endpoints
+        .iter()
+        .copied()
+        .filter(|endpoint| {
+            matching_keys.iter().any(|key| {
+                let key_formats = json_string_list(key.api_formats.as_ref());
+                key_formats.is_empty()
+                    || key_formats.iter().any(|format| {
+                        crate::ai_serving::api_format_permission_covers(
+                            format,
+                            &endpoint.api_format,
+                        )
+                    })
+            })
+        })
+        .collect::<Vec<_>>();
+    if key_allowed_endpoints.is_empty() {
+        return Vec::new();
+    }
+
+    let declared_families = crate::model_metadata::global_model_declared_families(
+        global_model.config.as_ref(),
+        global_model.supported_capabilities.as_ref(),
+    );
+    let inferred_endpoints = match declared_families {
+        crate::model_metadata::DeclaredModelFamilies::Invalid => return Vec::new(),
+        crate::model_metadata::DeclaredModelFamilies::Valid(_) => {
+            let matched = key_allowed_endpoints
+                .into_iter()
+                .filter(|endpoint| declared_families.supports_api_format(&endpoint.api_format))
+                .collect::<Vec<_>>();
+            let distinct_formats = matched
+                .iter()
+                .map(|endpoint| crate::ai_serving::normalize_api_format_alias(&endpoint.api_format))
+                .collect::<BTreeSet<_>>();
+            if distinct_formats.len() == 1 {
+                matched
+            } else {
+                Vec::new()
+            }
+        }
+        crate::model_metadata::DeclaredModelFamilies::Absent => {
+            if key_allowed_endpoints.len() == 1 {
+                key_allowed_endpoints
+            } else {
+                Vec::new()
+            }
+        }
+    };
+    if inferred_endpoints.is_empty() {
+        return Vec::new();
+    }
+
+    vec![json!({
+        "id": global_model.name,
+        "endpoint_ids": inferred_endpoints
+            .into_iter()
+            .map(|endpoint| endpoint.id.clone())
+            .collect::<Vec<_>>(),
+    })]
 }
 
 async fn perform_model_fetch_once_with_state<S>(

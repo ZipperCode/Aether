@@ -9,7 +9,7 @@ pub use association_sync::{
     ensure_discovered_global_models, global_model_matches_allowed_models,
     provider_model_matches_discovered_model, reconcile_provider_model_whitelist_availability,
     sync_provider_model_discovery_associations, sync_provider_model_whitelist_associations,
-    ModelFetchAssociationStore,
+    sync_single_global_model_provider_association, ModelFetchAssociationStore,
 };
 pub use codex::{
     load_codex_image_models, supplement_codex_management_models, CODEX_IMAGE_API_FORMAT,

@@ -1682,3 +1682,104 @@ async fn gateway_handles_admin_global_model_providers_locally_with_trusted_admin
     gateway_handle.abort();
     upstream_handle.abort();
 }
+
+#[tokio::test]
+async fn gateway_create_global_model_auto_binds_provider_with_endpoints_from_upstream_cache() {
+    let mut key = sample_bound_key(
+        "key-pool-1",
+        "provider-pool",
+        "openai:responses",
+        "sk-pool-secret",
+    );
+    key.api_formats = Some(json!(["openai:chat", "openai:responses"]));
+    key.allowed_models = Some(json!(["gpt-5.4"]));
+    let provider_catalog_repository = Arc::new(InMemoryProviderCatalogReadRepository::seed(
+        vec![sample_provider("provider-pool", "openai", 10)],
+        vec![
+            sample_endpoint(
+                "endpoint-pool-chat",
+                "provider-pool",
+                "openai:chat",
+                "https://api.example.com/v1/chat/completions",
+            ),
+            sample_endpoint(
+                "endpoint-pool-responses",
+                "provider-pool",
+                "openai:responses",
+                "https://api.example.com/v1/responses",
+            ),
+        ],
+        vec![key],
+    ));
+    let global_model_repository = Arc::new(
+        InMemoryGlobalModelReadRepository::seed(Vec::new())
+            .with_admin_global_models(Vec::new())
+            .with_endpoint_provider_ids([
+                ("endpoint-pool-chat", "provider-pool"),
+                ("endpoint-pool-responses", "provider-pool"),
+            ]),
+    );
+    let state = AppState::new()
+        .expect("gateway should build")
+        .with_data_state_for_tests(
+            GatewayDataState::with_provider_catalog_reader_for_tests(provider_catalog_repository)
+                .with_global_model_repository_for_tests(global_model_repository.clone()),
+        );
+    state
+        .runtime_state()
+        .kv_set(
+            "upstream_models:provider-pool:key-pool-1",
+            json!([{
+                "id": "gpt-5.4",
+                "endpoint_ids": ["endpoint-pool-responses"]
+            }])
+            .to_string(),
+            Some(std::time::Duration::from_secs(300)),
+        )
+        .await
+        .expect("upstream models cache should seed");
+
+    let gateway = build_router_with_state(state);
+    let (gateway_url, gateway_handle) = start_server(gateway).await;
+
+    let response = reqwest::Client::new()
+        .post(format!("{gateway_url}/api/admin/models/global"))
+        .header(crate::constants::GATEWAY_HEADER, "rust-phase3b")
+        .header(TRUSTED_ADMIN_USER_ID_HEADER, "admin-user-123")
+        .header(TRUSTED_ADMIN_USER_ROLE_HEADER, "admin")
+        .header(TRUSTED_ADMIN_SESSION_ID_HEADER, "session-123")
+        .json(&json!({
+            "name": "gpt-5.4",
+            "display_name": "GPT 5.4"
+        }))
+        .send()
+        .await
+        .expect("request should succeed");
+
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let payload: serde_json::Value = response.json().await.expect("json body should parse");
+    assert_eq!(payload["provider_count"], 1);
+    assert_eq!(payload["active_provider_count"], 1);
+
+    let provider_models = global_model_repository
+        .list_admin_provider_models(&AdminProviderModelListQuery {
+            provider_id: "provider-pool".to_string(),
+            is_active: None,
+            offset: 0,
+            limit: 20,
+        })
+        .await
+        .expect("provider models should list");
+    assert_eq!(provider_models.len(), 1);
+    assert_eq!(provider_models[0].provider_model_name, "gpt-5.4");
+
+    let bindings = global_model_repository
+        .list_model_endpoint_bindings(&[provider_models[0].id.clone()])
+        .await
+        .expect("bindings should list");
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].endpoint_id, "endpoint-pool-responses");
+    assert!(bindings[0].is_active);
+
+    gateway_handle.abort();
+}
