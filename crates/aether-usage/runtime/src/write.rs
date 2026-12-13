@@ -4,8 +4,9 @@ use aether_ai_formats::UPSTREAM_IS_STREAM_KEY;
 use aether_contracts::{ExecutionPlan, ExecutionTelemetry};
 use aether_data_contracts::repository::usage::{
     UpsertUsageRecord, UsageBodyCaptureState, BILLING_MULTIPLIER_SNAPSHOT_METADATA_KEY,
-    LIVE_SESSION_METADATA_KEY, ROUTING_GROUP_BILLING_MULTIPLIER_METADATA_KEY,
-    ROUTING_GROUP_ID_METADATA_KEY, ROUTING_GROUP_NAME_METADATA_KEY, USAGE_AVAILABLE_METADATA_KEY,
+    LIVE_SESSION_METADATA_KEY, PROVIDER_RESPONSE_MODEL_CONFLICT_METADATA_KEY,
+    ROUTING_GROUP_BILLING_MULTIPLIER_METADATA_KEY, ROUTING_GROUP_ID_METADATA_KEY,
+    ROUTING_GROUP_NAME_METADATA_KEY, USAGE_AVAILABLE_METADATA_KEY,
     USAGE_PRICING_AVAILABLE_METADATA_KEY, WEBSOCKET_MODE_METADATA_KEY,
     WEBSOCKET_TRANSPORT_METADATA_KEY,
 };
@@ -1004,6 +1005,20 @@ pub fn build_stream_terminal_usage_payload_seed(
         .and_then(|summary| summary.parser_error.clone())
         .map(|message| message.trim().to_string())
         .filter(|message| !message.is_empty());
+    let mut capture_metadata = build_payload_body_capture_metadata(
+        payload.provider_body_base64.as_deref(),
+        payload.client_body_base64.as_deref(),
+        payload.provider_body_state,
+        payload.client_body_state,
+    );
+    if payload
+        .terminal_summary
+        .as_ref()
+        .is_some_and(|summary| summary.provider_response_model_conflict)
+    {
+        let metadata = capture_metadata.get_or_insert_with(|| json!({}));
+        metadata[PROVIDER_RESPONSE_MODEL_CONFLICT_METADATA_KEY] = Value::Bool(true);
+    }
     StreamTerminalUsagePayloadSeed {
         report_kind: payload.report_kind.clone(),
         status_code: payload.status_code,
@@ -1032,12 +1047,7 @@ pub fn build_stream_terminal_usage_payload_seed(
             .and_then(|summary| summary.provider_actual_service_tier.clone()),
         observed_stream_finish,
         terminal_error_message,
-        capture_metadata: build_payload_body_capture_metadata(
-            payload.provider_body_base64.as_deref(),
-            payload.client_body_base64.as_deref(),
-            payload.provider_body_state,
-            payload.client_body_state,
-        ),
+        capture_metadata,
     }
 }
 
@@ -5086,7 +5096,7 @@ mod tests {
         standardized_usage.output_tokens = 21;
         standardized_usage.cache_creation_tokens = 2;
         standardized_usage.cache_read_tokens = 3;
-        let payload = GatewayStreamReportRequest {
+        let mut payload = GatewayStreamReportRequest {
             trace_id: "trace-stream-summary-usage-1".to_string(),
             report_kind: "openai_chat_stream_success".to_string(),
             report_context: Some(json!({
@@ -5106,6 +5116,7 @@ mod tests {
                 response_id: Some("resp_summary_1".to_string()),
                 model: Some("gpt-5.4".to_string()),
                 provider_response_model: Some("gpt-5.4-2026-08-01".to_string()),
+                provider_response_model_conflict: true,
                 provider_actual_service_tier: Some("Default".to_string()),
                 observed_finish: true,
                 unknown_event_count: 0,
@@ -5146,6 +5157,18 @@ mod tests {
                 .and_then(Value::as_str),
             Some("gpt-5.4-2026-08-01")
         );
+
+        payload.provider_body_state = Some(UsageBodyCaptureState::Inline);
+        payload.provider_body_base64 = Some(base64::engine::general_purpose::STANDARD.encode(
+            "data: {\"type\":\"response.created\",\"response\":{\"model\":\"early\"}}\n\n",
+        ));
+        let event =
+            build_stream_terminal_usage_event(&plan, payload.report_context.as_ref(), &payload)
+                .unwrap();
+        let record = build_upsert_usage_record_from_event(&event).unwrap();
+        let metadata = record.request_metadata.unwrap();
+        assert_eq!(metadata["provider_response_model"], "gpt-5.4-2026-08-01");
+        assert_eq!(metadata["provider_response_model_conflict"], true);
     }
 
     #[test]

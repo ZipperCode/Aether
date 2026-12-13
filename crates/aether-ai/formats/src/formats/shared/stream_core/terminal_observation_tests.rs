@@ -246,6 +246,19 @@ fn chat_delayed_tool_identity_and_usage_only_preserve_summaries() {
 }
 
 #[test]
+fn gemini_response_model_uses_last_nested_version() {
+    let context = context("gemini:generate_content");
+    let mut observer = StreamingStandardTerminalObserver::default();
+    observer.push_bytes(
+        &context,
+        b"data: {\"modelVersion\":\"early\"}\n\ndata: {\"response\":{\"response\":{\"modelVersion\":\"final\"}}}\n\n",
+    );
+    let summary = observer.latest_summary().unwrap();
+    assert_eq!(summary.provider_response_model.as_deref(), Some("final"));
+    assert!(summary.provider_response_model_conflict);
+}
+
+#[test]
 fn gemini_content_tools_and_errors_preserve_summaries() {
     let ctx = context("gemini:generate_content");
     let parts = vec![

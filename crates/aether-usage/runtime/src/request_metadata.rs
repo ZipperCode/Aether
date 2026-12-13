@@ -11,9 +11,10 @@ use aether_data_contracts::repository::usage::{
     UsageBodyCaptureState, BILLING_MULTIPLIER_SNAPSHOT_METADATA_KEY,
     CHAT_PII_REDACTION_METADATA_KEY, PROVIDER_ACTUAL_SERVICE_TIER_METADATA_KEY,
     PROVIDER_CACHE_TTL_MINUTES_METADATA_KEY, PROVIDER_REASONING_EFFORT_METADATA_KEY,
-    PROVIDER_RESPONSE_MODEL_METADATA_KEY, PROVIDER_SERVICE_TIER_METADATA_KEY,
-    REQUESTED_REASONING_EFFORT_METADATA_KEY, ROUTING_GROUP_BILLING_MULTIPLIER_METADATA_KEY,
-    ROUTING_GROUP_ID_METADATA_KEY, ROUTING_GROUP_NAME_METADATA_KEY,
+    PROVIDER_RESPONSE_MODEL_CONFLICT_METADATA_KEY, PROVIDER_RESPONSE_MODEL_METADATA_KEY,
+    PROVIDER_SERVICE_TIER_METADATA_KEY, REQUESTED_REASONING_EFFORT_METADATA_KEY,
+    ROUTING_GROUP_BILLING_MULTIPLIER_METADATA_KEY, ROUTING_GROUP_ID_METADATA_KEY,
+    ROUTING_GROUP_NAME_METADATA_KEY,
 };
 use serde_json::{Map, Value};
 
@@ -285,38 +286,22 @@ pub(crate) fn attach_provider_response_model_metadata(
     response_headers: Option<&Value>,
     provider_api_format: Option<&str>,
 ) -> Option<Value> {
-    let body_response_model = extract_provider_model_from_response_capture(
-        response_body,
-        response_body_state,
-        provider_api_format,
-    );
-    let header_response_model = if body_response_model.is_none() {
-        extract_provider_model_from_response_headers(response_headers, provider_api_format)
-    } else {
-        None
-    };
-    if body_response_model.is_none() && header_response_model.is_none() {
+    // 候选切换已在 refresh 时清理。排队、裁剪和入库只补缺，不覆盖终态摘要。
+    if metadata
+        .as_ref()
+        .and_then(|value| value.get(PROVIDER_RESPONSE_MODEL_METADATA_KEY))
+        .and_then(Value::as_str)
+        .is_some_and(|model| !model.trim().is_empty())
+    {
         return metadata;
     }
-
-    let mut object = match metadata {
-        Some(Value::Object(object)) => object,
-        _ => Map::new(),
-    };
-    if let Some(response_model) = body_response_model {
-        object.insert(
-            PROVIDER_RESPONSE_MODEL_METADATA_KEY.to_string(),
-            Value::String(response_model),
-        );
-    } else if !object.contains_key(PROVIDER_RESPONSE_MODEL_METADATA_KEY) {
-        if let Some(response_model) = header_response_model {
-            object.insert(
-                PROVIDER_RESPONSE_MODEL_METADATA_KEY.to_string(),
-                Value::String(response_model),
-            );
-        }
-    }
-    (!object.is_empty()).then_some(Value::Object(object))
+    refresh_provider_response_model_metadata(
+        metadata,
+        response_body,
+        response_body_state,
+        response_headers,
+        provider_api_format,
+    )
 }
 
 /// 终态候选刷新响应模型：显式清除旧候选残留，再依次从完整响应体与上游响应头提取
@@ -333,6 +318,7 @@ pub(crate) fn refresh_provider_response_model_metadata(
         _ => Map::new(),
     };
     object.remove(PROVIDER_RESPONSE_MODEL_METADATA_KEY);
+    object.remove(PROVIDER_RESPONSE_MODEL_CONFLICT_METADATA_KEY);
 
     let response_model = extract_provider_model_from_response_capture(
         response_body,
@@ -999,7 +985,7 @@ mod tests {
 
     #[test]
     fn response_model_metadata_is_independent_from_mapping_and_clears_stale_values() {
-        let metadata = attach_provider_response_model_metadata(
+        let metadata = refresh_provider_response_model_metadata(
             Some(json!({"provider_response_model": "old-model", "trace_id": "trace-1"})),
             Some(&json!({"model": "gpt-5.1"})),
             Some(UsageBodyCaptureState::Inline),

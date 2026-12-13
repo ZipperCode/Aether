@@ -30,7 +30,29 @@
             v-if="responseModel"
             class="min-w-0 break-all whitespace-normal"
             data-usage-model-response
-          ><span class="mr-1 text-[10px] text-muted-foreground/70">{{ t('ui.responseModel') }}</span>{{ responseModel }}</span>
+          >
+            <span class="mr-1 text-[10px] text-muted-foreground/70">{{ t('ui.responseModel') }}</span>{{ responseModel }}
+            <Badge
+              v-if="modelDifference"
+              variant="outline"
+              class="ml-1 h-4 whitespace-nowrap px-1 text-[10px]"
+              :class="modelDifference === 'variant'
+                ? 'border-amber-500/30 text-amber-600 dark:text-amber-400'
+                : 'border-orange-500/30 text-orange-600 dark:text-orange-400'"
+              :data-usage-model-difference="modelDifference"
+              :title="t('ui.responseModelComparison', { sent: sentModel, received: responseModel })"
+            >
+              {{ modelDifference === 'variant' ? t('ui.modelVariant') : t('ui.modelMismatch') }}
+            </Badge>
+            <Badge
+              v-if="record.response_model_conflict"
+              variant="outline"
+              class="ml-1 h-4 whitespace-nowrap border-orange-500/30 px-1 text-[10px] text-orange-600 dark:text-orange-400"
+              :title="t('ui.responseModelConflictHint')"
+            >
+              {{ t('ui.responseModelConflict') }}
+            </Badge>
+          </span>
         </div>
       </template>
       <template v-if="!shouldStackBadges">
@@ -97,6 +119,7 @@ interface UsageModelDisplayRecord {
   model: string
   target_model?: string | null
   response_model?: string | null
+  response_model_conflict?: boolean
   request_type?: string | null
   requested_reasoning_effort?: string | null
   reasoning_effort?: string | null
@@ -134,13 +157,18 @@ const mappingModel = computed(() => {
   return null
 })
 
-const responseModel = computed(() => {
-  const response = normalizeText(props.record.response_model)
-  if (!response) return null
-  if (response !== normalizeText(props.record.model) || mappingModel.value !== null) {
-    return response
-  }
-  return null
+const sentModel = computed(() => mappingModel.value ?? props.record.model.trim())
+const responseModel = computed(() => normalizeText(props.record.response_model))
+
+function normalizeModelVariant(model: string) {
+  return model.toLowerCase().replace(/-latest$/, '').replace(/-(?:\d{4}-\d{2}-\d{2}|\d{8})$/, '')
+}
+
+const modelDifference = computed(() => {
+  const sent = sentModel.value
+  const received = responseModel.value
+  if (!received || !sent || sent.toLowerCase() === received.toLowerCase()) return null
+  return normalizeModelVariant(sent) === normalizeModelVariant(received) ? 'variant' : 'mismatch'
 })
 
 const hasModelFacts = computed(() => mappingModel.value !== null || responseModel.value !== null)

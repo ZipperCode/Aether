@@ -1199,6 +1199,7 @@ fn merge_stream_terminal_summary(
     if current_summary.model.is_none() {
         current_summary.model = observed.model;
     }
+    current_summary.provider_response_model_conflict |= observed.provider_response_model_conflict;
     if observed.provider_response_model.is_some() {
         current_summary.provider_response_model = observed.provider_response_model;
     }

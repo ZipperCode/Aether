@@ -26,6 +26,7 @@ use aether_provider_pool::{
     openrouter_quota_url_host_is_allowed, ProviderPoolQuotaRequestSpec, ProviderPoolService,
     ProviderQuotaServingPolicy,
 };
+use std::future::Future;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::warn;
 
@@ -1089,6 +1090,7 @@ pub(crate) async fn persist_provider_quota_refresh_state(
         std::future::ready(()),
     )
     .await
+    .map(|key| key.is_some())
 }
 
 pub(crate) async fn persist_credential_fenced_provider_quota_refresh_state(
@@ -1111,6 +1113,7 @@ pub(crate) async fn persist_credential_fenced_provider_quota_refresh_state(
         std::future::ready(()),
     )
     .await
+    .map(|key| key.is_some())
 }
 
 pub(crate) async fn persist_codex_provider_quota_refresh_state(
@@ -1376,7 +1379,7 @@ pub(crate) async fn persist_fenced_provider_quota_refresh_state(
     Ok(false)
 }
 
-async fn persist_provider_quota_refresh_state_after_read<F>(
+pub(super) async fn persist_provider_quota_refresh_state_after_read<F>(
     state: &AdminAppState<'_>,
     key_id: &str,
     metadata_update: Option<&serde_json::Value>,
@@ -1385,9 +1388,9 @@ async fn persist_provider_quota_refresh_state_after_read<F>(
     encrypted_auth_config: Option<String>,
     expected_credential_fence: Option<&ProviderTransportCredentialFence>,
     after_read: F,
-) -> Result<bool, GatewayError>
+) -> Result<Option<StoredProviderCatalogKey>, GatewayError>
 where
-    F: std::future::Future<Output = ()>,
+    F: Future<Output = ()>,
 {
     let mut safe_metadata_update =
         metadata_update.map(|value| admin_provider_upstream_metadata_safe_json(Some(value)));
@@ -1398,23 +1401,19 @@ where
         .into_iter()
         .next()
     else {
-        return Ok(false);
+        return Ok(None);
     };
     after_read.await;
-    if expected_credential_fence.is_some_and(|f| f.credential.provider_type == "antigravity") {
-        if let (Some(groups), Some(stored)) = (
-            safe_metadata_update
-                .as_mut()
-                .and_then(|m| m.pointer_mut("/antigravity/quota_groups"))
-                .and_then(serde_json::Value::as_array_mut),
-            latest_key
-                .upstream_metadata
-                .as_ref()
-                .and_then(|m| m.pointer("/antigravity/quota_groups"))
-                .and_then(serde_json::Value::as_array),
-        ) {
-            super::antigravity::retain_unobserved_window_exclusions(groups, stored);
-        }
+    if let (Some(incoming), Some(stored)) = (
+        safe_metadata_update
+            .as_mut()
+            .and_then(|m| m.get_mut("antigravity")),
+        latest_key
+            .upstream_metadata
+            .as_ref()
+            .and_then(|m| m.get("antigravity")),
+    ) {
+        super::antigravity::retain_unobserved_window_exclusions(incoming, stored);
     }
     let metadata_update = safe_metadata_update.as_ref();
 
@@ -1477,7 +1476,7 @@ where
             || latest_key.auth_type != expected_credential_fence.credential.auth_type
             || latest_key.provider_id != expected_credential_fence.credential.provider_id
         {
-            return Ok(false);
+            return Ok(None);
         }
         if metadata_updates.len() > 1 {
             return Err(GatewayError::Internal(
@@ -1528,7 +1527,8 @@ where
                     updated_at_unix_secs: latest_key.updated_at_unix_secs,
                 },
             )
-            .await;
+            .await
+            .map(|saved| saved.then_some(latest_key));
     }
     if encrypted_auth_config.is_some() {
         return Err(GatewayError::Internal(
@@ -1545,7 +1545,7 @@ where
             )
             .await?
         {
-            return Ok(false);
+            return Ok(None);
         }
         return state
             .update_provider_catalog_key_status_snapshot(&ProviderCatalogKeyStatusSnapshotUpdate {
@@ -1553,7 +1553,8 @@ where
                 status_snapshot_patch: status_patch,
                 updated_at_unix_secs: latest_key.updated_at_unix_secs,
             })
-            .await;
+            .await
+            .map(|saved| saved.then_some(latest_key));
     }
 
     for (index, (namespace, value)) in metadata_updates.iter().enumerate() {
@@ -1583,7 +1584,7 @@ where
         if !persisted {
             // The refresh response is an authoritative snapshot.  Do not
             // replay it over a newer namespace after a CAS conflict.
-            return Ok(false);
+            return Ok(None);
         }
     }
     state
@@ -1594,6 +1595,7 @@ where
             latest_key.updated_at_unix_secs,
         )
         .await
+        .map(|saved| saved.then_some(latest_key))
 }
 
 fn provider_quota_refresh_status_patch(
@@ -3321,7 +3323,10 @@ mod tests {
         .await
         .expect("quota refresh persistence should not error");
 
-        assert!(!persisted, "stale namespace should report a CAS conflict");
+        assert!(
+            persisted.is_none(),
+            "stale namespace should report a CAS conflict"
+        );
         let stored = repository
             .list_keys_by_ids(&["key-codex-cas".to_string()])
             .await
@@ -3432,7 +3437,7 @@ mod tests {
         .await
         .expect("fenced observation persistence should complete");
         assert!(
-            persisted,
+            persisted.is_some(),
             "credential-fenced observation update should persist"
         );
 
@@ -3482,7 +3487,7 @@ mod tests {
         .await
         .expect("CAS conflict should not error");
         assert!(
-            !persisted,
+            persisted.is_none(),
             "stale merged namespace must report a CAS conflict"
         );
         let stored = repository

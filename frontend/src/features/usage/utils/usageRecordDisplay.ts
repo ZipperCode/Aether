@@ -1,3 +1,4 @@
+import { translate } from '@/i18n'
 import { formatTokens } from '@/utils/format'
 import { formatApiFormat } from '@/api/endpoints/types/api-format'
 import { getCacheCreationTokens, getCacheReadTokens, getEffectiveInputTokens } from '../token-normalization'
@@ -283,10 +284,10 @@ export function getModelTooltip(record: UsageRecord): string {
   const mappingModel = record.target_model?.trim()
   const responseModel = record.response_model?.trim()
   const hasMapping = Boolean(mappingModel && mappingModel !== requestModel)
-  const showResponseModel = Boolean(responseModel && (responseModel !== requestModel || hasMapping))
   return [
-    requestModel,
-    hasMapping ? `映射模型: ${mappingModel}` : null,
-    showResponseModel ? `响应模型: ${responseModel}` : null,
+    `${translate('ui.requestedModel')} ${requestModel}`,
+    hasMapping ? `${translate('ui.mappedModel')}: ${mappingModel}` : null,
+    responseModel ? `${translate('ui.responseModel')}: ${responseModel}` : null,
+    record.response_model_conflict ? translate('ui.responseModelConflictHint') : null,
   ].filter((line): line is string => Boolean(line)).join('\n') + suffix
 }

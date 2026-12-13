@@ -70,7 +70,8 @@ pub use quota::{
     provider_pool_key_scheduling_label, provider_pool_key_supports_discovered_model,
     provider_pool_key_weekly_quota_reserve_reached, provider_pool_member_quota_snapshot,
     provider_pool_quota_metadata_provider_type, provider_pool_quota_metadata_updated_at,
-    provider_pool_quota_snapshot_updated_at, provider_pool_reset_deadline_elapsed,
+    provider_pool_quota_snapshot_updated_at, provider_pool_quota_window_is_exhausted,
+    provider_pool_reset_deadline_elapsed, provider_pool_reset_deadline_unix_secs,
     resolve_provider_pool_key_thinking_model,
 };
 pub use quota_refresh::{
@@ -97,7 +98,7 @@ mod tests {
     use aether_provider_transport::antigravity::AntigravityThinkingLevel;
     use serde_json::{json, Value};
 
-    fn sample_key(upstream_metadata: Option<Value>) -> StoredProviderCatalogKey {
+    pub(super) fn sample_key(upstream_metadata: Option<Value>) -> StoredProviderCatalogKey {
         let mut key = StoredProviderCatalogKey::new(
             "key-1".to_string(),
             "provider-1".to_string(),
@@ -4520,6 +4521,49 @@ mod antigravity_joint_quota_tests {
                 Some(false)
             );
         }
+    }
+
+    #[test]
+    fn antigravity_explicit_quota_membership_is_exact_and_account_scoped() {
+        let mut key = super::tests::sample_key(Some(json!({"antigravity": {
+            "quota_by_model": {
+                "opaque-a": {"remaining_fraction": 1.0, "quota_group": "pool"},
+                "opaque-b": {"remaining_fraction": 1.0},
+                "opaque-b-high": {"remaining_fraction": 1.0},
+                "gemini-a": {"remaining_fraction": 1.0},
+                "gemini-b": {"remaining_fraction": 1.0}
+            },
+            "quota_groups": [
+                {"group_id":"pool", "buckets":[
+                    {"window":"5h", "remaining_fraction":1.0},
+                    {"window":"weekly", "remaining_fraction":0.0}
+                ]},
+                {"group_id":"other", "buckets":[
+                    {"model_ids":["opaque-b"], "disabled":true}
+                ]},
+                {"display_name":"Gemini Models", "model_ids":["gemini-a"],
+                 "buckets":[{"remaining_fraction":0.0}]}
+            ]
+        }})));
+        for (model, blocked) in [
+            (" OPAQUE-A ", true),
+            ("opaque-b", true),
+            ("opaque-b-high", false),
+            ("gemini-a", true),
+            ("gemini-b", false),
+        ] {
+            assert_eq!(
+                provider_pool_key_model_quota_exhausted(&key, "antigravity", model),
+                Some(blocked),
+                "{model}"
+            );
+        }
+        key.upstream_metadata.as_mut().unwrap()["antigravity"]["quota_by_model"]["opaque-a"] =
+            json!({"remaining_fraction": 1.0});
+        assert_eq!(
+            provider_pool_key_model_quota_exhausted(&key, "antigravity", "opaque-a"),
+            Some(false)
+        );
     }
 
     #[test]

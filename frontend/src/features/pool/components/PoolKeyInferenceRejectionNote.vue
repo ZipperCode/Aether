@@ -13,6 +13,10 @@
     >
       {{ rejection.label }}
     </div>
+    <details v-if="rejection.contextText" class="max-w-48 whitespace-pre-line break-all">
+      <summary class="cursor-pointer">{{ t('pool.status.inferenceRejectedDetails') }}</summary>
+      {{ rejection.contextText }}
+    </details>
     <div v-if="rejection.lastOccurredText">
       {{ rejection.lastOccurredText }}
     </div>
@@ -27,6 +31,9 @@
 
 <script setup lang="ts">
 import type { AntigravityInferenceRejectionDisplay } from '@/features/pool/utils/poolKeyStatus'
+import { useI18n } from '@/i18n'
+
+const { t } = useI18n()
 
 withDefaults(defineProps<{
   keyId: string

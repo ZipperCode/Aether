@@ -594,6 +594,7 @@ const emit = defineEmits<{
     serviceTier?: string | null
     actualServiceTier?: string | null
     responseModel?: string | null
+    responseModelConflict?: boolean
     imageProgress?: ImageProgress | null
     errorMessage?: string | null
     updatedAt?: string | null
@@ -732,6 +733,7 @@ watch(
     props.summaryRecord?.target_model,
     props.summaryRecord?.model_version,
     props.summaryRecord?.response_model,
+    props.summaryRecord?.response_model_conflict,
     props.summaryRecord?.request_type,
     props.summaryRecord?.requested_reasoning_effort,
     props.summaryRecord?.reasoning_effort,
@@ -798,7 +800,12 @@ function emitDetailRequestState(nextDetail: RequestDetail) {
     ...(reasoningEffort ? { reasoningEffort } : {}),
     ...(serviceTier ? { serviceTier } : {}),
     ...(actualServiceTier ? { actualServiceTier } : {}),
-    ...(responseModel ? { responseModel } : {}),
+    ...(responseModel ? {
+      responseModel,
+      responseModelConflict: props.summaryRecord?.response_model?.trim()
+        ? props.summaryRecord.response_model_conflict
+        : nextDetail.response_model_conflict,
+    } : {}),
     errorMessage: nextDetail.error_message ?? undefined,
     updatedAt: nextDetail.updated_at ?? undefined,
   })
@@ -1026,6 +1033,9 @@ const headerModelRecord = computed(() => {
     model: resolveHeaderModelTextField('model', currentDetail) ?? '-',
     target_model: resolveHeaderModelTextField('target_model', currentDetail),
     response_model: resolveHeaderModelTextField('response_model', currentDetail),
+    response_model_conflict: summary?.response_model?.trim()
+      ? summary.response_model_conflict
+      : currentDetail?.response_model_conflict,
     request_type: resolveHeaderModelTextField('request_type', currentDetail),
     requested_reasoning_effort: resolveHeaderModelTextField(
       'requested_reasoning_effort',

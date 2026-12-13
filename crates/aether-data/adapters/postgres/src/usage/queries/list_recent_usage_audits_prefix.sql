@@ -226,6 +226,8 @@ SELECT
         NULLIF(BTRIM("usage".request_metadata->>'provider_actual_service_tier'), ''),
         'provider_response_model',
         NULLIF(BTRIM("usage".request_metadata->>'provider_response_model'), ''),
+        'provider_response_model_conflict',
+        "usage".request_metadata->'provider_response_model_conflict',
         'client_requested_stream',
         CASE
           WHEN ("usage".request_metadata->>'client_requested_stream') IN ('true', 'false')

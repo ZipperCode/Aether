@@ -15,6 +15,7 @@ use crate::formats::openai::responses::history::{
 use crate::formats::shared::error_body::{
     build_core_error_body_for_client_format, LocalCoreSyncErrorKind,
 };
+use crate::formats::shared::response::{provider_response_model, response_model_is_terminal};
 use crate::formats::shared::sse::{encode_json_sse, SseRecord, SseRecordReader};
 use crate::formats::shared::stream_core::common::{
     canonical_usage_from_claude_usage, canonical_usage_from_gemini_usage,
@@ -450,19 +451,15 @@ impl StreamingStandardTerminalObserver {
         };
         match provider {
             TerminalStreamParser::Standard(provider) => {
-                let frames = provider.push_line(report_context, line)?;
-                let actual_service_tier = provider.actual_service_tier().map(ToOwned::to_owned);
-                let response_model = provider.response_model().map(ToOwned::to_owned);
-                self.observe_frames(frames);
-                if let Some(actual_service_tier) = actual_service_tier {
-                    self.latest_summary
-                        .get_or_insert_with(ExecutionStreamTerminalSummary::default)
-                        .provider_actual_service_tier = Some(actual_service_tier);
+                if let Some(event) = decode_json_data_line(&line) {
+                    return self.push_event(report_context, &event);
                 }
-                if let Some(response_model) = response_model {
-                    self.latest_summary
-                        .get_or_insert_with(ExecutionStreamTerminalSummary::default)
-                        .provider_response_model = Some(response_model);
+                // [DONE] is a wire terminal for Chat, not a JSON event.
+                if matches!(provider.as_ref(), ProviderStreamParser::OpenAIChat(_))
+                    && line.trim_ascii().ends_with(b"[DONE]")
+                {
+                    let frames = provider.push_line(report_context, line)?;
+                    self.observe_frames(frames);
                 }
             }
             TerminalStreamParser::OpenAIImage(provider) => {
@@ -474,15 +471,7 @@ impl StreamingStandardTerminalObserver {
         Ok(())
     }
 
-    /// 结构化入口：给已经持有解析好的协议事件的传输用（Responses WebSocket），
-    /// 避免为了复用 [`Self::push_line`] 把事件重新拼成 `data: {json}` 再解析回来。
-    ///
-    /// 只要 provider 的协议状态机本身接受结构化事件，这条路径与 `push_line`
-    /// 完全等价——`push_line` 现在就是「解码 + `push_event`」。
-    ///
-    /// `openai:image` 的终态状态机没有结构化入口（它按 SSE 行做增量解析），
-    /// 这里返回 `Err`，由调用方 `disable_with_error` 把摘要标成 parser_error，
-    /// 而不是静默丢事件。
+    /// 标准 SSE 与 Responses WebSocket 共用已解码事件；图像流仍按行解析。
     pub fn push_event(
         &mut self,
         report_context: &Value,
@@ -494,20 +483,34 @@ impl StreamingStandardTerminalObserver {
         };
         match provider {
             TerminalStreamParser::Standard(provider) => {
+                // Observe before parsing/rewriting; frame.model may be a client alias or fallback.
+                let format = Some(match provider.as_ref() {
+                    ProviderStreamParser::OpenAIChat(_) => FormatId::OpenAiChat,
+                    ProviderStreamParser::OpenAIResponses(_) => FormatId::OpenAiResponses,
+                    ProviderStreamParser::Claude(_) => FormatId::ClaudeMessages,
+                    ProviderStreamParser::Gemini(_) => FormatId::GeminiGenerateContent,
+                });
+                if let Some(model) = provider_response_model(event, format) {
+                    let summary = self.latest_summary.get_or_insert_with(Default::default);
+                    let previous = summary.provider_response_model.as_deref();
+                    summary.provider_response_model_conflict |=
+                        previous.is_some_and(|old| !old.eq_ignore_ascii_case(model));
+                    let event_type = event.get("type").and_then(Value::as_str);
+                    if previous.is_none()
+                        || (previous != Some(model)
+                            && response_model_is_terminal(format, event_type))
+                    {
+                        summary.provider_response_model = Some(model.to_owned());
+                    }
+                }
                 let frames = provider.push_event(report_context, event)?;
-                let actual_service_tier = provider.actual_service_tier().map(ToOwned::to_owned);
-                let response_model = provider.response_model().map(ToOwned::to_owned);
+                if let Some(tier) = provider.actual_service_tier() {
+                    let summary = self.latest_summary.get_or_insert_with(Default::default);
+                    if summary.provider_actual_service_tier.as_deref() != Some(tier) {
+                        summary.provider_actual_service_tier = Some(tier.to_owned());
+                    }
+                }
                 self.observe_frames(frames);
-                if let Some(actual_service_tier) = actual_service_tier {
-                    self.latest_summary
-                        .get_or_insert_with(ExecutionStreamTerminalSummary::default)
-                        .provider_actual_service_tier = Some(actual_service_tier);
-                }
-                if let Some(response_model) = response_model {
-                    self.latest_summary
-                        .get_or_insert_with(ExecutionStreamTerminalSummary::default)
-                        .provider_response_model = Some(response_model);
-                }
             }
             TerminalStreamParser::OpenAIImage(_) => {
                 return Err(AiSurfaceFinalizeError::new(
@@ -775,9 +778,6 @@ impl ProviderStreamParser {
         }
     }
 
-    /// 结构化入口。目前只有 `openai:responses` 有传输会走它（Responses
-    /// WebSocket）；其余格式的协议状态机同样可以按「解码 + push_event」机械拆分，
-    /// 等到真有非 SSE 传输需要时再拆，不做无调用方的接口。
     fn push_event(
         &mut self,
         report_context: &Value,
@@ -785,11 +785,9 @@ impl ProviderStreamParser {
     ) -> Result<Vec<CanonicalStreamFrame>, AiSurfaceFinalizeError> {
         match self {
             ProviderStreamParser::OpenAIResponses(state) => state.push_event(report_context, event),
-            ProviderStreamParser::OpenAIChat(_)
-            | ProviderStreamParser::Claude(_)
-            | ProviderStreamParser::Gemini(_) => Err(AiSurfaceFinalizeError::new(
-                "this provider stream parser has no structured event entry",
-            )),
+            ProviderStreamParser::OpenAIChat(state) => state.push_event(report_context, event),
+            ProviderStreamParser::Claude(state) => state.push_event(report_context, event),
+            ProviderStreamParser::Gemini(state) => state.push_event(report_context, event),
         }
     }
 
@@ -810,15 +808,6 @@ impl ProviderStreamParser {
             ProviderStreamParser::OpenAIChat(state) => state.actual_service_tier(),
             ProviderStreamParser::OpenAIResponses(state) => state.actual_service_tier(),
             ProviderStreamParser::Claude(_) | ProviderStreamParser::Gemini(_) => None,
-        }
-    }
-
-    fn response_model(&self) -> Option<&str> {
-        match self {
-            ProviderStreamParser::OpenAIChat(state) => state.response_model(),
-            ProviderStreamParser::OpenAIResponses(state) => state.response_model(),
-            ProviderStreamParser::Claude(state) => state.response_model(),
-            ProviderStreamParser::Gemini(state) => state.response_model(),
         }
     }
 
@@ -4117,6 +4106,28 @@ mod structured_entry_tests {
             .finish(&context)
             .expect("the observer must finish")
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn response_model_prefers_terminal_declaration_and_records_conflict() {
+        let mut events = vec![
+            created(),
+            json!({"type":"response.in_progress", "response":{"model":"intermediate"}}),
+        ];
+        let first = summary_via_push_line(&events);
+        assert_eq!(
+            first.provider_response_model.as_deref(),
+            Some("gpt-5-codex")
+        );
+        assert!(first.provider_response_model_conflict);
+        events.push(json!({"type":"response.completed", "response":{
+            "model":"final", "status":"completed", "output":[]
+        }}));
+        let summary = summary_via_push_event(&events);
+        assert_eq!(summary, summary_via_push_line(&events));
+        assert_eq!(summary.provider_response_model.as_deref(), Some("final"));
+        assert!(summary.provider_response_model_conflict);
+        assert!(summary.observed_finish);
     }
 
     fn assert_entries_agree(label: &str, events: &[Value]) {

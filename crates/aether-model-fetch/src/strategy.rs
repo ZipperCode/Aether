@@ -9,7 +9,8 @@ use aether_provider_transport::antigravity::{
     antigravity_account_observation_due, antigravity_account_observation_update,
     antigravity_entitlement_candidates, antigravity_quota_info_remaining_fraction,
     is_antigravity_entitlement_rejection, parse_antigravity_code_assist_response,
-    resolve_local_antigravity_request_auth, AntigravityRequestAuthSupport,
+    resolve_local_antigravity_request_auth, retain_antigravity_model_quota,
+    AntigravityRequestAuthSupport,
 };
 use aether_provider_transport::vertex::{
     looks_like_vertex_ai_host, parse_vertex_service_account_auth_config,
@@ -596,7 +597,10 @@ async fn fetch_antigravity_models(
 
             if (200..300).contains(&result.status_code) {
                 let body_json = execution_result_json_body_allow_empty(&result)?;
-                let (models, models_metadata) = parse_antigravity_models_response(&body_json)?;
+                let (models, models_metadata) = parse_antigravity_models_response(
+                    &body_json,
+                    transport.key.upstream_metadata.as_ref(),
+                )?;
                 let final_metadata = merge_antigravity_metadata(
                     transport.key.upstream_metadata.as_ref(),
                     observation_update.as_ref(),
@@ -1588,7 +1592,14 @@ fn model_fetch_format_label(api_format: &str) -> &'static str {
 
 /// 解析 Antigravity 模型与额度，并通过共享谓词排除空 ID 和内部不可路由模型；
 /// 上游条目显式携带 `disabled: true` 时不进入模型行与额度投影，未声明该字段的未知启用 ID 保持可发现。
-fn parse_antigravity_models_response(body: &Value) -> Result<(Vec<Value>, Option<Value>), String> {
+fn parse_antigravity_models_response(
+    body: &Value,
+    current: Option<&Value>,
+) -> Result<(Vec<Value>, Option<Value>), String> {
+    let observed_at = now_unix_secs();
+    let previous = current
+        .and_then(|m| m.pointer("/antigravity/quota_by_model"))
+        .and_then(Value::as_object);
     let models_object = body
         .get("models")
         .and_then(Value::as_object)
@@ -1619,7 +1630,13 @@ fn parse_antigravity_models_response(body: &Value) -> Result<(Vec<Value>, Option
             "api_formats": ["gemini:generate_content"],
         }));
 
-        let quota_payload = build_antigravity_quota_payload(model_object.get("quotaInfo"));
+        let mut quota_payload = build_antigravity_quota_payload(model_object.get("quotaInfo"));
+        if let Some(old) = previous
+            .and_then(|map| map.get(model_id))
+            .and_then(Value::as_object)
+        {
+            retain_antigravity_model_quota(&mut quota_payload, old, observed_at);
+        }
         if !quota_payload.is_empty() {
             quota_by_model.insert(model_id.to_string(), Value::Object(quota_payload));
         }
@@ -1627,7 +1644,7 @@ fn parse_antigravity_models_response(body: &Value) -> Result<(Vec<Value>, Option
 
     let upstream_metadata = Some(json!({
         "antigravity": {
-            "updated_at": now_unix_secs(),
+            "updated_at": observed_at,
             "quota_by_model": quota_by_model,
         }
     }));
@@ -1738,6 +1755,7 @@ fn build_antigravity_quota_payload(quota_info: Option<&Value>) -> serde_json::Ma
     };
     let reset_time = quota_info
         .get("resetTime")
+        .or_else(|| quota_info.get("reset_time"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -1745,6 +1763,14 @@ fn build_antigravity_quota_payload(quota_info: Option<&Value>) -> serde_json::Ma
     let remaining_fraction = antigravity_quota_info_remaining_fraction(quota_info);
 
     let mut payload = serde_json::Map::new();
+    if let Some(group) = quota_info
+        .get("quota_group")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|group| !group.is_empty())
+    {
+        payload.insert("quota_group".to_string(), group.into());
+    }
     if let Some(remaining_fraction) = remaining_fraction {
         let used_percent = (1.0 - remaining_fraction) * 100.0;
         payload.insert(
@@ -4898,17 +4924,20 @@ mod tests {
     }
     #[test]
     fn antigravity_models_reset_only_quota_without_exhausting_unknown_models() {
-        let (models, metadata) = parse_antigravity_models_response(&json!({
-            "models": {
-                "gemini-4-argon-medium": {
-                    "displayName": "Gemini 4 Argon Medium",
-                    "quotaInfo": {"resetTime": "2030-01-01T00:00:00Z"}
-                },
-                "gemini-3.8-flash-medium": {"displayName": "Gemini 3.8 Flash Medium"},
-                "empty-quota": {"quotaInfo": {}},
-                "invalid-reset": {"quotaInfo": {"resetTime": "invalid"}}
-            }
-        }))
+        let (models, metadata) = parse_antigravity_models_response(
+            &json!({
+                "models": {
+                    "gemini-4-argon-medium": {
+                        "displayName": "Gemini 4 Argon Medium",
+                        "quotaInfo": {"resetTime": "2030-01-01T00:00:00Z"}
+                    },
+                    "gemini-3.8-flash-medium": {"displayName": "Gemini 3.8 Flash Medium"},
+                    "empty-quota": {"quotaInfo": {}},
+                    "invalid-reset": {"quotaInfo": {"resetTime": "invalid"}}
+                }
+            }),
+            None,
+        )
         .expect("Antigravity models should parse");
         assert!(models
             .iter()
@@ -4928,27 +4957,52 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_identity_only_import_preserves_only_returned_live_exhaustion() {
+        let exhausted = json!({"remaining_fraction":0.0, "reset_time":"2099-01-01T00:00:00Z"});
+        let current = json!({"antigravity":{"quota_by_model":{
+            "live":exhausted, "removed":exhausted, "recovered":exhausted,
+            "elapsed":{"remaining_fraction":0.0, "reset_time":"2000-01-01T00:00:00Z"}
+        }}});
+        let (_, metadata) = parse_antigravity_models_response(
+            &json!({"models":{
+                "live":{}, "elapsed":{}, "recovered":{"quotaInfo":{"remainingFraction":0.8}}
+            }}),
+            Some(&current),
+        )
+        .unwrap();
+        let metadata = metadata.unwrap();
+        let models = &metadata["antigravity"]["quota_by_model"];
+        assert_eq!(models["live"], exhausted);
+        assert_eq!(models["recovered"]["remaining_fraction"], 0.8);
+        assert!(models.get("elapsed").is_none());
+        assert!(models.get("removed").is_none());
+    }
+
+    #[test]
     fn antigravity_models_without_explicit_quota_are_not_marked_exhausted() {
-        let (models, metadata) = parse_antigravity_models_response(&json!({
-            "models": {
-                "gemini-3.7-flash-tiered": {
-                    "displayName": "Gemini 3.7 Flash"
-                },
-                "gemini-3.7-flash-high": {
-                    "displayName": "Gemini 3.7 Flash High",
-                    "quotaInfo": {
-                        "remainingFraction": "0.75",
-                        "resetTime": "2030-01-01T00:00:00Z"
-                    }
-                },
-                "gemini-3.7-flash-low": {
-                    "displayName": "Gemini 3.7 Flash Low",
-                    "quotaInfo": {
-                        "remainingFraction": 0.0
+        let (models, metadata) = parse_antigravity_models_response(
+            &json!({
+                "models": {
+                    "gemini-3.7-flash-tiered": {
+                        "displayName": "Gemini 3.7 Flash"
+                    },
+                    "gemini-3.7-flash-high": {
+                        "displayName": "Gemini 3.7 Flash High",
+                        "quotaInfo": {
+                            "remainingFraction": "0.75",
+                            "resetTime": "2030-01-01T00:00:00Z"
+                        }
+                    },
+                    "gemini-3.7-flash-low": {
+                        "displayName": "Gemini 3.7 Flash Low",
+                        "quotaInfo": {
+                            "remainingFraction": 0.0
+                        }
                     }
                 }
-            }
-        }))
+            }),
+            None,
+        )
         .expect("Antigravity models should parse");
 
         assert_eq!(models.len(), 3);
@@ -4973,24 +5027,27 @@ mod tests {
 
     #[test]
     fn antigravity_models_exclude_explicit_disabled_entries_from_model_projection() {
-        let (models, _metadata) = parse_antigravity_models_response(&json!({
-            "models": {
-                "gemini-3.7-flash-live": {
-                    "displayName": "Gemini 3.7 Flash"
-                },
-                "gemini-3.7-flash-off": {
-                    "displayName": "Gemini 3.7 Flash Off",
-                    "disabled": true
-                },
-                "gemini-4-argon-unlisted": {
-                    "displayName": "Gemini 4 Argon"
-                },
-                "gemini-3.7-flash-flag-false": {
-                    "displayName": "Gemini 3.7 Flash Flag",
-                    "disabled": false
+        let (models, _metadata) = parse_antigravity_models_response(
+            &json!({
+                "models": {
+                    "gemini-3.7-flash-live": {
+                        "displayName": "Gemini 3.7 Flash"
+                    },
+                    "gemini-3.7-flash-off": {
+                        "displayName": "Gemini 3.7 Flash Off",
+                        "disabled": true
+                    },
+                    "gemini-4-argon-unlisted": {
+                        "displayName": "Gemini 4 Argon"
+                    },
+                    "gemini-3.7-flash-flag-false": {
+                        "displayName": "Gemini 3.7 Flash Flag",
+                        "disabled": false
+                    }
                 }
-            }
-        }))
+            }),
+            None,
+        )
         .expect("Antigravity models should parse");
 
         let ids = models
@@ -5011,23 +5068,26 @@ mod tests {
 
     #[test]
     fn antigravity_models_exclude_explicit_disabled_entries_from_quota_projection() {
-        let (_models, metadata) = parse_antigravity_models_response(&json!({
-            "models": {
-                "gemini-3.7-flash-live": {
-                    "displayName": "Gemini 3.7 Flash",
-                    "quotaInfo": {
-                        "remainingFraction": 0.5
-                    }
-                },
-                "gemini-3.7-flash-off": {
-                    "displayName": "Gemini 3.7 Flash Off",
-                    "disabled": true,
-                    "quotaInfo": {
-                        "remainingFraction": 0.1
+        let (_models, metadata) = parse_antigravity_models_response(
+            &json!({
+                "models": {
+                    "gemini-3.7-flash-live": {
+                        "displayName": "Gemini 3.7 Flash",
+                        "quotaInfo": {
+                            "remainingFraction": 0.5
+                        }
+                    },
+                    "gemini-3.7-flash-off": {
+                        "displayName": "Gemini 3.7 Flash Off",
+                        "disabled": true,
+                        "quotaInfo": {
+                            "remainingFraction": 0.1
+                        }
                     }
                 }
-            }
-        }))
+            }),
+            None,
+        )
         .expect("Antigravity models should parse");
 
         let metadata = metadata.expect("quota metadata should parse");

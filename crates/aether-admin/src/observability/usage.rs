@@ -1369,6 +1369,7 @@ fn admin_usage_active_request_json(
         value["target_model"] = json!(target_model);
     }
     value["response_model"] = json!(item.provider_response_model());
+    value["response_model_conflict"] = json!(item.provider_response_model_conflict());
     if let Some(reasoning_effort) = item.provider_reasoning_effort() {
         value["reasoning_effort"] = json!(reasoning_effort);
     }
@@ -1476,6 +1477,10 @@ pub fn admin_usage_record_json(
     object.insert(
         "response_model".to_string(),
         json!(item.provider_response_model()),
+    );
+    object.insert(
+        "response_model_conflict".to_string(),
+        json!(item.provider_response_model_conflict()),
     );
     object.insert(
         "end_to_end_time_ms".to_string(),
@@ -2971,7 +2976,8 @@ mod tests {
         let item = StoredRequestUsageAudit {
             target_model: Some("provider-mapped-model".to_string()),
             request_metadata: Some(json!({
-                "provider_response_model": "gpt-5.1"
+                "provider_response_model": "gpt-5.1",
+                "provider_response_model_conflict": true
             })),
             ..sample_usage("completed", Some(200), None)
         };
@@ -2989,6 +2995,7 @@ mod tests {
         for payload in [&record, &active] {
             assert_eq!(payload["target_model"], "provider-mapped-model");
             assert_eq!(payload["response_model"], "gpt-5.1");
+            assert_eq!(payload["response_model_conflict"], true);
         }
     }
 

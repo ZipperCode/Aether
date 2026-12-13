@@ -168,6 +168,9 @@ export interface PoolKeyDetail {
   last_inference_rejection?: {
     observed_at: number
     retry_at: number
+    model?: string | null
+    request_id?: string | null
+    reason?: string | null
   } | null
   locked_models?: string[] | null
   model_include_patterns?: string[] | null

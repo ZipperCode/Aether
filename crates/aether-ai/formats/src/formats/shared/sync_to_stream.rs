@@ -20,6 +20,7 @@ use crate::formats::openai::image::{
 use crate::formats::openai::responses::history::{
     record_converted_response_history, ResponseHistoryRecord,
 };
+use crate::formats::shared::response::provider_response_model;
 use crate::formats::shared::sse::{
     captured_sse_records, encode_done_sse, encode_json_sse, SseRecord,
 };
@@ -112,10 +113,11 @@ pub fn maybe_bridge_standard_sync_json_to_stream(
         provider_body_json,
         provider_api_format.as_str(),
     );
-    let provider_response_model = provider_response_model_from_sync_response(
+    let provider_response_model = provider_response_model(
         provider_body_json,
-        provider_api_format.as_str(),
-    );
+        crate::FormatId::parse(&provider_api_format),
+    )
+    .map(str::to_owned);
     let terminal_summary = build_terminal_summary_from_openai_responses_response(
         &openai_responses_response,
         provider_actual_service_tier.clone(),
@@ -193,7 +195,8 @@ fn bridge_openai_responses_same_family_sync_json_to_stream(
         terminal_summary: build_terminal_summary_from_openai_responses_response(
             response,
             provider_actual_service_tier_from_sync_response(response, provider_api_format),
-            provider_response_model_from_sync_response(response, provider_api_format),
+            provider_response_model(response, crate::FormatId::parse(provider_api_format))
+                .map(str::to_owned),
         ),
         response_history_record: None,
     }))
@@ -1293,43 +1296,6 @@ fn build_terminal_summary_from_openai_responses_response(
         unknown_event_count: 0,
         ..ExecutionStreamTerminalSummary::default()
     })
-}
-
-fn provider_response_model_from_sync_response(
-    provider_response: &Value,
-    provider_api_format: &str,
-) -> Option<String> {
-    let keys: &[&str] = match normalize_api_format(provider_api_format).as_str() {
-        "gemini:generate_content" => &["modelVersion", "model_version", "model"],
-        "gemini:embedding" => &[
-            "model",
-            "modelVersion",
-            "model_version",
-            "deployedModelId",
-            "deployed_model_id",
-        ],
-        "gemini:interactions" => &["model", "modelVersion", "model_version", "agent"],
-        "gemini:decisions" => &["model", "modelVersion", "model_version"],
-        _ => &["model"],
-    };
-    let read_from_object = |object: &Value| {
-        let map = object.as_object()?;
-        keys.iter().find_map(|key| {
-            map.get(*key)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty() && value.len() <= 256)
-                .map(ToOwned::to_owned)
-        })
-    };
-    read_from_object(provider_response)
-        .or_else(|| provider_response.get("response").and_then(read_from_object))
-        .or_else(|| provider_response.get("message").and_then(read_from_object))
-        .or_else(|| {
-            provider_response
-                .get("interaction")
-                .and_then(read_from_object)
-        })
 }
 
 fn provider_actual_service_tier_from_sync_response(

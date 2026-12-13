@@ -124,7 +124,10 @@ describe('usage PII redaction synchronization', () => {
       : mocks.getUserActiveRequests
     const pending = { ...records.value[0] }
     getActiveRequests
-      .mockResolvedValueOnce({ requests: [{ ...pending, status: 'streaming', chat_pii_redaction: true }] })
+      .mockResolvedValueOnce({ requests: [{
+        ...pending, status: 'streaming', chat_pii_redaction: true,
+        response_model: 'earlier-candidate', response_model_conflict: true,
+      }] })
       .mockResolvedValueOnce({ requests: [{ ...pending, status: 'completed', chat_pii_redaction: false }] })
 
     await mountUsage()
@@ -134,9 +137,13 @@ describe('usage PII redaction synchronization', () => {
     await vi.advanceTimersByTimeAsync(1000)
     expect(root.querySelector('[data-pii-record]')?.textContent).toBe('true')
     expect(records.value[0].status).toBe('streaming')
+    expect(records.value[0].response_model).toBe('earlier-candidate')
+    expect(records.value[0].response_model_conflict).toBe(true)
 
     await vi.advanceTimersByTimeAsync(1000)
     expect(records.value[0].status).toBe('completed')
+    expect(records.value[0].response_model).toBeNull()
+    expect(records.value[0].response_model_conflict).toBe(false)
     expect(root.querySelector('[data-pii-record]')?.textContent).toBe('true')
     expect(mocks.loadRecords).toHaveBeenCalledTimes(initialListLoads)
   })

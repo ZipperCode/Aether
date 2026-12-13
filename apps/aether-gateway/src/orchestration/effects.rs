@@ -835,6 +835,17 @@ async fn record_scheduling_state_effect(
         .await;
 }
 
+fn selected_upstream_model(context: LocalExecutionEffectContext<'_>) -> Option<&str> {
+    report_context_string_field(context.report_context, "mapped_model").or_else(|| {
+        context
+            .plan
+            .model_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    })
+}
+
 async fn record_antigravity_model_quota_scheduling_effect(
     state: &AppState,
     context: LocalExecutionEffectContext<'_>,
@@ -916,18 +927,7 @@ async fn record_antigravity_model_quota_scheduling_effect(
     if !provider_type.trim().eq_ignore_ascii_case("antigravity") {
         return;
     }
-    let selected_model = report_context_string_field(context.report_context, "mapped_model")
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .or_else(|| {
-            context
-                .plan
-                .model_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-        });
-    let Some(selected_model) = selected_model else {
+    let Some(selected_model) = selected_upstream_model(context) else {
         return;
     };
     let model = match super::antigravity_quota_upstream_model(effect.response_text) {
@@ -2212,11 +2212,21 @@ async fn record_pool_error_effect(
             &pool_context.pool_config,
         )
         .await;
-        if let Err(error) = state.update_provider_catalog_key_status_snapshot(&ProviderCatalogKeyStatusSnapshotUpdate {
-            key_id: context.plan.key_id.clone(),
-            status_snapshot_patch: serde_json::json!({"last_inference_rejection": {"observed_at": observed_at, "retry_at": retry_at}}),
-            updated_at_unix_secs: Some(observed_at),
-        }).await {
+        let rejection = serde_json::json!({
+            "observed_at": observed_at,
+            "retry_at": retry_at,
+            "model": selected_upstream_model(context),
+            "request_id": context.plan.request_id,
+            "reason": truncated_scheduling_reason(effect.error_body),
+        });
+        if let Err(error) = state
+            .update_provider_catalog_key_status_snapshot(&ProviderCatalogKeyStatusSnapshotUpdate {
+                key_id: context.plan.key_id.clone(),
+                status_snapshot_patch: serde_json::json!({"last_inference_rejection": rejection}),
+                updated_at_unix_secs: Some(observed_at),
+            })
+            .await
+        {
             warn!(key_id = %context.plan.key_id, ?error, "could not persist Antigravity inference rejection history");
         }
         tracing::info!(provider_id = %context.plan.provider_id, key_id = %context.plan.key_id, retry_at,

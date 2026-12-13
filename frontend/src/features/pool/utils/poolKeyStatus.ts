@@ -335,6 +335,7 @@ export interface AntigravityInferenceRejectionDisplay {
   label: string
   lastOccurredText: string
   retryAtText: string
+  contextText: string
   remainingText: string
   title: string
 }
@@ -350,6 +351,11 @@ export function getAntigravityInferenceRejectionDisplay(
   const observedAt = Number(rejection?.observed_at ?? 0)
   const retryAt = Number(rejection?.retry_at ?? 0)
   const hasValidRejection = Number.isFinite(observedAt) && observedAt > 0
+  const contextText = [
+    rejection?.model,
+    rejection?.reason,
+    rejection?.request_id ? `${translate('ui.requestId')} ${rejection.request_id}` : '',
+  ].filter(Boolean).join('\n')
   const lastOccurredText = hasValidRejection
     ? translate('pool.status.inferenceRejectedLastOccurred', {
         time: formatUnixSecondsWithSeconds(observedAt),
@@ -374,10 +380,12 @@ export function getAntigravityInferenceRejectionDisplay(
         : translate('pool.status.inferenceRejected'),
       lastOccurredText,
       retryAtText,
+      contextText,
     ].filter(Boolean).join('\n')
     return {
       mode: 'cooldown',
       label: '',
+      contextText,
       lastOccurredText,
       retryAtText,
       remainingText,
@@ -392,10 +400,12 @@ export function getAntigravityInferenceRejectionDisplay(
     translate('pool.status.inferenceRejectedHistoryTitle'),
     lastOccurredText,
     retryAtText,
+    contextText,
   ].filter(Boolean).join('\n')
   return {
     mode: 'history',
     label,
+    contextText,
     lastOccurredText,
     retryAtText,
     remainingText: '',

@@ -181,13 +181,6 @@ impl OpenAIChatProviderState {
         self.actual_service_tier.as_deref()
     }
 
-    pub(crate) fn response_model(&self) -> Option<&str> {
-        self.model
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-    }
-
     /// 已解析 chunk 中观察到的 usage；失败终态由矩阵读取，无需再次解码。
     pub(crate) fn known_usage(&self) -> Option<CanonicalUsage> {
         self.known_usage.clone()
@@ -259,6 +252,14 @@ impl OpenAIChatProviderState {
             }
             return Ok(Vec::new());
         };
+        self.push_event(report_context, &value)
+    }
+
+    pub(crate) fn push_event(
+        &mut self,
+        report_context: &Value,
+        value: &Value,
+    ) -> Result<Vec<CanonicalStreamFrame>, AiSurfaceFinalizeError> {
         let Some(chunk_object) = value.as_object() else {
             return Ok(Vec::new());
         };
@@ -282,9 +283,9 @@ impl OpenAIChatProviderState {
         }
 
         let mut out = Vec::new();
-        if openai_stream_payload_is_terminal_error(&value) {
+        if openai_stream_payload_is_terminal_error(value) {
             self.observed_end = true;
-            out.push(self.unknown_frame(report_context, value));
+            out.push(self.unknown_frame(report_context, value.clone()));
             return Ok(out);
         }
         let Some(chunk_choices) = chunk_object.get("choices").and_then(Value::as_array) else {
@@ -636,13 +637,6 @@ impl OpenAIResponsesProviderState {
 
     pub(crate) fn actual_service_tier(&self) -> Option<&str> {
         self.actual_service_tier.as_deref()
-    }
-
-    pub(crate) fn response_model(&self) -> Option<&str> {
-        self.model
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
     }
 
     /// 已解析 response 对象中观察到的 usage。

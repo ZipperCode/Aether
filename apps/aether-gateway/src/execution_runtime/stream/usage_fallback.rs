@@ -156,7 +156,9 @@ impl StreamUsageFallback {
         // Content-only events do not need another JSON parse.
         let provider = provider_format(context);
         let image_response = is_openai_image_api(provider);
-        let may_carry_response_model = self.latest_response_model.is_none()
+        let may_carry_response_model = (self.latest_response_model.is_none()
+            || provider.starts_with("gemini:")
+            || provider.starts_with("openai:responses"))
             && record_may_contain_response_model(record, provider);
         if !may_carry_response_model
             && !record.contains(&b'\\')
@@ -216,11 +218,23 @@ impl StreamUsageFallback {
         if let Some(tier) = extract_provider_actual_service_tier_from_response(Some(&envelope)) {
             self.latest_service_tier = Some(tier);
         }
-        if let Some(model) = extract_provider_model_from_response_body(
-            &envelope,
-            (!provider_format.is_empty()).then_some(provider_format),
-        ) {
-            self.latest_response_model = Some(model);
+        let event_type = envelope
+            .get("type")
+            .or_else(|| envelope.get("event_type"))
+            .and_then(Value::as_str)
+            .or(declared_event);
+        if self.latest_response_model.is_none()
+            || aether_ai_formats::formats::shared::response::response_model_is_terminal(
+                aether_ai_formats::FormatId::parse(provider_format),
+                event_type,
+            )
+        {
+            if let Some(model) = extract_provider_model_from_response_body(
+                &envelope,
+                (!provider_format.is_empty()).then_some(provider_format),
+            ) {
+                self.latest_response_model = Some(model);
+            }
         }
         // Anthropic alone sends partial usage. Keep only fields the mapper reads;
         // unknown fields must not accumulate across the lifetime of the stream.
@@ -367,6 +381,8 @@ fn usage_integer_or_null(value: &Value) -> Value {
 struct UsageEnvelope {
     #[serde(rename = "type")]
     event_type: Option<String>,
+    #[serde(rename = "event_type")]
+    interaction_event_type: Option<Value>,
     #[serde(deserialize_with = "deserialize_present_usage")]
     usage: Option<Value>,
     #[serde(
@@ -595,6 +611,7 @@ impl UsageEnvelope {
 
     fn is_empty(&self) -> bool {
         self.event_type.is_none()
+            && self.interaction_event_type.is_none()
             && self.usage.is_none()
             && self.usage_metadata.is_none()
             && self.service_tier.is_none()
@@ -621,6 +638,7 @@ impl UsageEnvelope {
             object.insert("type".to_string(), Value::String(event_type));
         }
         for (key, value) in [
+            ("event_type", self.interaction_event_type),
             ("usage", self.usage),
             ("usageMetadata", self.usage_metadata),
             ("service_tier", self.service_tier),
@@ -1326,9 +1344,13 @@ mod tests {
             &gemini_ctx,
             b"data: {\"response\":{\"modelVersion\":\"gemini-2.5-pro-001\",\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":3}}}\n\n",
         );
+        gemini_fallback.observe(
+            &gemini_ctx,
+            b"data: {\"response\":{\"response\":{\"modelVersion\":\"gemini-2.5-pro-002\"}}}\n\n",
+        );
         assert_eq!(
             gemini_fallback.take_response_model().as_deref(),
-            Some("gemini-2.5-pro-001")
+            Some("gemini-2.5-pro-002")
         );
     }
 

@@ -1392,7 +1392,7 @@ pub(crate) fn provider_pool_current_unix_secs() -> Option<u64> {
         .map(|duration| duration.as_secs())
 }
 
-fn provider_pool_reset_deadline_unix_secs(
+pub fn provider_pool_reset_deadline_unix_secs(
     item: &Map<String, Value>,
     fallback_observed_at: Option<u64>,
 ) -> Option<u64> {
@@ -1430,7 +1430,7 @@ pub fn provider_pool_reset_deadline_elapsed(
         .is_some_and(|reset_at| reset_at <= now_unix_secs)
 }
 
-fn provider_pool_quota_window_is_exhausted(window: &Map<String, Value>) -> bool {
+pub fn provider_pool_quota_window_is_exhausted(window: &Map<String, Value>) -> bool {
     provider_pool_json_bool(window.get("is_exhausted"))
         .or_else(|| provider_pool_json_bool(window.get("exhausted")))
         .or_else(|| {

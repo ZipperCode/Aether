@@ -691,6 +691,7 @@ async function pollActiveRequests() {
         record.response_model = typeof update.response_model === 'string' && update.response_model.trim()
           ? update.response_model
           : null
+        record.response_model_conflict = update.response_model_conflict === true
         // 管理员接口返回额外字段
         // 只有当返回的 provider 不是 pending/unknown/unknow 时才更新，避免覆盖已有的正确值
         if ('provider' in update && typeof update.provider === 'string') {
@@ -1253,6 +1254,7 @@ function handleDetailRequestState(update: {
   serviceTier?: string | null
   actualServiceTier?: string | null
   responseModel?: string | null
+  responseModelConflict?: boolean
   imageProgress?: ImageProgress | null
   errorMessage?: string | null
   updatedAt?: string | null
@@ -1409,6 +1411,7 @@ function handleDetailRequestState(update: {
     record.response_model = typeof update.responseModel === 'string'
       ? update.responseModel
       : null
+    record.response_model_conflict = update.responseModelConflict === true
   }
   if ('imageProgress' in update) {
     const nextProgress = update.imageProgress ?? null

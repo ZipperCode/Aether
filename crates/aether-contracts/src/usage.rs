@@ -158,6 +158,9 @@ pub struct ExecutionStreamTerminalSummary {
     /// Upstream provider response model observed directly from provider wire events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_response_model: Option<String>,
+    /// Different model declarations within the same upstream attempt, for audit only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub provider_response_model_conflict: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_actual_service_tier: Option<String>,
     #[serde(default)]

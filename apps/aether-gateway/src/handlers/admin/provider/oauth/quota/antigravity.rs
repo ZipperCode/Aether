@@ -2,8 +2,8 @@ use super::shared::{
     build_provider_quota_execution_plan, build_quota_snapshot_payload, coerce_json_f64,
     coerce_json_string, execute_provider_quota_plan, extract_execution_error_message,
     force_provider_quota_redirects_disabled, merge_upstream_metadata,
-    oauth_refresh_auto_removed_result, persist_credential_fenced_provider_quota_refresh_state,
-    persist_provider_quota_refresh_state, quota_key_auto_removed,
+    oauth_refresh_auto_removed_result, persist_provider_quota_refresh_state,
+    persist_provider_quota_refresh_state_after_read, quota_key_auto_removed,
     quota_refresh_success_invalid_state, resolve_provider_quota_execution_timeouts,
     ProviderQuotaExecutionOutcome,
 };
@@ -21,11 +21,12 @@ use aether_data_contracts::repository::provider_catalog::{
 use aether_model_fetch::build_antigravity_load_code_assist_plan;
 use aether_provider_pool::{
     build_antigravity_pool_quota_request, build_antigravity_pool_quota_summary_request,
+    provider_pool_quota_window_is_exhausted, provider_pool_reset_deadline_unix_secs,
 };
 use aether_provider_transport::antigravity::{
     antigravity_account_observation_update, antigravity_entitlement_candidates,
     is_antigravity_entitlement_rejection, parse_antigravity_code_assist_response,
-    AntigravityCodeAssistInfo,
+    retain_antigravity_model_quota, AntigravityCodeAssistInfo,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -228,29 +229,61 @@ async fn fetch_antigravity_quota_summary_best_effort(
     }
 }
 
-/// 完整摘要替换旧分组；仍在摘要中的同一窗口若只返回身份，沿用已确认的禁用事实。
+/// 完整摘要替换旧分组；只为身份相同、缺少观测的窗口保留禁用和未到期的耗尽事实。
 pub(super) fn retain_unobserved_window_exclusions(
-    groups: &mut [serde_json::Value],
-    stored: &[serde_json::Value],
+    incoming: &mut serde_json::Value,
+    stored: &serde_json::Value,
 ) {
+    if let (Some(observed_at), Some(previous), Some(models)) = (
+        incoming["updated_at"].as_u64(),
+        stored["quota_by_model"].as_object(),
+        incoming
+            .get_mut("quota_by_model")
+            .and_then(serde_json::Value::as_object_mut),
+    ) {
+        for (model, entry) in models {
+            if let (Some(entry), Some(old)) = (
+                entry.as_object_mut(),
+                previous.get(model).and_then(serde_json::Value::as_object),
+            ) {
+                retain_antigravity_model_quota(entry, old, observed_at);
+            }
+        }
+    }
+    let now = incoming["quota_groups_updated_at"]
+        .as_u64()
+        .or_else(|| incoming["updated_at"].as_u64());
+    let observed_at = stored["quota_groups_updated_at"]
+        .as_u64()
+        .or_else(|| stored["updated_at"].as_u64());
+    let (Some(groups), Some(stored_groups)) = (
+        incoming
+            .get_mut("quota_groups")
+            .and_then(serde_json::Value::as_array_mut),
+        stored["quota_groups"].as_array(),
+    ) else {
+        return;
+    };
     for group in groups {
         let Some(group_key) = group["quota_group"].as_str() else {
             continue;
         };
-        let Some(previous) = stored
+        let Some(previous_group) = stored_groups
             .iter()
             .find(|old| old["quota_group"].as_str() == Some(group_key))
-            .and_then(|old| old["buckets"].as_array())
         else {
             continue;
         };
+        let Some(previous) = previous_group["buckets"].as_array() else {
+            continue;
+        };
+        if group.get("model_ids").is_none() && previous_group["model_ids"].is_array() {
+            group["model_ids"] = previous_group["model_ids"].clone();
+        }
         let Some(buckets) = group["buckets"].as_array_mut() else {
             continue;
         };
         for bucket in buckets {
-            if bucket.get("is_included").is_some() {
-                continue;
-            }
             let (Some(id), Some(window)) =
                 (bucket["bucket_id"].as_str(), bucket["window"].as_str())
             else {
@@ -268,13 +301,46 @@ pub(super) fn retain_unobserved_window_exclusions(
             }) else {
                 continue;
             };
-            if old["disabled"] == true || old["is_included"] == false {
-                if old["disabled"] == true {
-                    bucket["disabled"] = json!(true);
-                }
-                bucket["is_included"] = json!(false);
-                bucket["is_exhausted"] = json!(false);
+            if bucket.get("model_ids").is_none() && old["model_ids"].is_array() {
+                bucket["model_ids"] = old["model_ids"].clone();
             }
+            // 显式禁用或新用量优先；仅重新包含窗口不等于额度已经恢复。
+            if bucket["is_included"] == false || bucket.get("remaining_fraction").is_some() {
+                continue;
+            }
+            if old["disabled"] == true || old["is_included"] == false {
+                if bucket.get("is_included").is_none() {
+                    if old["disabled"] == true {
+                        bucket["disabled"] = json!(true);
+                    }
+                    bucket["is_included"] = json!(false);
+                    bucket["is_exhausted"] = json!(false);
+                }
+                continue;
+            }
+            let Some(old_window) = old
+                .as_object()
+                .filter(|w| provider_pool_quota_window_is_exhausted(w))
+            else {
+                continue;
+            };
+            // 缺失或无效重置时间不能延长旧限制；相对期限也必须锚定在原始观测上。
+            let Some(deadline) = provider_pool_reset_deadline_unix_secs(old_window, observed_at)
+                .filter(|deadline| now.is_some_and(|now| *deadline > now))
+            else {
+                continue;
+            };
+            bucket["is_included"] = json!(true);
+            bucket["is_exhausted"] = json!(true);
+            for field in ["remaining_fraction", "used_percent"] {
+                if let Some(value) = old.get(field) {
+                    bucket[field] = value.clone();
+                }
+            }
+            bucket["reset_time"] = old
+                .get("reset_time")
+                .cloned()
+                .unwrap_or_else(|| json!(deadline));
         }
     }
 }
@@ -497,6 +563,9 @@ pub(crate) async fn refresh_antigravity_provider_quota_locally(
                                     "quota_groups_updated_at".to_string(),
                                     json!(now_unix_secs),
                                 );
+                            } else {
+                                message =
+                                    Some("仅刷新了模型额度，未获取到分组额度摘要".to_string());
                             }
                             status = "success".to_string();
                             (oauth_invalid_at_unix_secs, oauth_invalid_reason) =
@@ -589,29 +658,18 @@ pub(crate) async fn refresh_antigravity_provider_quota_locally(
                 }
             }
         }
-        let persisted = if let Some(fence) = expected_credential_fence.as_ref() {
-            persist_credential_fenced_provider_quota_refresh_state(
-                state,
-                &key.id,
-                metadata_update.as_ref(),
-                oauth_invalid_at_unix_secs,
-                oauth_invalid_reason,
-                None,
-                fence,
-            )
-            .await?
-        } else {
-            persist_provider_quota_refresh_state(
-                state,
-                &key.id,
-                metadata_update.as_ref(),
-                oauth_invalid_at_unix_secs,
-                oauth_invalid_reason,
-                None,
-            )
-            .await?
-        };
-        if !persisted {
+        let Some(mut persisted) = persist_provider_quota_refresh_state_after_read(
+            state,
+            &key.id,
+            metadata_update.as_ref(),
+            oauth_invalid_at_unix_secs,
+            oauth_invalid_reason,
+            None,
+            expected_credential_fence.as_ref(),
+            std::future::ready(()),
+        )
+        .await?
+        else {
             failed_count += 1;
             results.push(json!({
                 "key_id": key.id,
@@ -620,7 +678,7 @@ pub(crate) async fn refresh_antigravity_provider_quota_locally(
                 "message": "Key 状态写入失败",
             }));
             continue;
-        }
+        };
 
         if status == "success" {
             if let Some(incoming) = metadata_update.as_ref().and_then(|m| m.get("antigravity")) {
@@ -664,6 +722,24 @@ pub(crate) async fn refresh_antigravity_provider_quota_locally(
         if let Some(message) = message {
             payload.insert("message".to_string(), json!(message));
         }
+        // 回填与调度一致的模型、分组及原观测时间；恢复逻辑只消费上方本次新观测。
+        if status == "success" {
+            if let (Some(incoming), Some(saved)) = (
+                metadata_update
+                    .as_mut()
+                    .and_then(|m| m.get_mut("antigravity")),
+                persisted
+                    .upstream_metadata
+                    .as_mut()
+                    .and_then(|m| m.get_mut("antigravity")),
+            ) {
+                for field in ["quota_by_model", "quota_groups", "quota_groups_updated_at"] {
+                    if let Some(value) = saved.get_mut(field) {
+                        incoming[field] = value.take();
+                    }
+                }
+            }
+        }
         if let Some(metadata) = metadata_update
             .as_ref()
             .and_then(|value| value.get("antigravity"))
@@ -673,11 +749,20 @@ pub(crate) async fn refresh_antigravity_provider_quota_locally(
                 admin_provider_metadata_bucket_safe_json("antigravity", Some(metadata)),
             );
         }
-        if let Some(quota_snapshot) = build_quota_snapshot_payload(
-            "antigravity",
-            key.status_snapshot.as_ref(),
-            metadata_update.as_ref(),
-        ) {
+        let quota_snapshot = if status == "success" {
+            persisted
+                .status_snapshot
+                .as_mut()
+                .and_then(|s| s.get_mut("quota"))
+                .map(serde_json::Value::take)
+        } else {
+            build_quota_snapshot_payload(
+                "antigravity",
+                key.status_snapshot.as_ref(),
+                metadata_update.as_ref(),
+            )
+        };
+        if let Some(quota_snapshot) = quota_snapshot {
             payload.insert("quota_snapshot".to_string(), quota_snapshot);
         }
         results.push(serde_json::Value::Object(payload));
@@ -695,6 +780,7 @@ pub(crate) async fn refresh_antigravity_provider_quota_locally(
 
 #[cfg(test)]
 mod tests {
+    use super::super::shared::persist_credential_fenced_provider_quota_refresh_state;
     use super::*;
     use crate::data::GatewayDataState;
     use crate::AppState;
@@ -831,6 +917,63 @@ mod tests {
             meta.pointer("/antigravity/subscription_tier"),
             Some(&json!("pro"))
         );
+    }
+
+    #[test]
+    fn antigravity_partial_windows_retain_only_live_matching_exhaustion() {
+        let stored = json!({
+            "quota_groups_updated_at":100,
+            "quota_by_model":{"exact":{"remaining_fraction":0.0, "reset_time":500}},
+            "quota_groups":parse_antigravity_quota_summary_response(&json!({"groups":[
+                {"groupId":"opaque", "modelIds":["exact"], "buckets":[
+                    {"bucketId":"short", "window":"5h", "remainingFraction":0.0, "resetTime":250},
+                    {"bucketId":"long", "window":"weekly", "remainingFraction":0.0, "resetTime":500}
+                ]},
+                {"groupId":"removed", "buckets":[{"bucketId":"long", "window":"weekly", "disabled":true}]}
+            ]})).unwrap()
+        });
+        let mut next = json!({
+            "updated_at":200,
+            "quota_by_model":{"exact":{}, "other":{}},
+            "quota_groups_updated_at":200,
+            "quota_groups":parse_antigravity_quota_summary_response(&json!({"groups":[
+                {"groupId":"opaque", "buckets":[
+                    {"bucketId":"long", "window":"weekly", "isIncluded":true},
+                    {"bucketId":"short", "window":"5h"}
+                ]}
+            ]})).unwrap()
+        });
+        retain_unobserved_window_exclusions(&mut next, &stored);
+        assert_eq!(
+            next["quota_by_model"]["exact"],
+            stored["quota_by_model"]["exact"]
+        );
+        assert!(next["quota_by_model"]["other"]
+            .get("remaining_fraction")
+            .is_none());
+        let groups = &next["quota_groups"];
+        assert_eq!(groups.as_array().unwrap().len(), 1);
+        assert_eq!(groups[0]["model_ids"], json!(["exact"]));
+        let buckets = &groups[0]["buckets"];
+        assert_eq!(buckets[0]["reset_time"], 500);
+        assert_eq!(buckets[0]["remaining_fraction"], 0.0);
+        assert_eq!(buckets[1]["reset_time"], 250);
+        assert_eq!(buckets[1]["is_exhausted"], true);
+
+        let mut recovered = json!({
+            "quota_groups_updated_at":250,
+            "quota_groups":parse_antigravity_quota_summary_response(&json!({"groups":[
+                {"groupId":"opaque", "buckets":[
+                    {"bucketId":"long", "window":"weekly", "remainingFraction":0.6},
+                    {"bucketId":"short", "window":"5h"}
+                ]}
+            ]})).unwrap()
+        });
+        retain_unobserved_window_exclusions(&mut recovered, &next);
+        let buckets = &recovered["quota_groups"][0]["buckets"];
+        assert_eq!(buckets[0]["remaining_fraction"], 0.6);
+        assert_eq!(buckets[0]["is_exhausted"], false);
+        assert!(buckets[1].get("is_exhausted").is_none());
     }
 
     #[tokio::test]

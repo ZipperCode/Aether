@@ -21,6 +21,7 @@ export interface UsageRecord {
   service_tier?: string | null
   actual_service_tier?: string | null
   response_model?: string | null
+  response_model_conflict?: boolean
   input_tokens: number
   effective_input_tokens?: number
   output_tokens: number
@@ -275,6 +276,7 @@ type ActiveUsageRequestsResponse = {
     chat_pii_redaction?: boolean | null
     target_model?: string | null
     response_model?: string | null
+    response_model_conflict?: boolean
     request_type?: string | null
     requested_reasoning_effort?: string | null
     reasoning_effort?: string | null

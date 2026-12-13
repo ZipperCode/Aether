@@ -781,6 +781,7 @@ impl OpenAiImageStreamTerminalState {
                 .clone()
                 .or_else(|| image_bridge_model(Some(report_context))),
             provider_response_model: self.observed_response_model.clone(),
+            provider_response_model_conflict: false,
             provider_actual_service_tier: None,
             observed_finish: self.observed_finish,
             unknown_event_count: 0,

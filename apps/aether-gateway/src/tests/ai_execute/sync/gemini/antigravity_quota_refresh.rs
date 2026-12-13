@@ -4833,6 +4833,9 @@ async fn gateway_antigravity_runtime_generic_403_uses_transient_cooldown_without
     let account = read_account().await;
     assert_eq!(account["cooldown_reason"], "forbidden_403");
     let last = &account["last_inference_rejection"];
+    assert_eq!(last["model"], ANTIGRAVITY_RUNTIME_PRIMARY_MODEL);
+    assert!(last["request_id"].as_str().is_some_and(|id| !id.is_empty()));
+    assert_eq!(last["reason"], "Access denied for the requested project");
     assert!(last["retry_at"].as_u64().unwrap() > last["observed_at"].as_u64().unwrap());
     assert_eq!(account["pool_score"]["hard_state"], "cooldown");
 
@@ -5016,7 +5019,12 @@ async fn gateway_antigravity_joint_group_quota_restores_serving_impl() {
                 ]
             }]});
             if pool {
-                result["groups"][0]["groupId"] = json!("opaque-pool");
+                let group = &mut result["groups"][0];
+                group["groupId"] = json!("opaque-pool");
+                group["displayName"] = json!("Shared");
+                group["modelIds"] = json!([ANTIGRAVITY_RUNTIME_PRIMARY_MODEL]);
+                group["buckets"][0]["bucketId"] = json!("short");
+                group["buckets"][1]["bucketId"] = json!("long");
             }
             result
         };
@@ -5058,6 +5066,22 @@ async fn gateway_antigravity_joint_group_quota_restores_serving_impl() {
                 false,
             ),
             (
+                "weekly-identity-only",
+                1.0,
+                0.0,
+                future.as_str(),
+                future.as_str(),
+                false,
+            ),
+            (
+                "model-only-refresh",
+                1.0,
+                0.0,
+                future.as_str(),
+                future.as_str(),
+                false,
+            ),
+            (
                 "short-exhausted",
                 0.0,
                 1.0,
@@ -5091,7 +5115,15 @@ async fn gateway_antigravity_joint_group_quota_restores_serving_impl() {
             ),
         ] {
             let mut response = summary(short, week, short_reset, week_reset, disabled);
-            if step == "weekly-reset-only" {
+            if step == "model-only-refresh" {
+                response = json!({});
+            } else if step == "weekly-identity-only" {
+                let group = &mut response["groups"][0];
+                group.as_object_mut().unwrap().remove("modelIds");
+                let bucket = group["buckets"][1].as_object_mut().unwrap();
+                bucket.remove("remainingFraction");
+                bucket.remove("resetTime");
+            } else if step == "weekly-reset-only" {
                 response["groups"][0]["buckets"][1]
                     .as_object_mut()
                     .unwrap()
@@ -5103,13 +5135,23 @@ async fn gateway_antigravity_joint_group_quota_restores_serving_impl() {
                 .unwrap()
                 .quota_summaries
                 .insert(true, response);
-            assert_eq!(
-                harness
-                    .send_refresh_quota(Some(json!({"key_ids":[&harness.key_a_id]})))
-                    .await["success"],
-                1
-            );
-            if step == "weekly-reset-only" {
+            let refresh = harness
+                .send_refresh_quota(Some(json!({"key_ids":[&harness.key_a_id]})))
+                .await;
+            assert_eq!(refresh["success"], 1);
+            let result = &refresh["results"][0];
+            if step == "model-only-refresh" {
+                assert!(result["message"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("分组")));
+            }
+            if matches!(
+                step,
+                "weekly-identity-only" | "model-only-refresh" | "weekly-reset-only"
+            ) {
+                let weekly = &result["metadata"]["quota_groups"][0]["buckets"][1];
+                assert_eq!(weekly["remaining_fraction"], 0.0);
+                assert_eq!(weekly["reset_time"], future);
                 let key = harness.read_catalog_key(&harness.key_a_id).await;
                 assert_eq!(
                     key.upstream_metadata.unwrap()["antigravity"]["quota_groups"][0]["buckets"][1]

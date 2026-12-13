@@ -85,7 +85,7 @@ pub fn build_upsert_usage_record_from_event(
         }
         RequestBodyDerivedFactsAction::Preserve => {}
     }
-    // 响应模型必须在 body 被裁剪前从客户端请求体和上游响应体共同派生；缺少权威 body 时保留已派生事实。
+    // 仅补齐缺失的上游响应模型，不从客户端请求推断。
     data.request_metadata = attach_provider_response_model_metadata(
         data.request_metadata,
         data.response_body.as_ref(),

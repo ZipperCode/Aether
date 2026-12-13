@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use crate::contracts::core_success_background_report_kind;
+use crate::formats::id::FormatId;
 use crate::formats::shared::request::UPSTREAM_IS_STREAM_KEY;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -15,6 +16,77 @@ pub struct LocalSyncReportParts {
     pub body_json: Option<Value>,
     pub client_body_json: Option<Value>,
     pub body_base64: Option<String>,
+}
+
+/// 只读协议声明，不从请求、工具参数或转换后的客户端模型推断上游模型。
+pub fn provider_response_model(event: &Value, format: Option<FormatId>) -> Option<&str> {
+    fn field<'a>(object: &'a Value, name: &str) -> Option<&'a str> {
+        object
+            .get(name)?
+            .as_str()
+            .map(str::trim)
+            .filter(|model| !model.is_empty() && model.len() <= 256)
+    }
+    let response = event.get("response");
+    let message = event.get("message");
+    let interaction = event.get("interaction");
+    let objects = match format {
+        Some(FormatId::OpenAiResponses | FormatId::OpenAiResponsesCompact) => {
+            [response, Some(event), message, interaction]
+        }
+        Some(FormatId::ClaudeMessages) => [message, Some(event), response, interaction],
+        _ => [Some(event), response, message, interaction],
+    };
+    let keys: &[&str] = match format {
+        Some(FormatId::GeminiGenerateContent) => {
+            for object in [
+                Some(event),
+                response,
+                response.and_then(|r| r.get("response")),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Some(model) =
+                    field(object, "modelVersion").or_else(|| field(object, "model_version"))
+                {
+                    return Some(model);
+                }
+            }
+            &["model", "modelVersion", "model_version"]
+        }
+        Some(FormatId::GeminiEmbedding) => &[
+            "model",
+            "modelVersion",
+            "model_version",
+            "deployedModelId",
+            "deployed_model_id",
+        ],
+        Some(FormatId::GeminiInteractions) => &["model", "modelVersion", "model_version", "agent"],
+        Some(FormatId::GeminiDecisions) => &["model", "modelVersion", "model_version"],
+        _ => &["model"],
+    };
+    objects
+        .into_iter()
+        .flatten()
+        .find_map(|object| keys.iter().find_map(|key| field(object, key)))
+}
+
+/// Responses 的终态声明优先；Gemini 没有统一的终态模型事件，取最后一次声明。
+pub fn response_model_is_terminal(format: Option<FormatId>, event_type: Option<&str>) -> bool {
+    matches!(format, Some(FormatId::GeminiGenerateContent))
+        || matches!(
+            event_type,
+            Some(
+                "response.completed"
+                    | "response.done"
+                    | "response.failed"
+                    | "response.incomplete"
+                    | "response.cancelled"
+                    | "response.canceled"
+                    | "interaction.completed"
+            )
+        )
 }
 
 pub fn build_generated_tool_call_id(index: usize) -> String {

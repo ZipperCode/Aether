@@ -26,9 +26,10 @@ use aether_data_contracts::repository::provider_catalog::StoredProviderCatalogKe
 use serde_json::{Map, Value};
 
 use super::{
-    provider_pool_current_unix_secs, provider_pool_json_bool,
-    provider_pool_quota_window_is_exhausted, provider_pool_reset_deadline_elapsed,
-    provider_pool_timestamp_unix_secs,
+    provider_pool_authoritative_model_maps, provider_pool_current_unix_secs,
+    provider_pool_json_bool, provider_pool_quota_window_is_exhausted,
+    provider_pool_reset_deadline_elapsed, provider_pool_timestamp_unix_secs,
+    provider_pool_window_explicitly_matches_model, provider_pool_window_has_explicit_model,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -91,9 +92,10 @@ fn group_family(group: &Map<String, Value>) -> Option<QuotaFamily> {
 }
 
 pub(super) fn model_quota_exhausted(key: &StoredProviderCatalogKey, model: &str) -> bool {
-    let Some(mut family) = quota_family(model.trim().rsplit('/').next().unwrap_or(model)) else {
+    let model = model.trim();
+    if model.is_empty() {
         return false;
-    };
+    }
     let Some(bucket) = key
         .upstream_metadata
         .as_ref()
@@ -105,14 +107,41 @@ pub(super) fn model_quota_exhausted(key: &StoredProviderCatalogKey, model: &str)
     let Some(groups) = bucket.get("quota_groups").and_then(Value::as_array) else {
         return false;
     };
-    // 复刻参考实现的缺组回退：独立 Argon 组存在时永远选它，耗尽不能借 Gemini 额度。
-    if family == QuotaFamily::Argon
-        && !groups
+    // 归属只从本账号精确模型读取；没有显式归属的窗口仍沿用原有族判断。
+    let group_id = provider_pool_authoritative_model_maps(bucket, true)
+        .next()
+        .and_then(|models| {
+            models.get(model).or_else(|| {
+                models
+                    .iter()
+                    .find_map(|(id, entry)| id.trim().eq_ignore_ascii_case(model).then_some(entry))
+            })
+        })
+        .and_then(|entry| entry.get("quota_group"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let matches_group = |group: &Map<String, Value>| {
+        group_id.is_some_and(|id| {
+            group.get("group_id").and_then(Value::as_str) == Some(id)
+                || group.get("quota_group").and_then(Value::as_str) == Some(id)
+        })
+    };
+    let attributed = group_id.is_some()
+        && groups
             .iter()
             .filter_map(Value::as_object)
-            .any(|group| group_family(group) == Some(QuotaFamily::Argon))
+            .any(matches_group);
+    let mut family = quota_family(model.rsplit('/').next().unwrap_or(model));
+    // 复刻参考实现的缺组回退：独立 Argon 组存在时永远选它，耗尽不能借 Gemini 额度。
+    if family == Some(QuotaFamily::Argon)
+        && !groups.iter().filter_map(Value::as_object).any(|group| {
+            group_family(group) == Some(QuotaFamily::Argon)
+                && (!provider_pool_window_has_explicit_model(group)
+                    || provider_pool_window_explicitly_matches_model(group, model, true))
+        })
     {
-        family = QuotaFamily::Gemini;
+        family = Some(QuotaFamily::Gemini);
     }
     let observed_at = provider_pool_timestamp_unix_secs(bucket.get("quota_groups_updated_at"))
         .or_else(|| provider_pool_timestamp_unix_secs(bucket.get("updated_at")));
@@ -120,10 +149,28 @@ pub(super) fn model_quota_exhausted(key: &StoredProviderCatalogKey, model: &str)
     groups
         .iter()
         .filter_map(Value::as_object)
-        .filter(|group| group_family(group) == Some(family))
-        .filter_map(|group| group.get("buckets").and_then(Value::as_array))
-        .flatten()
-        .filter_map(Value::as_object)
+        .flat_map(|group| {
+            let applies = if provider_pool_window_has_explicit_model(group) {
+                provider_pool_window_explicitly_matches_model(group, model, true)
+            } else if attributed {
+                matches_group(group)
+            } else {
+                family.is_some() && group_family(group) == family
+            };
+            group
+                .get("buckets")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_object)
+                .filter(move |window| {
+                    if provider_pool_window_has_explicit_model(window) {
+                        provider_pool_window_explicitly_matches_model(window, model, true)
+                    } else {
+                        applies
+                    }
+                })
+        })
         .any(|window| {
             // reset 只解除耗尽，不解除显式禁用；禁用标志不需要另有用量观测。
             provider_pool_json_bool(window.get("disabled")) == Some(true)

@@ -664,13 +664,27 @@ describe('UsageRecordsTable', () => {
     expect(root.textContent).not.toContain('->')
   })
 
-  it('hides a response model when it matches the request model without mapping', () => {
+  it('distinguishes a confirmed same model from missing response evidence', () => {
     const root = mountUsageRecordsTable([buildRecord({
       response_model: 'gpt-5',
       target_model: null,
     })])
 
-    expect(root.querySelector('[data-usage-model-response]')).toBeNull()
+    expect(root.querySelector('[data-usage-model-response]')?.textContent).toContain('gpt-5')
+    expect(root.querySelector('[data-usage-model-difference]')).toBeNull()
+    const unknown = mountUsageRecordsTable([buildRecord({ target_model: 'mapped', response_model: null })])
+    expect(unknown.querySelector('[data-usage-model-response]')).toBeNull()
+  })
+
+  it('compares a dated variant with the sent model, independently of stream conflict', () => {
+    const root = mountUsageRecordsTable([buildRecord({
+      model: 'alias',
+      target_model: 'gpt-5-latest',
+      response_model: 'gpt-5-2026-08-01',
+      response_model_conflict: true,
+    })])
+    expect(root.querySelector('[data-usage-model-difference="variant"]')?.textContent).toContain('模型变体')
+    expect(root.textContent).toContain('流内模型变化')
   })
 
   it('shows a response model even when it matches the request model if a mapping occurred', () => {
@@ -682,6 +696,7 @@ describe('UsageRecordsTable', () => {
 
     expect(root.querySelector('[data-usage-model-mapping]')?.textContent).toContain('gpt-5.1')
     expect(root.querySelector('[data-usage-model-response]')?.textContent).toContain('gpt-5')
+    expect(root.querySelector('[data-usage-model-difference="mismatch"]')?.textContent).toContain('模型不匹配')
   })
 
   it('stacks three model badges even without a model mapping', () => {

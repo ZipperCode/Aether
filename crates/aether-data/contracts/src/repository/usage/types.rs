@@ -1,4 +1,7 @@
-use aether_ai_formats::normalize_api_format_alias;
+use aether_ai_formats::formats::shared::response::{
+    provider_response_model, response_model_is_terminal,
+};
+use aether_ai_formats::{normalize_api_format_alias, FormatId};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -209,45 +212,6 @@ pub fn normalize_provider_response_model(value: &str) -> Option<String> {
     Some(value.to_string())
 }
 
-fn extract_model_at_paths(value: &Value, paths: &[&[&str]]) -> Option<String> {
-    paths.iter().find_map(|path| {
-        let value = path
-            .iter()
-            .try_fold(value, |current, key| current.as_object()?.get(*key))?;
-        value.as_str().and_then(normalize_provider_response_model)
-    })
-}
-
-fn response_model_paths(provider_api_format: Option<&str>) -> &'static [&'static [&'static str]] {
-    match normalize_api_format_alias(provider_api_format.unwrap_or_default()).as_str() {
-        "gemini:generate_content" => {
-            // Gemini 原生响应使用 modelVersion；部分网关会改写为 model。
-            &[&["modelVersion"], &["model_version"], &["model"]]
-        }
-        "gemini:embedding" => {
-            // Gemini Embedding 可能返回 model、modelVersion 或 Vertex 的 deployedModelId。
-            &[
-                &["model"],
-                &["modelVersion"],
-                &["model_version"],
-                &["deployedModelId"],
-                &["deployed_model_id"],
-            ]
-        }
-        "gemini:interactions" => {
-            // Interactions 请求既可能叫 model，也可能叫 agent；响应优先读取 model。
-            &[
-                &["model"],
-                &["modelVersion"],
-                &["model_version"],
-                &["agent"],
-            ]
-        }
-        "gemini:decisions" => &[&["model"], &["modelVersion"], &["model_version"]],
-        _ => &[&["model"]],
-    }
-}
-
 fn extract_header_model_value(headers: &Value, target_name: &str) -> Option<String> {
     let object = headers.as_object()?;
     object.iter().find_map(|(name, value)| {
@@ -308,69 +272,38 @@ fn extract_codex_metadata_event_model(
     extract_provider_model_from_response_headers(event.get("headers"), provider_api_format)
 }
 
-fn extract_model_from_known_response_wrappers(
-    response_body: &Value,
-    paths: &[&[&str]],
-    provider_api_format: Option<&str>,
-) -> Option<String> {
-    // 只展开协议中已知的 response/message/interaction/chunks 包装，避免在候选内容、工具参数等
-    // 任意嵌套对象中搜索同名字段，误把 role="model" 一类内容当成响应模型。
-    let extract_event_model = |event: &Value| {
-        extract_model_at_paths(event, paths)
-            .or_else(|| {
-                event
-                    .get("response")
-                    .and_then(|response| extract_model_at_paths(response, paths))
-            })
-            .or_else(|| {
-                event
-                    .get("message")
-                    .and_then(|message| extract_model_at_paths(message, paths))
-            })
-            .or_else(|| {
-                event
-                    .get("interaction")
-                    .and_then(|interaction| extract_model_at_paths(interaction, paths))
-            })
-    };
-
-    extract_event_model(response_body)
-        .or_else(|| {
-            response_body
-                .get("chunks")
-                .and_then(Value::as_array)
-                .and_then(|chunks| chunks.iter().rev().find_map(extract_event_model))
-        })
-        .or_else(|| {
-            response_body
-                .get("response")
-                .and_then(|response| response.get("chunks"))
-                .and_then(Value::as_array)
-                .and_then(|chunks| chunks.iter().rev().find_map(extract_event_model))
-        })
-        // Codex WebSocket 私有 metadata 事件（codex.response.metadata）只在无正文模型时兜底。
-        .or_else(|| extract_codex_metadata_event_model(response_body, provider_api_format))
-        .or_else(|| {
-            response_body
-                .get("chunks")
-                .and_then(Value::as_array)
-                .and_then(|chunks| {
-                    chunks.iter().rev().find_map(|event| {
-                        extract_codex_metadata_event_model(event, provider_api_format)
-                    })
-                })
-        })
-}
-
 pub fn extract_provider_model_from_response_body(
     response_body: &Value,
     provider_api_format: Option<&str>,
 ) -> Option<String> {
-    extract_model_from_known_response_wrappers(
-        response_body,
-        response_model_paths(provider_api_format),
-        provider_api_format,
-    )
+    let format = provider_api_format.and_then(FormatId::parse);
+    let chunks = response_body
+        .get("chunks")
+        .or_else(|| response_body.get("response")?.get("chunks"))
+        .and_then(Value::as_array);
+    let mut selected = provider_response_model(response_body, format);
+    if let Some(chunks) = chunks {
+        for event in chunks {
+            let event_type = event
+                .get("type")
+                .or_else(|| event.get("event_type"))
+                .and_then(Value::as_str);
+            if selected.is_none() || response_model_is_terminal(format, event_type) {
+                if let Some(model) = provider_response_model(event, format) {
+                    selected = Some(model);
+                }
+            }
+        }
+    }
+    selected
+        .map(str::to_owned)
+        .or_else(|| extract_codex_metadata_event_model(response_body, provider_api_format))
+        .or_else(|| {
+            chunks?
+                .iter()
+                .rev()
+                .find_map(|event| extract_codex_metadata_event_model(event, provider_api_format))
+        })
 }
 
 /// 仅当响应体为完整权威捕获时从响应体提取上游返回的真实模型，不依赖客户端请求体结构或同名过滤。
@@ -1009,6 +942,11 @@ impl StoredRequestUsageAudit {
             })
     }
 
+    pub fn provider_response_model_conflict(&self) -> bool {
+        self.request_metadata_bool(super::PROVIDER_RESPONSE_MODEL_CONFLICT_METADATA_KEY)
+            == Some(true)
+    }
+
     pub fn provider_response_model(&self) -> Option<String> {
         self.request_metadata_string(PROVIDER_RESPONSE_MODEL_METADATA_KEY)
             .and_then(normalize_provider_response_model)
@@ -1017,17 +955,17 @@ impl StoredRequestUsageAudit {
                     .endpoint_api_format
                     .as_deref()
                     .or(self.api_format.as_deref());
-                self.response_body
-                    .as_ref()
-                    .and_then(|body| {
-                        extract_provider_model_from_response_body(body, provider_api_format)
-                    })
-                    .or_else(|| {
-                        extract_provider_model_from_response_headers(
-                            self.response_headers.as_ref(),
-                            provider_api_format,
-                        )
-                    })
+                extract_provider_model_from_response_capture(
+                    self.response_body.as_ref(),
+                    self.response_body_state,
+                    provider_api_format,
+                )
+                .or_else(|| {
+                    extract_provider_model_from_response_headers(
+                        self.response_headers.as_ref(),
+                        provider_api_format,
+                    )
+                })
             })
     }
 
@@ -3261,7 +3199,7 @@ mod tests {
         let wrapped_chunks = json!({
             "chunks": [
                 {"response": {"modelVersion": "gemini-old"}},
-                {"response": {"modelVersion": "gemini-final"}}
+                {"model": "alias", "response": {"response": {"modelVersion": "gemini-final"}}}
             ]
         });
         assert_eq!(
@@ -3271,6 +3209,17 @@ mod tests {
                 Some("gemini:generate_content"),
             ),
             Some("gemini-final".to_string())
+        );
+
+        let responses = json!({"chunks": [
+            {"type":"response.created","response":{"model":"initial"}},
+            {"type":"response.completed","model":"alias","response":{"model":"final"}},
+            {"type":"response.in_progress","response":{"model":"late"}}
+        ]});
+        assert_eq!(
+            extract_provider_model_from_response_body(&responses, Some("openai:responses"))
+                .as_deref(),
+            Some("final")
         );
 
         let claude_stream_chunks = json!({

@@ -18,13 +18,51 @@ pub fn antigravity_quota_info_remaining_fraction(
     // 上游零值省略时只保留 resetTime；到期恢复由调度判断，不在解析时丢弃观察。
     let reset = quota_info
         .get("resetTime")
-        .or_else(|| quota_info.get("reset_time"))?
-        .as_str()?
-        .trim();
-    chrono::DateTime::parse_from_rfc3339(reset)
+        .or_else(|| quota_info.get("reset_time"))?;
+    antigravity_reset_timestamp(reset).map(|_| 0.0)
+}
+
+fn antigravity_reset_timestamp(value: &Value) -> Option<u64> {
+    chrono::DateTime::parse_from_rfc3339(value.as_str()?.trim())
+        .ok()?
+        .timestamp()
+        .try_into()
         .ok()
-        .filter(|deadline| deadline.timestamp() >= 0)
-        .map(|_| 0.0)
+}
+
+/// 同一账号仍返回的精确模型，缺失用量不代表恢复。只保留原有绝对重置时间内的零额度。
+pub fn retain_antigravity_model_quota(
+    incoming: &mut serde_json::Map<String, Value>,
+    previous: &serde_json::Map<String, Value>,
+    observed_at: u64,
+) {
+    if !incoming.contains_key("quota_group") {
+        if let Some(group) = previous.get("quota_group").and_then(Value::as_str) {
+            incoming.insert("quota_group".to_string(), group.into());
+        }
+    }
+    if incoming.contains_key("remaining_fraction")
+        || previous.get("disabled").and_then(Value::as_bool) == Some(true)
+        || !previous
+            .get("remaining_fraction")
+            .and_then(Value::as_f64)
+            .is_some_and(|value| value <= 1e-6)
+    {
+        return;
+    }
+    let Some(reset) = previous.get("reset_time") else {
+        return;
+    };
+    let deadline = reset
+        .as_u64()
+        .or_else(|| antigravity_reset_timestamp(reset));
+    if deadline.is_some_and(|deadline| deadline > observed_at) {
+        for field in ["remaining_fraction", "used_percent", "reset_time"] {
+            if let Some(value) = previous.get(field) {
+                incoming.insert(field.to_string(), value.clone());
+            }
+        }
+    }
 }
 
 const ACCOUNT_INFO_TTL_SECONDS: u64 = 15 * 60;

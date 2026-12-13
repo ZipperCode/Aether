@@ -364,6 +364,10 @@ pub fn parse_antigravity_usage_response(
         let quota_info = model_value
             .get("quotaInfo")
             .and_then(serde_json::Value::as_object);
+        if let Some(group) = coerce_json_string(quota_info.and_then(|info| info.get("quota_group")))
+        {
+            payload.insert("quota_group".to_string(), group.into());
+        }
         let remaining_fraction = quota_info.and_then(antigravity_quota_info_remaining_fraction);
         if let Some(remaining_fraction) = remaining_fraction {
             let used_percent = ((1.0 - remaining_fraction).max(0.0) * 100.0).min(100.0);
@@ -371,7 +375,7 @@ pub fn parse_antigravity_usage_response(
             payload.insert("used_percent".to_string(), json!(used_percent));
         }
         if let Some(reset_time) = quota_info
-            .and_then(|object| object.get("resetTime"))
+            .and_then(|object| object.get("resetTime").or_else(|| object.get("reset_time")))
             .cloned()
             .filter(|value| !value.is_null())
         {
@@ -387,6 +391,32 @@ pub fn parse_antigravity_usage_response(
         "forbidden_at": serde_json::Value::Null,
         "quota_by_model": quota_by_model,
     }))
+}
+
+fn copy_antigravity_quota_models(
+    source: &serde_json::Map<String, serde_json::Value>,
+    target: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    // 只接受上游明确列出的模型标识，不把展示名、描述或模型排序当作配额归属。
+    for field in ["modelIds", "model_ids", "models", "model_id", "model"] {
+        let Some(value) = source.get(field) else {
+            continue;
+        };
+        let ids = value
+            .as_array()
+            .map_or(std::slice::from_ref(value), Vec::as_slice);
+        let models: Vec<_> = ids
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(serde_json::Value::from)
+            .collect();
+        if !models.is_empty() {
+            target.insert("model_ids".to_string(), serde_json::Value::Array(models));
+            break;
+        }
+    }
 }
 
 pub fn parse_antigravity_quota_summary_response(
@@ -446,9 +476,13 @@ pub fn parse_antigravity_quota_summary_response(
             let bucket_description = coerce_json_string(bucket.get("description"));
             let disabled = bucket
                 .get("disabled")
+                .or_else(|| bucket.get("isDisabled"))
                 .or_else(|| bucket.get("is_disabled"))
                 .and_then(coerce_json_bool);
-            let included = bucket.get("is_included").and_then(coerce_json_bool);
+            let included = bucket
+                .get("isIncluded")
+                .or_else(|| bucket.get("is_included"))
+                .and_then(coerce_json_bool);
             let is_included = disabled != Some(true) && included != Some(false);
 
             if window.is_none()
@@ -464,6 +498,7 @@ pub fn parse_antigravity_quota_summary_response(
 
             let mut parsed_bucket = serde_json::Map::new();
             parsed_bucket.insert("bucket_id".to_string(), json!(bucket_id));
+            copy_antigravity_quota_models(bucket, &mut parsed_bucket);
             if let Some(window) = window {
                 parsed_bucket.insert("window".to_string(), json!(window));
             }
@@ -502,6 +537,7 @@ pub fn parse_antigravity_quota_summary_response(
             continue;
         }
         let mut parsed_group = serde_json::Map::new();
+        copy_antigravity_quota_models(group, &mut parsed_group);
         if let Some(group_id) = group_id {
             parsed_group.insert("group_id".to_string(), json!(group_id));
         }
@@ -7764,7 +7800,7 @@ mod tests {
                 "models": {
                     "gemini-4-argon-medium": {
                         "displayName": "Gemini 4 Argon Medium",
-                        "quotaInfo": {"resetTime": "2030-01-01T00:00:00Z"}
+                        "quotaInfo": {"resetTime": "2030-01-01T00:00:00Z", "quota_group": "id:pool"}
                     },
                     "gemini-3.8-flash-medium": {"displayName": "Gemini 3.8 Flash Medium"},
                     "empty-quota": {"quotaInfo": {}},
@@ -7776,6 +7812,7 @@ mod tests {
         .expect("Antigravity quota should parse");
         let quota = &parsed["quota_by_model"];
         assert_eq!(quota["gemini-4-argon-medium"]["remaining_fraction"], 0.0);
+        assert_eq!(quota["gemini-4-argon-medium"]["quota_group"], "id:pool");
         assert_eq!(quota["gemini-4-argon-medium"]["used_percent"], 100.0);
         assert_eq!(
             quota["gemini-4-argon-medium"]["reset_time"],
@@ -7832,11 +7869,13 @@ mod tests {
         let groups = parse_antigravity_quota_summary_response(&json!({
             "groups": [{
                 "displayName": "Claude and GPT models",
+                "modelIds": [" model-one ", null, "", "model-two"],
                 "description": "Shared quota",
                 "buckets": [{
                     "bucketId": "3p-5h",
                     "window": "5h",
                     "remainingFraction": 0.25,
+                    "model": "model-one",
                     "resetTime": "2026-05-05T05:00:00Z",
                     "displayName": "5 hour"
                 }, {
@@ -7854,6 +7893,8 @@ mod tests {
             json!("buckets:[\"3p-5h\",\"3p-weekly\"]")
         );
         assert_eq!(groups[0]["display_name"], json!("Claude and GPT models"));
+        assert_eq!(groups[0]["model_ids"], json!(["model-one", "model-two"]));
+        assert_eq!(groups[0]["buckets"][0]["model_ids"], json!(["model-one"]));
         assert_eq!(groups[0]["description"], json!("Shared quota"));
         assert_eq!(groups[0]["buckets"][0]["bucket_id"], json!("3p-5h"));
         assert_eq!(groups[0]["buckets"][0]["window"], json!("5h"));

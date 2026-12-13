@@ -743,7 +743,10 @@ export function useUsageData(options: UseUsageDataOptions) {
           ? (typeof record.response_model === 'string' && record.response_model.trim()
               ? record.response_model
               : null)
-          : existing.response_model
+          : existing.response_model,
+        response_model_conflict: statusProgressed
+          ? record.response_model_conflict === true
+          : existing.response_model_conflict,
       }
     })
   }

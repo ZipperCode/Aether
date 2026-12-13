@@ -100,6 +100,7 @@ fn event_is_relevant_to_terminal_observation(event: &Value) -> bool {
                 | "response.failed"
                 | "response.incomplete"
                 | "response.cancelled"
+                | "response.canceled"
                 | "error"
         )
     )

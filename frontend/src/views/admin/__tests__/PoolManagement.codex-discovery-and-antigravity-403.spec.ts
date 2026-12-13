@@ -371,7 +371,10 @@ describe('PoolManagement Codex discovery, auto_publish_discovered_models, and An
           scheduling_status: 'available',
           scheduling_reason: 'available',
           scheduling_label: '可用',
-          last_inference_rejection: { observed_at: observedAt, retry_at: retryAt },
+          last_inference_rejection: {
+            observed_at: observedAt, retry_at: retryAt, model: 'gemini-pro',
+            reason: 'Project access denied', request_id: 'req-denied',
+          },
         }),
         createPoolKey({
           key_id: 'ag-verify',
@@ -417,6 +420,9 @@ describe('PoolManagement Codex discovery, auto_publish_discovered_models, and An
     expect(root.querySelector('[data-testid="pool-key-status-badge-desktop-ag-recovered"]')?.textContent?.trim()).toBe('可用')
     const recoveredNote = root.querySelector('[data-testid="pool-key-antigravity-rejection-desktop-ag-recovered"]')?.textContent || ''
     expect(recoveredNote).toContain('历史：推理被拒')
+    expect(recoveredNote).toContain('gemini-pro')
+    expect(recoveredNote).toContain('Project access denied')
+    expect(recoveredNote).toContain('req-denied')
     expect(recoveredNote).toContain(`最近发生：${formatUnixSecondsWithSeconds(observedAt)}`)
     expect(recoveredNote).toContain(`重试检查：${formatUnixSecondsWithSeconds(retryAt)}`)
 

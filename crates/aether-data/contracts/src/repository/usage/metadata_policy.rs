@@ -25,6 +25,7 @@ const UPSTREAM_IS_STREAM_KEY: &str = "upstream_is_stream";
 const PLAN_USAGE_RESERVATION_TOKEN_KEY: &str = "plan_usage_reservation_token";
 const BODY_SIZE_BASIS: &str = "serialized gateway request bodies after normalization";
 pub const CANCELLED_REQUEST_FEE_METADATA_KEY: &str = "cancelled_request_fee";
+pub const PROVIDER_RESPONSE_MODEL_CONFLICT_METADATA_KEY: &str = "provider_response_model_conflict";
 
 pub fn cancelled_request_fee_is_billable(metadata: Option<&Value>) -> bool {
     metadata
@@ -183,6 +184,7 @@ pub fn sanitize_usage_request_metadata_object(source: &Map<String, Value>) -> Op
         CANCELLED_REQUEST_FEE_METADATA_KEY,
         USAGE_AVAILABLE_METADATA_KEY,
         CHAT_PII_REDACTION_METADATA_KEY,
+        PROVIDER_RESPONSE_MODEL_CONFLICT_METADATA_KEY,
         USAGE_PRICING_AVAILABLE_METADATA_KEY,
     ] {
         insert_bool(source, &mut target, key);

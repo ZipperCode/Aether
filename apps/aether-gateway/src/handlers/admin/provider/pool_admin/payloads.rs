@@ -1468,7 +1468,13 @@ pub(super) fn build_admin_pool_key_payload(
             ) {
                 payload.insert(
                     "last_inference_rejection".to_string(),
-                    json!({ "observed_at": observed_at, "retry_at": retry_at }),
+                    json!({
+                        "observed_at": observed_at,
+                        "retry_at": retry_at,
+                        "model": rejection["model"].as_str(),
+                        "request_id": rejection["request_id"].as_str(),
+                        "reason": rejection["reason"].as_str(),
+                    }),
                 );
             }
         }

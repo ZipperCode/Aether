@@ -103,13 +103,6 @@ impl GeminiProviderState {
         self.known_usage.clone()
     }
 
-    pub(crate) fn response_model(&self) -> Option<&str> {
-        self.model
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-    }
-
     fn ensure_started(&mut self, report_context: &Value, out: &mut Vec<CanonicalStreamFrame>) {
         if self.started {
             return;
@@ -182,6 +175,14 @@ impl GeminiProviderState {
         let Some(value) = decode_json_data_line(&line) else {
             return Ok(Vec::new());
         };
+        self.push_event(report_context, &value)
+    }
+
+    pub(crate) fn push_event(
+        &mut self,
+        report_context: &Value,
+        value: &Value,
+    ) -> Result<Vec<CanonicalStreamFrame>, AiSurfaceFinalizeError> {
         let Some(raw_event_object) = value.as_object() else {
             return Ok(Vec::new());
         };

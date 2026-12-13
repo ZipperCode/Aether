@@ -395,6 +395,7 @@ describe('RequestDetailDrawer settlement pricing', () => {
       model: 'gpt-5',
       target_model: 'gpt-5.1',
       response_model: 'gpt-5.2',
+      response_model_conflict: true,
       requested_reasoning_effort: 'xhigh',
       reasoning_effort: 'max',
       request_body: {
@@ -462,6 +463,8 @@ describe('RequestDetailDrawer settlement pricing', () => {
         .toContain('gpt-5.1')
       expect(modelRow?.querySelector('[data-usage-model-response]')?.textContent)
         .toContain('gpt-5.2')
+      expect(modelRow?.textContent).toContain('流内模型变化')
+      expect(modelRow?.textContent).toContain('模型不匹配')
       expect(modelRow?.querySelector('[data-request-detail-model-badge="reasoning"]')?.textContent)
         .toContain('xhigh -> max')
       expect(modelRow?.querySelector(`[data-request-detail-model-badge="${badgeKey}"]`)?.textContent)
