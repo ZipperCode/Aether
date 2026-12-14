@@ -1,4 +1,4 @@
-use crate::ai_serving::SseRecordReader;
+use crate::ai_serving::{response_model_is_terminal, FormatId, SseRecordReader};
 use aether_contracts::StandardizedUsage;
 use aether_data_contracts::repository::usage::{
     extract_provider_actual_service_tier_from_response, extract_provider_model_from_response_body,
@@ -224,10 +224,7 @@ impl StreamUsageFallback {
             .and_then(Value::as_str)
             .or(declared_event);
         if self.latest_response_model.is_none()
-            || aether_ai_formats::formats::shared::response::response_model_is_terminal(
-                aether_ai_formats::FormatId::parse(provider_format),
-                event_type,
-            )
+            || response_model_is_terminal(FormatId::parse(provider_format), event_type)
         {
             if let Some(model) = extract_provider_model_from_response_body(
                 &envelope,

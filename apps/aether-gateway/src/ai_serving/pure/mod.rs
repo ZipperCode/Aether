@@ -183,6 +183,7 @@ pub(crate) use aether_ai_formats::formats::openai::audio::{
     maybe_build_transcription_sync_product, normalize_transcription, AUDIO_API_FORMAT,
     AUDIO_REPORT_KIND,
 };
+pub(crate) use aether_ai_formats::formats::shared::response::response_model_is_terminal;
 pub(crate) use aether_ai_formats::formats::shared::sse::SseRecordReader;
 pub(crate) use aether_ai_formats::{
     agent_bridge_prompt_cache_identity, api_format_defaults_to_client_error_failover,
@@ -202,8 +203,8 @@ pub(crate) use aether_ai_formats::{
     strip_incompatible_openai_responses_reasoning_items_with_policy,
     validate_agent_bridge_function_call_arguments, AgentBridgeCompatibilityReport,
     AgentBridgePrimaryState, AgentBridgeRequestSanitizeReport, ApiOperation, ClientSurface,
-    AGENT_BRIDGE_HANDLE_PREFIX, AGENT_BRIDGE_REASONING_PREFIX, AGENT_BRIDGE_REPORT_CONTEXT_FIELD,
-    OPENAI_RESPONSES_OPERATION_COMPACT,
+    FormatId, AGENT_BRIDGE_HANDLE_PREFIX, AGENT_BRIDGE_REASONING_PREFIX,
+    AGENT_BRIDGE_REPORT_CONTEXT_FIELD, OPENAI_RESPONSES_OPERATION_COMPACT,
 };
 
 pub(crate) fn plan_kind_matches_api_operation(
