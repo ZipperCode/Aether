@@ -14,11 +14,13 @@ pub(super) fn compare_rankable_candidates(
     right: &SchedulerRankableCandidate,
     context: SchedulerRankingContext,
 ) -> Ordering {
-    match context.ranking_mode {
-        SchedulerRankingMode::FixedOrder => compare_fixed_order(left, right, context),
-        SchedulerRankingMode::CacheAffinity => compare_cache_affinity(left, right, context),
-        SchedulerRankingMode::LoadBalance => compare_load_balance_base(left, right, context),
-    }
+    left.demote_off_shift
+        .cmp(&right.demote_off_shift)
+        .then_with(|| match context.ranking_mode {
+            SchedulerRankingMode::FixedOrder => compare_fixed_order(left, right, context),
+            SchedulerRankingMode::CacheAffinity => compare_cache_affinity(left, right, context),
+            SchedulerRankingMode::LoadBalance => compare_load_balance_base(left, right, context),
+        })
 }
 
 fn compare_fixed_order(

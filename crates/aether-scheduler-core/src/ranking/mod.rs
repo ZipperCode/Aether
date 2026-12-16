@@ -116,6 +116,7 @@ mod tests {
             provider_priority,
             key_internal_priority: key_priority,
             key_global_priority_for_format: global_key_priority,
+            demote_off_shift: false,
             capability_priority: (0, 0),
             cached_affinity_match: false,
             affinity_hash: None,

@@ -2381,14 +2381,8 @@ async fn read_pool_catalog_key_contexts_by_id(
                 provider_model_name,
             ));
         let duty_blocked = duty_schedule_by_key_id.get(&key.id).is_some_and(|duty| {
-            let used_percent =
-                aether_provider_pool::extract_key_daily_used_percent(key.status_snapshot.as_ref());
-            aether_provider_pool::evaluate_pool_duty_schedule(
-                duty,
-                used_percent,
-                chrono::Utc::now(),
-            )
-            .hard_excludes_candidate()
+            aether_provider_pool::evaluate_pool_duty_schedule(duty, Some(key), chrono::Utc::now())
+                .hard_excludes_candidate()
         });
         context.quota_exhausted |= reserve_reached || duty_blocked;
         context.quota_hard_blocked |= reserve_reached || duty_blocked;

@@ -224,9 +224,13 @@ impl AiCandidateResolutionPort for GatewayLocalCandidateResolutionPort<'_> {
         mut candidate: Self::Candidate,
         transport: Self::Transport,
     ) -> Self::Eligible {
+        // 请求级降级标记不代表已有目录投影，补齐 transport 事实时保留它。
+        let soft_off_shift =
+            std::mem::take(&mut candidate.routing_facts.provider_pool_soft_off_shift);
         if candidate.routing_facts == StoredMinimalCandidateRoutingFacts::default() {
             candidate.routing_facts = routing_facts_from_hydrated_transport(&transport);
         }
+        candidate.routing_facts.provider_pool_soft_off_shift = soft_off_shift;
         let provider_api_format = transport.endpoint.api_format.trim().to_ascii_lowercase();
         let kind = if provider_transport_uses_pool(&transport) {
             LocalExecutionCandidateKind::PoolGroup

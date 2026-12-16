@@ -2011,6 +2011,7 @@ mod tests {
             observed_reset_generation: Some(0),
             authoritative_reset_generation: None,
             observed_credential_generation: None,
+            daily_usage_timezone: None,
             account_reset_fence_id: None,
             coverage: admin_provider_quota_pure::CodexQuotaWindowCoverage::AccountSnapshot,
         }
@@ -2027,6 +2028,7 @@ mod tests {
             observed_reset_generation: Some(0),
             authoritative_reset_generation: None,
             observed_credential_generation: None,
+            daily_usage_timezone: None,
             account_reset_fence_id: Some(fence_id),
             coverage: admin_provider_quota_pure::CodexQuotaWindowCoverage::AccountSnapshot,
         }
@@ -2817,6 +2819,7 @@ mod tests {
                 observed_reset_generation: Some(0),
                 authoritative_reset_generation: None,
                 observed_credential_generation: None,
+                daily_usage_timezone: None,
                 account_reset_fence_id: Some("fence-older"),
                 coverage: admin_provider_quota_pure::CodexQuotaWindowCoverage::AccountSnapshot,
             },
@@ -2875,6 +2878,7 @@ mod tests {
                     observed_reset_generation: Some(0),
                     authoritative_reset_generation: None,
                     observed_credential_generation: None,
+                    daily_usage_timezone: None,
                     account_reset_fence_id: Some(fence_id),
                     coverage: admin_provider_quota_pure::CodexQuotaWindowCoverage::AccountSnapshot,
                 },

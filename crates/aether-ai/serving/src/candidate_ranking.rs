@@ -229,6 +229,7 @@ mod tests {
                 provider_priority: candidate.priority,
                 key_internal_priority: 0,
                 key_global_priority_for_format: None,
+                demote_off_shift: false,
                 capability_priority: (0, 0),
                 cached_affinity_match,
                 affinity_hash: None,

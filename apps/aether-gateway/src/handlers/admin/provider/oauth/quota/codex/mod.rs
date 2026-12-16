@@ -936,6 +936,8 @@ async fn refresh_codex_provider_quota_locally_with_reset_fence(
     let mut refresh_fixed_count = 0usize;
     let mut refresh_failed_retained_count = 0usize;
     let mut auto_removed_hard_banned_count = 0usize;
+    let daily_usage_timezone =
+        aether_provider_pool::pool_daily_usage_timezone(provider.config.as_ref());
 
     for key in keys {
         let had_oauth_refresh_issue =
@@ -1248,6 +1250,7 @@ async fn refresh_codex_provider_quota_locally_with_reset_fence(
                     observed_reset_generation,
                     authoritative_reset_generation,
                     observed_credential_generation: observed_credential_generation.as_deref(),
+                    daily_usage_timezone,
                     account_reset_fence_id,
                     coverage: quota_window_coverage,
                 },
@@ -1266,6 +1269,7 @@ async fn refresh_codex_provider_quota_locally_with_reset_fence(
                     observed_reset_generation,
                     authoritative_reset_generation,
                     observed_credential_generation: observed_credential_generation.as_deref(),
+                    daily_usage_timezone,
                     account_reset_fence_id,
                     coverage: quota_window_coverage,
                 },

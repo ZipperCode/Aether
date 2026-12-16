@@ -819,6 +819,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn soft_off_shift_pools_remain_ranked_after_normal_providers() {
+        let mut providers = Vec::new();
+        let mut candidates = Vec::new();
+        for (id, priority, start) in [
+            ("off-b", 1, Some(600)),
+            ("single", 20, None),
+            ("off-a", 0, Some(600)),
+            ("on", 10, Some(0)),
+        ] {
+            let config = start.map(|start| {
+                json!({"pool_advanced": {"duty_schedule": {
+                    "enabled": true,
+                    "off_shift_behavior": "soft_penalty",
+                    "shifts": [{"start_minute": start, "end_minute": 660}]
+                }}})
+            });
+            providers.push(sample_provider_with_config(id, false, priority, config));
+            let mut candidate =
+                sample_priority_candidate(id, id, id, "openai:chat", None, priority);
+            candidate.routing_facts.provider_pool_enabled = start.is_some();
+            candidates.push(candidate);
+        }
+        let catalog = InMemoryProviderCatalogReadRepository::seed(providers, vec![], vec![]);
+        let app = AppState::new()
+            .expect("state should build")
+            .with_data_state_for_tests(GatewayDataState::with_provider_catalog_reader_for_tests(
+                std::sync::Arc::new(catalog),
+            ));
+        let state = PlannerAppState::new(&app);
+        let (selected, skipped) = state
+            .list_selectable_enumerated_candidates_with_skip_reasons(
+                "openai:chat",
+                "gpt-4.1",
+                candidates,
+                None,
+                None,
+                None,
+                crate::scheduler::candidate::CandidateSchedulingContext {
+                    now_unix_secs: 60,
+                    load_balance_seed: 1,
+                },
+                Default::default(),
+                None,
+            )
+            .await
+            .expect("selection should succeed");
+        assert!(skipped.is_empty());
+        let (ranked, skipped) =
+            super::super::candidate_resolution::resolve_and_rank_logical_local_candidate_snapshots(
+                state,
+                selected,
+                "openai:chat",
+                Some("gpt-4.1"),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+        assert!(skipped.is_empty());
+        assert_eq!(
+            ranked
+                .iter()
+                .map(|entry| entry.candidate.provider_id.as_str())
+                .collect::<Vec<_>>(),
+            ["on", "single", "off-a", "off-b"]
+        );
+    }
+
+    #[tokio::test]
     async fn local_execution_ranking_keeps_provider_priority_before_tunnel_affinity() {
         let provider_catalog = InMemoryProviderCatalogReadRepository::seed(
             vec![

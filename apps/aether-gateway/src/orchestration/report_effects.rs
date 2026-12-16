@@ -1325,6 +1325,9 @@ async fn sync_codex_quota_metadata_with_observation(
             &parsed,
             admin_provider_quota_pure::CodexQuotaMergeContext {
                 observed_at_unix_secs,
+                daily_usage_timezone: aether_provider_pool::pool_daily_usage_timezone(
+                    provider.config.as_ref(),
+                ),
                 request_started_at_unix_ms,
                 request_order_id,
                 observed_reset_generation,
@@ -1412,13 +1415,16 @@ mod tests {
     }
 
     fn codex_test_state(key_id: &str) -> AppState {
-        let provider = StoredProviderCatalogProvider::new(
+        let mut provider = StoredProviderCatalogProvider::new(
             "codex-provider".to_string(),
             "Codex".to_string(),
             None,
             "codex".to_string(),
         )
         .expect("provider should build");
+        provider.config = Some(json!({"pool_advanced":{"duty_schedule":{
+            "enabled":true, "timezone":"Asia/Shanghai", "daily_usage_limit_percent":20
+        }}}));
         let key = StoredProviderCatalogKey::new(
             key_id.to_string(),
             provider.id.clone(),
@@ -1449,6 +1455,41 @@ mod tests {
             .and_then(|key| key.upstream_metadata)
             .and_then(|metadata| metadata.get("codex").cloned())
             .expect("codex metadata should exist")
+    }
+
+    #[tokio::test]
+    async fn codex_daily_cap_tracks_weekly_deltas_across_resets_and_local_midnight() {
+        let key_id = "daily-cap";
+        let state = codex_test_state(key_id);
+        let midnight = chrono::DateTime::parse_from_rfc3339("2026-06-02T00:00:00+08:00")
+            .unwrap()
+            .timestamp() as u64;
+        let next_week = midnight + 7 * 86400 - 2;
+        for (at, reset_at, weekly, expected) in [
+            (midnight - 5, midnight - 2, 60, None),
+            (midnight - 4, midnight - 2, 75, Some(15.0)),
+            (midnight - 3, midnight - 2, 75, Some(15.0)),
+            (midnight - 1, next_week, 5, Some(20.0)),
+            (midnight, next_week, 7, Some(2.0)),
+        ] {
+            let context =
+                json!({"key_id":key_id, "provider_response_headers_observed_at_unix_ms":at*1000});
+            let mut headers = codex_headers(98.0, midnight + 3600);
+            headers.insert("x-codex-plan-type".into(), "plus".into());
+            headers.insert("x-codex-secondary-used-percent".into(), weekly.to_string());
+            headers.insert("x-codex-secondary-reset-at".into(), reset_at.to_string());
+            headers.insert("x-codex-secondary-window-minutes".into(), "10080".into());
+            sync_codex_quota_from_response_headers(&state, Some(&context), &headers)
+                .await
+                .unwrap();
+            let codex = stored_codex_metadata(&state, key_id).await;
+            assert_eq!(
+                codex
+                    .pointer("/daily_weekly_progress/used_percent")
+                    .and_then(Value::as_f64),
+                expected
+            );
+        }
     }
 
     #[tokio::test]

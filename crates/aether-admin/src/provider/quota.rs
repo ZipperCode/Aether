@@ -1110,6 +1110,7 @@ pub enum CodexQuotaWindowCoverage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodexQuotaMergeContext<'a> {
     pub observed_at_unix_secs: u64,
+    pub daily_usage_timezone: Option<chrono_tz::Tz>,
     pub request_started_at_unix_ms: Option<u64>,
     pub request_order_id: Option<&'a str>,
     /// Reset generation captured before the upstream request was sent.
@@ -2215,6 +2216,51 @@ fn codex_quota_apply_family(
             );
         }
     }
+
+    // 只累计合并后的账号周窗口增量。5h、Spark 和首次观测的历史用量都不计入日耗。
+    let (CodexQuotaWindowFamily::Account, Some(tz)) = (family, context.daily_usage_timezone) else {
+        return;
+    };
+    let weekly = |window: &&CodexQuotaWindowObservation| window.window_minutes == Some(7 * 24 * 60);
+    let (Some(previous), Some(latest)) = (current.iter().find(weekly), next.iter().find(weekly))
+    else {
+        return;
+    };
+    let (Some(before), Some(after)) = (previous.used_percent(), latest.used_percent()) else {
+        return;
+    };
+    let reset = reset_baseline
+        || previous
+            .deadline
+            .zip(latest.deadline)
+            .is_some_and(|(old, new)| {
+                new > old.saturating_add(CODEX_QUOTA_RESET_DEADLINE_TOLERANCE_SECONDS)
+            });
+    let delta = if reset { after } else { after - before };
+    if delta <= 0.0 {
+        return;
+    }
+    let observed_at = context
+        .observed_at_unix_secs
+        .max(current_observed_at.unwrap_or_default());
+    let Some(at) = chrono::DateTime::from_timestamp(observed_at as i64, 0) else {
+        return;
+    };
+    let date = at.with_timezone(&tz).date_naive().to_string();
+    let used = current_object
+        .get("daily_weekly_progress")
+        .filter(|progress| {
+            progress.get("date").and_then(serde_json::Value::as_str) == Some(date.as_str())
+        })
+        .and_then(|progress| progress.get("used_percent"))
+        .and_then(coerce_json_f64)
+        .unwrap_or_default();
+    merged.insert(
+        "daily_weekly_progress".to_string(),
+        json!({
+            "date": date, "used_percent": used + delta,
+        }),
+    );
 }
 
 fn codex_quota_semantic_metadata(
@@ -4831,6 +4877,7 @@ mod tests {
                 observed_reset_generation: Some(0),
                 authoritative_reset_generation: None,
                 observed_credential_generation: None,
+                daily_usage_timezone: None,
                 account_reset_fence_id: None,
                 coverage,
             },
@@ -4856,6 +4903,7 @@ mod tests {
                 observed_reset_generation: Some(0),
                 authoritative_reset_generation: None,
                 observed_credential_generation: None,
+                daily_usage_timezone: None,
                 account_reset_fence_id: None,
                 coverage,
             },
@@ -4879,6 +4927,7 @@ mod tests {
                 observed_reset_generation: Some(0),
                 authoritative_reset_generation: None,
                 observed_credential_generation: None,
+                daily_usage_timezone: None,
                 account_reset_fence_id: Some("reset-fence"),
                 coverage: CodexQuotaWindowCoverage::AccountSnapshot,
             },
@@ -5886,6 +5935,7 @@ mod tests {
                 observed_reset_generation: Some(1),
                 authoritative_reset_generation: None,
                 observed_credential_generation: None,
+                daily_usage_timezone: None,
                 account_reset_fence_id: None,
                 coverage: CodexQuotaWindowCoverage::FullSnapshot,
             },
@@ -5927,6 +5977,7 @@ mod tests {
                 observed_reset_generation: Some(0),
                 authoritative_reset_generation: None,
                 observed_credential_generation: Some("credential-old"),
+                daily_usage_timezone: None,
                 account_reset_fence_id: None,
                 coverage: CodexQuotaWindowCoverage::FullSnapshot,
             },
@@ -5966,6 +6017,7 @@ mod tests {
                     observed_reset_generation: Some(generation),
                     authoritative_reset_generation: Some(generation),
                     observed_credential_generation: None,
+                    daily_usage_timezone: None,
                     account_reset_fence_id: Some("reset:b"),
                     coverage: CodexQuotaWindowCoverage::AccountSnapshot,
                 },
@@ -6014,6 +6066,7 @@ mod tests {
                     observed_reset_generation: Some(2),
                     authoritative_reset_generation: None,
                     observed_credential_generation: None,
+                    daily_usage_timezone: None,
                     account_reset_fence_id: None,
                     coverage,
                 },

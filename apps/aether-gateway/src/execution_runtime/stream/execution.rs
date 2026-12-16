@@ -11840,6 +11840,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn codex_sse_metadata_supplies_response_model_without_body_capture() {
+        let context = json!({"provider_api_format": "openai:responses", "mapped_model": "alias"});
+        for (response, expected) in [
+            (json!({"id": "resp_1"}), "header-model"),
+            (
+                json!({"id": "resp_1", "model": "actual-model"}),
+                "actual-model",
+            ),
+        ] {
+            let mut observer = Some(super::StreamingStandardTerminalObserver::default());
+            let mut buffer = super::StreamUsageObservationBuffer::new(2048);
+            let events = format!(
+                "data: {{\"type\":\"codex.response.metadata\",\"headers\":{{\"OpenAI-Model\":\"header-model\"}}}}\n\n\
+                 data: {{\"type\":\"response.created\",\"response\":{response}}}\n\n\
+                 data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_1\",\"status\":\"completed\"}}}}\n\n"
+            );
+            super::observe_stream_usage_bytes(
+                observer.as_mut().unwrap(),
+                &context,
+                &mut buffer,
+                events.as_bytes(),
+            );
+            let summary = super::finalize_stream_usage_observer(
+                &mut observer,
+                Some(&context),
+                &mut buffer,
+                false,
+            )
+            .unwrap();
+            assert_eq!(summary.provider_response_model.as_deref(), Some(expected));
+            assert!(!summary.provider_response_model_conflict);
+        }
+    }
+
+    #[test]
     fn stream_capture_fallback_after_skipped_event_updates_tokens_zero_cache_and_tier() {
         let context = json!({"provider_api_format": "openai:chat"});
         let mut observer = Some(super::StreamingStandardTerminalObserver::default());

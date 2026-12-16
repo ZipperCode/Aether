@@ -19,7 +19,7 @@ pub use capability::{
     ProviderQuotaServingPolicy,
 };
 pub use duty::{
-    evaluate_pool_duty_schedule, extract_key_daily_used_percent, parse_pool_duty_schedule_config,
+    evaluate_pool_duty_schedule, parse_pool_duty_schedule_config, pool_daily_usage_timezone,
     validate_pool_duty_schedule_config, PoolDutyScheduleConfig, PoolDutyShift, PoolDutyStatus,
     PoolOffShiftBehavior, MAX_POOL_DUTY_SHIFTS, POOL_DUTY_SCHEDULE_CONFIG_KEY,
 };

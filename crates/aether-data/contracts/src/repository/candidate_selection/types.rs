@@ -43,6 +43,9 @@ pub struct StoredMinimalCandidateRoutingFacts {
     pub provider_keep_priority_on_conversion: bool,
     /// Provider 是否声明 Pool 配置；用于选择 Pool 组排序槽与后续按 Key 展开。
     pub provider_pool_enabled: bool,
+    /// 仅当前调度批次的轮班降级标记；不写入目录或序列化快照。
+    #[serde(skip)]
+    pub provider_pool_soft_off_shift: bool,
     /// 按当前 Endpoint 格式解析后的 Key 认证类型，已应用格式级覆盖。
     pub key_auth_type_for_endpoint_format: String,
     /// 当前 Endpoint 格式是否允许认证通道不一致；缺失配置沿用旧合同默认允许。
@@ -61,6 +64,7 @@ impl Default for StoredMinimalCandidateRoutingFacts {
         Self {
             provider_keep_priority_on_conversion: false,
             provider_pool_enabled: false,
+            provider_pool_soft_off_shift: false,
             key_auth_type_for_endpoint_format: String::new(),
             key_allows_auth_channel_mismatch_for_endpoint_format: true,
             key_proxy: None,
@@ -116,6 +120,7 @@ impl StoredMinimalCandidateRoutingFacts {
         Self {
             provider_keep_priority_on_conversion,
             provider_pool_enabled,
+            provider_pool_soft_off_shift: false,
             key_auth_type_for_endpoint_format,
             key_allows_auth_channel_mismatch_for_endpoint_format,
             key_proxy,

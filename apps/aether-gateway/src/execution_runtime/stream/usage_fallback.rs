@@ -2,6 +2,7 @@ use crate::ai_serving::{response_model_is_terminal, FormatId, SseRecordReader};
 use aether_contracts::StandardizedUsage;
 use aether_data_contracts::repository::usage::{
     extract_provider_actual_service_tier_from_response, extract_provider_model_from_response_body,
+    extract_provider_model_from_response_headers,
 };
 use aether_usage_runtime::{map_usage, map_usage_from_response};
 use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -20,6 +21,7 @@ pub(super) struct StreamUsageFallback {
     latest_usage: Option<StandardizedUsage>,
     latest_service_tier: Option<String>,
     latest_response_model: Option<String>,
+    metadata_response_model: Option<String>,
     claude_usage: Value,
     claude_usage_observed: bool,
     #[cfg(test)]
@@ -36,6 +38,7 @@ impl StreamUsageFallback {
             latest_usage: None,
             latest_service_tier: None,
             latest_response_model: None,
+            metadata_response_model: None,
             claude_usage: Value::Object(serde_json::Map::new()),
             claude_usage_observed: false,
             #[cfg(test)]
@@ -134,7 +137,9 @@ impl StreamUsageFallback {
     }
 
     pub(super) fn take_response_model(&mut self) -> Option<String> {
-        self.latest_response_model.take()
+        self.latest_response_model
+            .take()
+            .or(self.metadata_response_model.take())
     }
 
     fn append_record(&mut self, bytes: &[u8]) {
@@ -164,6 +169,7 @@ impl StreamUsageFallback {
             && !record.contains(&b'\\')
             && !record.windows(5).any(|part| {
                 matches!(part, b"usage" | b"_tier" | b"speed")
+                    || (part == b"codex" && provider.starts_with("openai:responses"))
                     || image_response && matches!(part, b"\"data" | b"resul")
             })
         {
@@ -211,6 +217,17 @@ impl StreamUsageFallback {
             return;
         };
         let provider_format = provider_format(context);
+        // Keep Codex headers separate so even a later nonterminal response.model wins.
+        if self.latest_response_model.is_none()
+            && envelope.event_type.as_deref().or(declared_event) == Some("codex.response.metadata")
+        {
+            if let Some(model) = extract_provider_model_from_response_headers(
+                envelope.headers.as_ref(),
+                Some(provider_format),
+            ) {
+                self.metadata_response_model = Some(model);
+            }
+        }
         let image_count = is_openai_image_api(provider_format)
             .then(|| envelope.image_count())
             .flatten();
@@ -378,6 +395,7 @@ fn usage_integer_or_null(value: &Value) -> Value {
 struct UsageEnvelope {
     #[serde(rename = "type")]
     event_type: Option<String>,
+    headers: Option<Value>,
     #[serde(rename = "event_type")]
     interaction_event_type: Option<Value>,
     #[serde(deserialize_with = "deserialize_present_usage")]

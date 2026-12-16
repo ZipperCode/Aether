@@ -927,7 +927,12 @@ fn provider_pool_quota_window_reaches_reserve(
     if reserve_ratio <= 0.0 {
         return false;
     }
-    let used_ratio = provider_pool_json_f64(window.get("used_ratio"))
+    provider_pool_quota_window_used_ratio(window)
+        .is_some_and(|used_ratio| used_ratio + reserve_ratio >= 1.0 - 1e-9)
+}
+
+pub(crate) fn provider_pool_quota_window_used_ratio(window: &Map<String, Value>) -> Option<f64> {
+    provider_pool_json_f64(window.get("used_ratio"))
         .or_else(|| provider_pool_json_f64(window.get("usage_ratio")))
         .or_else(|| provider_pool_json_f64(window.get("used_percent")).map(|value| value / 100.0))
         .or_else(|| {
@@ -951,8 +956,7 @@ fn provider_pool_quota_window_reaches_reserve(
                     .or_else(|| window.get("total")),
             )?;
             (limit > 0.0).then_some(1.0 - remaining / limit)
-        });
-    used_ratio.is_some_and(|used_ratio| used_ratio + reserve_ratio >= 1.0 - 1e-9)
+        })
 }
 
 fn provider_pool_window_is_generic(window: &Map<String, Value>) -> bool {

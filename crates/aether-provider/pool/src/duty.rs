@@ -3,7 +3,8 @@
 //! Operates on `provider.config.pool_advanced.duty_schedule`. Disabled by default so existing
 //! providers retain full 24x7 scheduling behavior until explicitly opted in.
 
-use chrono::{DateTime, Timelike, Utc};
+use aether_data_contracts::repository::provider_catalog::StoredProviderCatalogKey;
+use chrono::{DateTime, NaiveDate, Timelike, Utc};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -139,77 +140,57 @@ pub fn validate_pool_duty_schedule_config(raw: &Value) -> Result<PoolDutySchedul
     Ok(parsed)
 }
 
-/// Extract observed primary/daily quota utilization percentage (`0.0..=100.0`) from a stored key's
-/// `status_snapshot` when available.
-pub fn extract_key_daily_used_percent(status_snapshot: Option<&Value>) -> Option<f64> {
-    let snapshot = status_snapshot?.as_object()?;
-    let quota = snapshot.get("quota").and_then(Value::as_object)?;
-
-    if let Some(used) = quota
-        .get("primary_window")
-        .and_then(Value::as_object)
-        .and_then(window_used_percent)
-    {
-        return Some(used);
+pub fn pool_daily_usage_timezone(provider_config: Option<&Value>) -> Option<Tz> {
+    let duty = provider_config?.pointer("/pool_advanced/duty_schedule")?;
+    if !duty.get("enabled")?.as_bool()? || duty.get("daily_usage_limit_percent")?.as_u64()? == 0 {
+        return None;
     }
-
-    if let Some(windows) = quota.get("windows").and_then(Value::as_array) {
-        for window in windows {
-            let Some(obj) = window.as_object() else {
-                continue;
-            };
-            let is_primary_or_daily = obj
-                .get("kind")
-                .or_else(|| obj.get("window_key"))
-                .or_else(|| obj.get("name"))
-                .and_then(Value::as_str)
-                .is_some_and(|label| {
-                    let lower = label.to_ascii_lowercase();
-                    lower.contains("primary")
-                        || lower.contains("5h")
-                        || lower.contains("five_hour")
-                        || lower.contains("daily")
-                        || lower.contains("day")
-                });
-            if is_primary_or_daily {
-                if let Some(used) = window_used_percent(obj) {
-                    return Some(used);
-                }
-            }
-        }
-        if let Some(first_used) = windows
-            .first()
-            .and_then(Value::as_object)
-            .and_then(window_used_percent)
-        {
-            return Some(first_used);
-        }
-    }
-
-    window_used_percent(quota)
+    duty.get("timezone")
+        .and_then(Value::as_str)
+        .unwrap_or("UTC")
+        .trim()
+        .parse()
+        .ok()
 }
 
-fn window_used_percent(obj: &serde_json::Map<String, Value>) -> Option<f64> {
-    if let Some(used) = obj.get("used_percent").and_then(Value::as_f64) {
-        if used.is_finite() {
-            return Some(used.clamp(0.0, 100.0));
-        }
-    }
-    if let Some(remaining) = obj
-        .get("remaining_percent")
-        .or_else(|| obj.get("left_percent"))
-        .and_then(Value::as_f64)
+fn daily_used_percent(key: &StoredProviderCatalogKey, today: NaiveDate, now: u64) -> Option<f64> {
+    if let Some(progress) = key
+        .upstream_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.pointer("/codex/daily_weekly_progress"))
     {
-        if remaining.is_finite() {
-            return Some((100.0 - remaining).clamp(0.0, 100.0));
-        }
+        let date = progress.get("date")?.as_str()?.parse::<NaiveDate>().ok()?;
+        return progress
+            .get("used_percent")?
+            .as_f64()
+            .filter(|_| date == today);
     }
-    None
+
+    // Providers with a native daily window report fractions in the materialized snapshot.
+    // A rolling 5h window, a weekly total or a model-specific bucket is not a daily reading.
+    let quota = key.status_snapshot.as_ref()?.get("quota")?;
+    let window = quota
+        .get("windows")?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_object)
+        .find(|w| {
+            w.get("code").and_then(Value::as_str) == Some("daily")
+                && w.get("scope").and_then(Value::as_str) != Some("model")
+        })?;
+    if crate::quota::provider_pool_reset_deadline_elapsed(
+        window,
+        crate::quota::provider_pool_timestamp_unix_secs(quota.get("observed_at")),
+        now,
+    ) {
+        return None;
+    }
+    crate::quota::provider_pool_quota_window_used_ratio(window).map(|ratio| ratio * 100.0)
 }
 
 pub fn evaluate_pool_duty_schedule(
     config: &PoolDutyScheduleConfig,
-    observed_used_percent: Option<f64>,
+    key: Option<&StoredProviderCatalogKey>,
     now_utc: DateTime<Utc>,
 ) -> PoolDutyStatus {
     if !config.enabled {
@@ -218,6 +199,17 @@ pub fn evaluate_pool_duty_schedule(
 
     let tz: Tz = config.timezone.trim().parse().unwrap_or(chrono_tz::UTC);
     let local = now_utc.with_timezone(&tz);
+    if let (Some(limit), Some(key)) = (config.daily_usage_limit_percent, key) {
+        if let Some(used) = daily_used_percent(key, local.date_naive(), now_utc.timestamp() as u64)
+        {
+            if used + 1e-9 >= f64::from(limit) {
+                return PoolDutyStatus::DailyQuotaReached {
+                    used_percent: used,
+                    limit_percent: limit,
+                };
+            }
+        }
+    }
     let minute_of_day = (local.hour() * 60 + local.minute()) as u16;
 
     if !config.shifts.is_empty()
@@ -229,15 +221,6 @@ pub fn evaluate_pool_duty_schedule(
         return PoolDutyStatus::OffShift {
             hard_exclude: matches!(config.off_shift_behavior, PoolOffShiftBehavior::HardExclude),
         };
-    }
-
-    if let (Some(limit), Some(used)) = (config.daily_usage_limit_percent, observed_used_percent) {
-        if used >= f64::from(limit) {
-            return PoolDutyStatus::DailyQuotaReached {
-                used_percent: used,
-                limit_percent: limit,
-            };
-        }
     }
 
     PoolDutyStatus::OnDuty
@@ -267,20 +250,13 @@ mod tests {
         // 2026-06-01 02:00 UTC = 10:00 Asia/Shanghai (on shift)
         let on_shift = Utc.with_ymd_and_hms(2026, 6, 1, 2, 0, 0).unwrap();
         assert_eq!(
-            evaluate_pool_duty_schedule(&cfg, Some(50.0), on_shift),
+            evaluate_pool_duty_schedule(&cfg, None, on_shift),
             PoolDutyStatus::OnDuty
-        );
-        assert_eq!(
-            evaluate_pool_duty_schedule(&cfg, Some(80.0), on_shift),
-            PoolDutyStatus::DailyQuotaReached {
-                used_percent: 80.0,
-                limit_percent: 80
-            }
         );
 
         // 2026-06-01 16:00 UTC = 00:00 Asia/Shanghai (off shift)
         let off_shift = Utc.with_ymd_and_hms(2026, 6, 1, 16, 0, 0).unwrap();
-        let status = evaluate_pool_duty_schedule(&cfg, Some(10.0), off_shift);
+        let status = evaluate_pool_duty_schedule(&cfg, None, off_shift);
         assert_eq!(status, PoolDutyStatus::OffShift { hard_exclude: true });
         assert!(status.hard_excludes_candidate());
 
@@ -294,13 +270,13 @@ mod tests {
             ..cfg
         };
         assert_eq!(
-            evaluate_pool_duty_schedule(&overnight, Some(10.0), off_shift),
+            evaluate_pool_duty_schedule(&overnight, None, off_shift),
             PoolDutyStatus::OnDuty
         );
     }
 
     #[test]
-    fn validates_timezone_minutes_and_daily_cap_and_extracts_used_percent() {
+    fn validates_timezone_and_daily_cap() {
         assert!(validate_pool_duty_schedule_config(&json!({
             "enabled": true,
             "timezone": "Invalid/Zone"
@@ -312,12 +288,47 @@ mod tests {
             "daily_usage_limit_percent": 0
         }))
         .is_err());
+    }
 
-        let snapshot = json!({
-            "quota": {
-                "primary_window": { "used_percent": 72.5 }
-            }
-        });
-        assert_eq!(extract_key_daily_used_percent(Some(&snapshot)), Some(72.5));
+    #[test]
+    fn daily_cap_overrides_soft_fallback_and_resets_at_local_midnight() {
+        let cfg = validate_pool_duty_schedule_config(&json!({
+            "enabled": true, "timezone": "Asia/Shanghai", "daily_usage_limit_percent": 20,
+            "off_shift_behavior": "soft_penalty", "shifts": [{"start_minute": 540, "end_minute": 900}]
+        })).unwrap();
+        let mut key = StoredProviderCatalogKey::new(
+            "key".into(),
+            "provider".into(),
+            "test".into(),
+            "oauth".into(),
+            None,
+            true,
+        )
+        .unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 6, 1, 15, 59, 59).unwrap();
+        key.status_snapshot = Some(json!({"quota": {"windows": [
+            {"code":"5h", "used_ratio":0.95}, {"code":"weekly", "used_ratio":0.90}
+        ]}}));
+        let fallback = PoolDutyStatus::OffShift {
+            hard_exclude: false,
+        };
+        assert_eq!(evaluate_pool_duty_schedule(&cfg, Some(&key), now), fallback);
+        key.upstream_metadata = Some(json!({"codex":{"daily_weekly_progress":{
+            "date":"2026-06-01", "used_percent":20.0
+        }}}));
+        assert!(evaluate_pool_duty_schedule(&cfg, Some(&key), now).hard_excludes_candidate());
+        assert_eq!(
+            evaluate_pool_duty_schedule(&cfg, Some(&key), now + chrono::Duration::seconds(1)),
+            fallback
+        );
+        key.upstream_metadata = None;
+        key.status_snapshot = Some(json!({"quota": {"windows": [
+            {"code":"daily", "remaining_ratio":0.8, "reset_at":now.timestamp()+1}
+        ]}}));
+        assert!(evaluate_pool_duty_schedule(&cfg, Some(&key), now).hard_excludes_candidate());
+        assert_eq!(
+            evaluate_pool_duty_schedule(&cfg, Some(&key), now + chrono::Duration::seconds(1)),
+            fallback
+        );
     }
 }

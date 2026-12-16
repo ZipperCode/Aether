@@ -80,6 +80,25 @@ pub(super) async fn read_candidate_runtime_selection_snapshot(
         .unwrap_or_default();
     let provider_concurrent_limits = read_provider_concurrent_limits(state, candidates).await?;
     let provider_pool_state = read_provider_pool_state_map(state, candidates).await?;
+    // 轮班按 Provider 生效；代表 Key 的用量不参与降级，展开后再逐账号检查硬门禁。
+    let utc_now = chrono::DateTime::from_timestamp(now_unix_secs as i64, 0);
+    let soft_off_shift = provider_pool_state
+        .iter()
+        .filter_map(|(provider_id, state)| {
+            let duty = state.duty_schedule.as_ref()?;
+            matches!(
+                aether_provider_pool::evaluate_pool_duty_schedule(duty, None, utc_now?),
+                aether_provider_pool::PoolDutyStatus::OffShift {
+                    hard_exclude: false
+                }
+            )
+            .then_some(provider_id.as_str())
+        })
+        .collect::<BTreeSet<_>>();
+    for candidate in candidates.iter_mut() {
+        candidate.routing_facts.provider_pool_soft_off_shift =
+            soft_off_shift.contains(candidate.provider_id.as_str());
+    }
     let pool_provider_ids = provider_pool_state
         .iter()
         .filter_map(|(provider_id, state)| state.pool_enabled.then_some(provider_id.clone()))
@@ -739,17 +758,14 @@ fn candidate_account_quota_exhausted(
                 candidate.provider_type.as_str(),
                 candidate.selected_provider_model_name.as_str(),
             );
+            let default_pool = ProviderPoolState::default();
             let pool_state = provider_pool_state
                 .get(candidate.provider_id.as_str())
-                .cloned()
-                .unwrap_or_default();
+                .unwrap_or(&default_pool);
             let duty_blocked = pool_state.duty_schedule.as_ref().is_some_and(|duty| {
-                let used_percent = aether_provider_pool::extract_key_daily_used_percent(
-                    key.status_snapshot.as_ref(),
-                );
                 aether_provider_pool::evaluate_pool_duty_schedule(
                     duty,
-                    used_percent,
+                    Some(key),
                     chrono::Utc::now(),
                 )
                 .hard_excludes_candidate()
