@@ -830,6 +830,21 @@ pub(crate) async fn maybe_build_responses_websocket_decision(
             Ok(false) => {}
             Err(error) => log_codex_quota_breaker_check_failure(&error),
         }
+        match crate::orchestration::codex_risk_breaker_blocks_candidate(
+            state,
+            payload.provider_type.as_deref(),
+            payload.key_id.as_deref(),
+            &payload.provider_request_headers,
+        )
+        .await
+        {
+            Ok(true) => {
+                planning_lease.release().await;
+                continue;
+            }
+            Ok(false) => {}
+            Err(error) => crate::orchestration::log_codex_risk_breaker_error("check", &error),
+        }
         match crate::orchestration::codex_cyber_policy_blocks_candidate(
             state,
             payload.provider_type.as_deref(),

@@ -549,6 +549,34 @@ async fn sync_grok_quota_from_report_context(
     Ok(false)
 }
 
+async fn clear_codex_risk_breaker_from_report_context(
+    state: &AppState,
+    report_context: Option<&Value>,
+) {
+    let provider_type = report_context
+        .and_then(|ctx| ctx.pointer("/local_failover_policy/provider_type"))
+        .and_then(Value::as_str);
+    let key_id = report_context_key_id(report_context);
+    let request_headers = report_context
+        .and_then(|ctx| ctx.get("provider_request_headers"))
+        .and_then(Value::as_object)
+        .map(|obj| {
+            obj.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect::<BTreeMap<String, String>>()
+        });
+    if let Err(err) = super::clear_codex_risk_breaker_on_success(
+        state,
+        provider_type,
+        key_id.as_deref(),
+        request_headers.as_ref(),
+    )
+    .await
+    {
+        super::log_codex_risk_breaker_error("clear_on_success", &err);
+    }
+}
+
 async fn apply_local_sync_report_effect(state: &AppState, payload: &GatewaySyncReportRequest) {
     apply_local_gemini_file_mapping_report_effect(state, payload).await;
     if claude_code_quota_headers_reportable(payload.status_code) {
@@ -570,6 +598,7 @@ async fn apply_local_sync_report_effect(state: &AppState, payload: &GatewaySyncR
         }
     }
     if (200..300).contains(&payload.status_code) {
+        clear_codex_risk_breaker_from_report_context(state, payload.report_context.as_ref()).await;
         if let Err(err) = super::clear_codex_cyber_policy_session_exclusions(
             state,
             payload.report_context.as_ref(),
@@ -668,6 +697,7 @@ async fn apply_local_stream_report_effect(state: &AppState, payload: &GatewayStr
         }
     };
     if (200..300).contains(&payload.status_code) {
+        clear_codex_risk_breaker_from_report_context(state, payload.report_context.as_ref()).await;
         if let Err(err) = super::clear_codex_cyber_policy_session_exclusions(
             state,
             payload.report_context.as_ref(),

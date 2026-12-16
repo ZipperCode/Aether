@@ -535,18 +535,24 @@ async fn record_stream_sync_failure(
             }),
         )
         .await;
-        apply_local_execution_effect(
-            state,
-            LocalExecutionEffectContext {
-                plan,
-                report_context,
-            },
-            LocalExecutionEffect::OauthInvalidation(LocalOAuthInvalidationEffect {
-                status_code: payload.status_code,
-                response_text: error_body.as_deref(),
-            }),
-        )
-        .await;
+        if !crate::orchestration::is_codex_cloudflare_challenge(
+            payload.status_code,
+            Some(&payload.headers),
+            error_body.as_deref(),
+        ) {
+            apply_local_execution_effect(
+                state,
+                LocalExecutionEffectContext {
+                    plan,
+                    report_context,
+                },
+                LocalExecutionEffect::OauthInvalidation(LocalOAuthInvalidationEffect {
+                    status_code: payload.status_code,
+                    response_text: error_body.as_deref(),
+                }),
+            )
+            .await;
+        }
         apply_local_execution_effect(
             state,
             LocalExecutionEffectContext {

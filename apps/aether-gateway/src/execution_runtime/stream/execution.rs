@@ -1325,7 +1325,10 @@ async fn execute_in_process_stream(
         .upstream_target_admission
         .acquire(plan, trace_id)
         .await?;
-    match DirectSyncExecutionRuntime::new().execute_stream(plan).await {
+    match DirectSyncExecutionRuntime::with_state(state.clone())
+        .execute_stream(plan)
+        .await
+    {
         Ok(mut execution) => {
             execution.upstream_target_permit = upstream_target_permit;
             record_manual_proxy_request_success(state, plan).await;
@@ -7372,18 +7375,24 @@ async fn execute_stream_from_frame_stream_with_retry_scope(
                 }),
             )
             .await;
-            apply_local_execution_effect(
-                state,
-                LocalExecutionEffectContext {
-                    plan: &plan,
-                    report_context: report_context.as_ref(),
-                },
-                LocalExecutionEffect::OauthInvalidation(LocalOAuthInvalidationEffect {
-                    status_code,
-                    response_text: error_response_text.as_deref(),
-                }),
-            )
-            .await;
+            if !crate::orchestration::is_codex_cloudflare_challenge(
+                status_code,
+                Some(&headers),
+                error_response_text.as_deref(),
+            ) {
+                apply_local_execution_effect(
+                    state,
+                    LocalExecutionEffectContext {
+                        plan: &plan,
+                        report_context: report_context.as_ref(),
+                    },
+                    LocalExecutionEffect::OauthInvalidation(LocalOAuthInvalidationEffect {
+                        status_code,
+                        response_text: error_response_text.as_deref(),
+                    }),
+                )
+                .await;
+            }
             apply_local_execution_effect(
                 state,
                 LocalExecutionEffectContext {

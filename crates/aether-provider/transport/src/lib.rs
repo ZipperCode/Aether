@@ -7,6 +7,7 @@ mod cache;
 mod capabilities;
 pub mod claude_code;
 pub mod client_identity;
+mod codex_cookie;
 mod codex_fingerprint;
 mod codex_location;
 pub mod conversion;
@@ -66,6 +67,13 @@ pub use capabilities::{
     codex_oauth_model_catalog_ready, codex_oauth_transport_capability_skip_reason,
     normalize_provider_plan_tier, provider_plan_tier_from_fields, provider_plan_tier_from_metadata,
     CODEX_MODEL_DISCOVERY_NAMESPACE,
+};
+pub use codex_cookie::{
+    build_codex_cookie_header, codex_cookie_entries_ttl_secs, codex_cookie_url_origin,
+    evict_codex_cookie_by_name, is_allowed_codex_cookie_url, merge_codex_cookie_entries,
+    parse_codex_set_cookie_headers, CodexCookieEntry, CodexCookieParseResult, CodexCookieRemoval,
+    CODEX_ALLOWED_ACCOUNT_COOKIES, CODEX_ALLOWED_COOKIE_DOMAINS, CODEX_ALLOWED_LB_AFFINITY_COOKIES,
+    CODEX_CF_CLEARANCE_COOKIE_NAME, CODEX_COOKIE_JAR_MAX_TTL_SECS, CODEX_LB_AFFINITY_MAX_TTL_SECS,
 };
 pub use codex_fingerprint::{
     apply_codex_fingerprint_convergence, apply_codex_fingerprint_convergence_with_context,

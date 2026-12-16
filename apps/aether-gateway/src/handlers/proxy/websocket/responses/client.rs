@@ -37,7 +37,7 @@ use super::turn::{
 };
 use super::turn_state::LogicalTurn;
 use super::upstream::{
-    bind_responses_upstream, decision_bound_upstream_change_fields, decision_reuses_bound_upstream,
+    decision_bound_upstream_change_fields, decision_reuses_bound_upstream,
     send_responses_websocket_upstream_message, ResponsesWebSocketUpstreamBindError,
     ResponsesWebSocketUpstreamSendError,
 };
@@ -1140,7 +1140,8 @@ async fn forward_replanned_response_create(
         return RelayDisposition::Continue;
     }
 
-    let mut replacement = match bind_responses_upstream(
+    let mut replacement = match super::upstream::bind_responses_upstream_with_state(
+        Some(state),
         &decision,
         normalization,
         &client_event,

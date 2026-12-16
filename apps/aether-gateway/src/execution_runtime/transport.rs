@@ -1195,8 +1195,18 @@ struct RelayRequestMeta {
     transport_profile: Option<ResolvedTransportProfile>,
 }
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct DirectSyncExecutionRuntime;
+#[derive(Clone, Default)]
+pub(crate) struct DirectSyncExecutionRuntime {
+    state: Option<crate::AppState>,
+}
+
+impl std::fmt::Debug for DirectSyncExecutionRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectSyncExecutionRuntime")
+            .field("has_state", &self.state.is_some())
+            .finish()
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ExecutionTransportControls {
@@ -1534,7 +1544,11 @@ pub(crate) struct DirectSyncResponseStarted {
 
 impl DirectSyncExecutionRuntime {
     pub(crate) const fn new() -> Self {
-        Self
+        Self { state: None }
+    }
+
+    pub(crate) fn with_state(state: crate::AppState) -> Self {
+        Self { state: Some(state) }
     }
 
     pub(crate) async fn execute_sync(
@@ -1558,8 +1572,9 @@ impl DirectSyncExecutionRuntime {
         let started_at = Instant::now();
         let request_started_at_unix_ms = crate::clock::current_unix_ms();
         let request_order_id = uuid::Uuid::now_v7().to_string();
+        let state = self.state.clone();
         with_non_stream_total_timeout(plan, async move {
-            let response = send_request_inner(plan, body_bytes, false).await?;
+            let response = send_request_inner(state.as_ref(), plan, body_bytes, false).await?;
             let ttfb_ms = started_at.elapsed().as_millis() as u64;
             let response_headers_observed_at_unix_ms = crate::clock::current_unix_ms();
             let status_code = response.status_code();
@@ -1625,7 +1640,7 @@ impl DirectSyncExecutionRuntime {
         let started_at = Instant::now();
         let request_started_at_unix_ms = crate::clock::current_unix_ms();
         let request_order_id = uuid::Uuid::now_v7().to_string();
-        let response = send_request(plan, body_bytes).await?;
+        let response = send_request_with_state(self.state.as_ref(), plan, body_bytes).await?;
         observe_gateway_stage_ms(
             "direct_send_headers",
             started_at.elapsed().as_millis() as u64,
@@ -2148,10 +2163,19 @@ pub(crate) async fn send_request(
     plan: &ExecutionPlan,
     body_bytes: Vec<u8>,
 ) -> Result<DirectHttpResponse, ExecutionRuntimeTransportError> {
-    send_request_inner(plan, body_bytes, true).await
+    send_request_inner(None, plan, body_bytes, true).await
+}
+
+pub(crate) async fn send_request_with_state(
+    state: Option<&crate::AppState>,
+    plan: &ExecutionPlan,
+    body_bytes: Vec<u8>,
+) -> Result<DirectHttpResponse, ExecutionRuntimeTransportError> {
+    send_request_inner(state, plan, body_bytes, true).await
 }
 
 async fn send_request_inner(
+    state: Option<&crate::AppState>,
     plan: &ExecutionPlan,
     body_bytes: Vec<u8>,
     apply_request_total_timeout: bool,
@@ -2169,6 +2193,26 @@ async fn send_request_inner(
         plan.content_encoding.as_deref(),
         plan.body.body_bytes_b64.is_some(),
     )?;
+    if let Some(state) = state {
+        let existing_cookie = headers
+            .get(reqwest::header::COOKIE)
+            .and_then(|value| value.to_str().ok())
+            .map(ToOwned::to_owned);
+        if let Some(cookie_header) = crate::orchestration::resolve_codex_outbound_cookie_header(
+            state,
+            None,
+            &plan.key_id,
+            &plan.url,
+            &plan.headers,
+            existing_cookie.as_deref(),
+        )
+        .await
+        {
+            if let Ok(header_value) = reqwest::header::HeaderValue::from_str(&cookie_header) {
+                headers.insert(reqwest::header::COOKIE, header_value);
+            }
+        }
+    }
     let total_timeout = if apply_request_total_timeout {
         resolve_non_stream_total_timeout(plan)
     } else {
@@ -2180,9 +2224,9 @@ async fn send_request_inner(
         prepare_started_at.elapsed().as_millis() as u64,
     );
 
-    if transport_profile_uses_browser_wreq(plan.transport_profile.as_ref()) {
+    let response = if transport_profile_uses_browser_wreq(plan.transport_profile.as_ref()) {
         append_codex_header_lines(&mut headers, &plan.additional_headers)?;
-        return send_via_browser_wreq_transport(
+        send_via_browser_wreq_transport(
             plan,
             method,
             headers,
@@ -2192,11 +2236,9 @@ async fn send_request_inner(
             transport_controls,
             apply_request_total_timeout,
         )
-        .await;
-    }
-
-    if let Some(node_id) = resolve_tunnel_node_id(plan.proxy.as_ref()) {
-        return send_via_tunnel_relay(
+        .await?
+    } else if let Some(node_id) = resolve_tunnel_node_id(plan.proxy.as_ref()) {
+        send_via_tunnel_relay(
             plan,
             method,
             headers,
@@ -2207,50 +2249,67 @@ async fn send_request_inner(
             transport_controls,
         )
         .await
-        .map(DirectHttpResponse::Reqwest);
+        .map(DirectHttpResponse::Reqwest)?
+    } else {
+        append_codex_header_lines(&mut headers, &plan.additional_headers)?;
+        let direct_transport_controls =
+            direct_reqwest_effective_transport_controls(plan, transport_controls);
+        if direct_h2c_fast_path_applies(plan, direct_transport_controls) {
+            send_via_direct_h2c_fast_path(
+                plan,
+                method,
+                headers,
+                body_bytes,
+                stream_first_byte_timeout,
+            )
+            .await
+            .map(DirectHttpResponse::HyperH2c)?
+        } else {
+            let client_select_started_at = Instant::now();
+            let client = build_client(
+                &plan.url,
+                &plan.key_id,
+                plan.timeouts.as_ref(),
+                plan.proxy.as_ref(),
+                plan.transport_profile.as_ref(),
+                direct_transport_controls,
+            )?;
+            observe_gateway_stage_ms(
+                "direct_reqwest_client_select",
+                client_select_started_at.elapsed().as_millis() as u64,
+            );
+            let request_build_started_at = Instant::now();
+            let mut request = client.request(method, &plan.url);
+            request = request.headers(headers).body(body_bytes);
+            if let Some(timeout) = total_timeout {
+                request = request.timeout(timeout);
+            }
+            observe_gateway_stage_ms(
+                "direct_reqwest_request_build",
+                request_build_started_at.elapsed().as_millis() as u64,
+            );
+            send_reqwest_request(request, stream_first_byte_timeout)
+                .await
+                .map(DirectHttpResponse::Reqwest)?
+        }
+    };
+
+    if let Some(state) = state {
+        let raw_set_cookies = response.raw_set_cookie_headers();
+        if !raw_set_cookies.is_empty() {
+            crate::orchestration::record_codex_response_set_cookies(
+                state,
+                None,
+                &plan.key_id,
+                &plan.url,
+                &plan.headers,
+                &raw_set_cookies,
+            )
+            .await;
+        }
     }
 
-    append_codex_header_lines(&mut headers, &plan.additional_headers)?;
-    let direct_transport_controls =
-        direct_reqwest_effective_transport_controls(plan, transport_controls);
-    if direct_h2c_fast_path_applies(plan, direct_transport_controls) {
-        return send_via_direct_h2c_fast_path(
-            plan,
-            method,
-            headers,
-            body_bytes,
-            stream_first_byte_timeout,
-        )
-        .await
-        .map(DirectHttpResponse::HyperH2c);
-    }
-
-    let client_select_started_at = Instant::now();
-    let client = build_client(
-        &plan.url,
-        &plan.key_id,
-        plan.timeouts.as_ref(),
-        plan.proxy.as_ref(),
-        plan.transport_profile.as_ref(),
-        direct_transport_controls,
-    )?;
-    observe_gateway_stage_ms(
-        "direct_reqwest_client_select",
-        client_select_started_at.elapsed().as_millis() as u64,
-    );
-    let request_build_started_at = Instant::now();
-    let mut request = client.request(method, &plan.url);
-    request = request.headers(headers).body(body_bytes);
-    if let Some(timeout) = total_timeout {
-        request = request.timeout(timeout);
-    }
-    observe_gateway_stage_ms(
-        "direct_reqwest_request_build",
-        request_build_started_at.elapsed().as_millis() as u64,
-    );
-    send_reqwest_request(request, stream_first_byte_timeout)
-        .await
-        .map(DirectHttpResponse::Reqwest)
+    Ok(response)
 }
 
 pub(crate) enum DirectHttpResponse {
@@ -2275,6 +2334,29 @@ impl DirectHttpResponse {
             DirectHttpResponse::BrowserWreq(response) => {
                 collect_response_headers(response.headers())
             }
+        }
+    }
+
+    pub(crate) fn raw_set_cookie_headers(&self) -> Vec<String> {
+        match self {
+            DirectHttpResponse::Reqwest(response) => response
+                .headers()
+                .get_all(reqwest::header::SET_COOKIE)
+                .iter()
+                .filter_map(|value| value.to_str().ok().map(ToOwned::to_owned))
+                .collect(),
+            DirectHttpResponse::HyperH2c(response) => response
+                .headers()
+                .get_all(http::header::SET_COOKIE)
+                .iter()
+                .filter_map(|value| value.to_str().ok().map(ToOwned::to_owned))
+                .collect(),
+            DirectHttpResponse::BrowserWreq(response) => response
+                .headers()
+                .get_all(http::header::SET_COOKIE)
+                .iter()
+                .filter_map(|value| value.to_str().ok().map(ToOwned::to_owned))
+                .collect(),
         }
     }
 

@@ -46,9 +46,7 @@ use super::request::{
 use super::state::BoundResponsesConnection;
 use super::turn::{prepare_responses_websocket_turn_decision, ResponsesWebSocketTurnOutcome};
 use super::turn_state::LogicalTurn;
-use super::upstream::{
-    bind_responses_upstream, close_bound_upstream, ResponsesWebSocketUpstreamBindError,
-};
+use super::upstream::{close_bound_upstream, ResponsesWebSocketUpstreamBindError};
 
 use crate::ai_serving::ResponsesWebSocketPinnedCandidate;
 use crate::handlers::proxy::websocket::ingress::{
@@ -953,7 +951,8 @@ async fn bootstrap_responses_websocket(
         }
     };
 
-    let mut bound = match bind_responses_upstream(
+    let mut bound = match super::upstream::bind_responses_upstream_with_state(
+        Some(&state),
         &decision,
         normalization,
         &first_event,

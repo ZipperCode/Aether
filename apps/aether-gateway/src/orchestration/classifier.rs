@@ -568,6 +568,89 @@ pub(crate) fn classify_local_failover_with_quota_evidence(
     LocalFailoverClassification::UseDefault
 }
 
+fn response_header_value<'a>(
+    headers: Option<&'a std::collections::BTreeMap<String, String>>,
+    target: &str,
+) -> Option<&'a str> {
+    headers?
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(target))
+        .map(|(_, value)| value.trim())
+        .filter(|value| !value.is_empty())
+}
+
+fn response_body_is_structured_error_json(response_text: Option<&str>) -> bool {
+    let Some(trimmed) = response_text.map(str::trim).filter(|text| !text.is_empty()) else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(trimmed) else {
+        return false;
+    };
+    parsed.as_object().is_some_and(|obj| {
+        obj.get("error").is_some_and(|v| !v.is_null())
+            || obj.get("detail").is_some_and(|v| !v.is_null())
+    })
+}
+
+/// Detect Cloudflare 403 anti-bot challenges on Codex upstreams so transient WAF/challenge
+/// blocks do not misclassify valid OAuth credentials as banned or revoked.
+pub(crate) fn is_codex_cloudflare_challenge(
+    status_code: u16,
+    headers: Option<&std::collections::BTreeMap<String, String>>,
+    response_text: Option<&str>,
+) -> bool {
+    if status_code != 403 {
+        return false;
+    }
+    if response_header_value(headers, "cf-mitigated")
+        .is_some_and(|value| value.to_ascii_lowercase().contains("challenge"))
+    {
+        return true;
+    }
+    if response_body_is_structured_error_json(response_text) {
+        return false;
+    }
+    let Some(body) = response_text.map(str::trim).filter(|text| !text.is_empty()) else {
+        return false;
+    };
+    let lower = body.to_ascii_lowercase();
+    if [
+        "just a moment",
+        "cf_chl_opt",
+        "__cf_chl_",
+        "challenge-platform",
+        "attention required! | cloudflare",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+    {
+        return true;
+    }
+    lower.contains("cloudflare")
+        && (lower.contains("challenge")
+            || lower.contains("ray id")
+            || lower.contains("<!doctype html")
+            || lower.contains("<html"))
+}
+
+/// Detect Cloudflare edge empty / non-JSON 404 responses on Codex upstreams.
+pub(crate) fn is_codex_cloudflare_empty_404(
+    status_code: u16,
+    headers: Option<&std::collections::BTreeMap<String, String>>,
+    response_text: Option<&str>,
+) -> bool {
+    if status_code != 404 {
+        return false;
+    }
+    let has_cf_edge = response_header_value(headers, "cf-ray").is_some()
+        || response_header_value(headers, "server")
+            .is_some_and(|value| value.to_ascii_lowercase().contains("cloudflare"));
+    if !has_cf_edge {
+        return false;
+    }
+    !response_body_is_structured_error_json(response_text)
+}
+
 fn local_error_response_is_context_overflow(response_text: Option<&str>) -> bool {
     let Some(response_text) = response_text else {
         return false;
@@ -1514,5 +1597,47 @@ mod tests {
         );
         assert_eq!(overloaded.retry_action, FailureRetryAction::Stop);
         assert_eq!(overloaded.failure_scope, FailureScope::Provider);
+    }
+
+    #[test]
+    fn cloudflare_challenge_and_empty_404_distinguish_edge_blocks_from_openai_json() {
+        use super::{is_codex_cloudflare_challenge, is_codex_cloudflare_empty_404};
+
+        let cf_mitigated = std::collections::BTreeMap::from([(
+            "cf-mitigated".to_string(),
+            "challenge".to_string(),
+        )]);
+        assert!(is_codex_cloudflare_challenge(
+            403,
+            Some(&cf_mitigated),
+            None
+        ));
+        assert!(is_codex_cloudflare_challenge(
+            403,
+            None,
+            Some("<!DOCTYPE html><html><title>Just a moment...</title></html>")
+        ));
+        assert!(!is_codex_cloudflare_challenge(
+            403,
+            None,
+            Some(r#"{"error":{"code":"account_deactivated","message":"account banned"}}"#)
+        ));
+
+        let cf_ray = std::collections::BTreeMap::from([
+            ("cf-ray".to_string(), "8abc123-SJC".to_string()),
+            ("server".to_string(), "cloudflare".to_string()),
+        ]);
+        assert!(is_codex_cloudflare_empty_404(404, Some(&cf_ray), Some("")));
+        assert!(is_codex_cloudflare_empty_404(
+            404,
+            Some(&cf_ray),
+            Some("<html>404 Not Found</html>")
+        ));
+        assert!(!is_codex_cloudflare_empty_404(
+            404,
+            Some(&cf_ray),
+            Some(r#"{"error":{"code":"model_not_found","message":"unknown model"}}"#)
+        ));
+        assert!(!is_codex_cloudflare_empty_404(404, None, Some("")));
     }
 }

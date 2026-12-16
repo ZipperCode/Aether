@@ -1672,7 +1672,7 @@ async fn execute_direct_sync_runtime_candidate(
         let response_started_lifecycle_seed = build_lifecycle_usage_seed(plan, report_context);
         let response_started_candidate_snapshot =
             snapshot_local_request_candidate_status(plan, report_context);
-        return DirectSyncExecutionRuntime::new()
+        return DirectSyncExecutionRuntime::with_state(state.clone())
             .execute_sync_with_response_started(plan, move |event| {
                 record_sync_response_started(
                     &state_for_response_started,
@@ -1800,9 +1800,13 @@ async fn execute_openai_image_sync_upstream_sse_candidate(
 
     let request_started_at_unix_ms = current_request_candidate_unix_ms();
     let request_order_id = uuid::Uuid::now_v7().to_string();
-    let response = send_request(plan, request_body)
-        .await
-        .map_err(SyncExecutionFailure::from_transport)?;
+    let response = crate::execution_runtime::transport::send_request_with_state(
+        Some(state),
+        plan,
+        request_body,
+    )
+    .await
+    .map_err(SyncExecutionFailure::from_transport)?;
     let ttfb_ms = started_at.elapsed().as_millis() as u64;
     let response_headers_observed_at_unix_ms = current_request_candidate_unix_ms();
     let status_code = response.status_code();
@@ -3407,18 +3411,24 @@ async fn execute_execution_runtime_sync_impl(
                 }),
             )
             .await;
-            apply_local_execution_effect(
-                state,
-                LocalExecutionEffectContext {
-                    plan: &plan,
-                    report_context: report_context.as_ref(),
-                },
-                LocalExecutionEffect::OauthInvalidation(LocalOAuthInvalidationEffect {
-                    status_code: result.status_code,
-                    response_text: local_failover_response_text.as_deref(),
-                }),
-            )
-            .await;
+            if !crate::orchestration::is_codex_cloudflare_challenge(
+                result.status_code,
+                Some(&headers),
+                local_failover_response_text.as_deref(),
+            ) {
+                apply_local_execution_effect(
+                    state,
+                    LocalExecutionEffectContext {
+                        plan: &plan,
+                        report_context: report_context.as_ref(),
+                    },
+                    LocalExecutionEffect::OauthInvalidation(LocalOAuthInvalidationEffect {
+                        status_code: result.status_code,
+                        response_text: local_failover_response_text.as_deref(),
+                    }),
+                )
+                .await;
+            }
             apply_local_execution_effect(
                 state,
                 LocalExecutionEffectContext {

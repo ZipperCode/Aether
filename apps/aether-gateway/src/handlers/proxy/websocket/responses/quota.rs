@@ -18,9 +18,7 @@ use super::request::{
 };
 use super::state::BoundResponsesConnection;
 use super::turn::{prepare_responses_websocket_turn_decision, ResponsesWebSocketTurnOutcome};
-use super::upstream::{
-    bind_responses_upstream, close_bound_upstream, ResponsesWebSocketUpstreamBindError,
-};
+use super::upstream::{close_bound_upstream, ResponsesWebSocketUpstreamBindError};
 use crate::clock::current_unix_secs;
 use crate::handlers::proxy::websocket::ingress::WebSocketRequestContext;
 use crate::handlers::proxy::websocket::session::WEBSOCKET_LOG_TRANSPORT;
@@ -306,7 +304,8 @@ pub(super) async fn retry_active_turn_after_quota_exhaustion(
             return Ok(false);
         }
     };
-    let mut replacement = match bind_responses_upstream(
+    let mut replacement = match super::upstream::bind_responses_upstream_with_state(
+        Some(state),
         &decision,
         normalization,
         &client_event,

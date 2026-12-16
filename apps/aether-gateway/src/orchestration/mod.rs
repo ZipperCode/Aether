@@ -9,9 +9,11 @@ mod antigravity_model_quota;
 mod antigravity_pool_pause;
 mod attempt;
 mod classifier;
+mod codex_cookie_jar;
 mod codex_cyber_exclusion;
 mod codex_jitter;
 mod codex_quota_breaker;
+mod codex_risk_breaker;
 mod effects;
 mod health;
 mod oauth_error;
@@ -48,11 +50,16 @@ pub(crate) use self::attempt::{
 pub(crate) use self::classifier::{
     classify_anthropic_failure_disposition, classify_failure_disposition, classify_local_failover,
     classify_local_transport_error, failure_disposition_from_local_classification,
+    is_codex_cloudflare_challenge, is_codex_cloudflare_empty_404,
     local_error_response_has_cyber_policy_code, local_failover_error_message,
     local_quota_exhaustion_error_code, FailureDisposition, FailureRetryAction, FailureScope,
     FailureTokenAction, LocalFailoverClassification, LocalFailoverInput,
     LocalQuotaExhaustionConfidence, LocalQuotaExhaustionEvidence,
     LocalTransportFailoverClassification,
+};
+pub(crate) use self::codex_cookie_jar::{
+    evict_codex_cf_clearance_cookie, record_codex_response_set_cookies,
+    resolve_codex_outbound_cookie_header,
 };
 pub(crate) use self::codex_cyber_exclusion::{
     clear_codex_cyber_policy_session_exclusions, codex_cyber_policy_blocks_candidate,
@@ -69,6 +76,11 @@ pub(crate) use self::codex_quota_breaker::{
     codex_subscription_sharing_metadata, codex_subscription_sharing_status,
     codex_subscription_sharing_terminal, install_codex_quota_exhaustion_breaker,
     log_codex_quota_breaker_check_failure, log_codex_quota_breaker_install_failure,
+};
+pub(crate) use self::codex_risk_breaker::{
+    clear_codex_risk_breaker_on_success, codex_risk_breaker_blocks_candidate,
+    log_codex_risk_breaker_error, record_codex_cloudflare_challenge,
+    record_codex_cloudflare_empty_404,
 };
 pub(crate) use self::effects::{
     apply_local_execution_effect, apply_local_stream_failure_effects,

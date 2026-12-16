@@ -56,6 +56,15 @@ pub(crate) async fn connect_upstream_websocket(
     limits: WebSocketSessionLimits,
     errors: UpstreamWebSocketErrorCodes,
 ) -> Result<UpstreamWebSocketConnection, &'static str> {
+    connect_upstream_websocket_with_state(None, decision, limits, errors).await
+}
+
+pub(crate) async fn connect_upstream_websocket_with_state(
+    state: Option<&crate::AppState>,
+    decision: &AiExecutionDecision,
+    limits: WebSocketSessionLimits,
+    errors: UpstreamWebSocketErrorCodes,
+) -> Result<UpstreamWebSocketConnection, &'static str> {
     let upstream_url = decision
         .upstream_url
         .as_deref()
@@ -65,11 +74,31 @@ pub(crate) async fn connect_upstream_websocket(
         errors.upstream_url_invalid,
         errors.frontdoor_self_loop,
     )?;
-    let headers = websocket_handshake_headers(
+    let mut headers = websocket_handshake_headers(
         &decision.provider_request_headers,
         &decision.additional_headers,
         errors.headers_invalid,
     )?;
+    if let (Some(state), Some(key_id)) = (state, decision.key_id.as_deref()) {
+        let existing_cookie = headers
+            .get(http::header::COOKIE)
+            .and_then(|value| value.to_str().ok())
+            .map(ToOwned::to_owned);
+        if let Some(cookie_header) = crate::orchestration::resolve_codex_outbound_cookie_header(
+            state,
+            decision.provider_type.as_deref(),
+            key_id,
+            upstream_url.as_str(),
+            &decision.provider_request_headers,
+            existing_cookie.as_deref(),
+        )
+        .await
+        {
+            if let Ok(header_value) = http::HeaderValue::from_str(&cookie_header) {
+                headers.insert(http::header::COOKIE, header_value);
+            }
+        }
+    }
     let client = build_websocket_client(decision, errors)?;
     let response = client
         .websocket(upstream_url.as_str())
@@ -79,10 +108,64 @@ pub(crate) async fn connect_upstream_websocket(
         .send()
         .await
         .map_err(|_| errors.handshake_failed)?;
-    if response.status().as_u16() != 101 {
+    if let (Some(state), Some(key_id)) = (state, decision.key_id.as_deref()) {
+        let raw_set_cookies: Vec<String> = response
+            .headers()
+            .get_all(http::header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok().map(ToOwned::to_owned))
+            .collect();
+        if !raw_set_cookies.is_empty() {
+            crate::orchestration::record_codex_response_set_cookies(
+                state,
+                decision.provider_type.as_deref(),
+                key_id,
+                upstream_url.as_str(),
+                &decision.provider_request_headers,
+                &raw_set_cookies,
+            )
+            .await;
+        }
+    }
+    let status_code = response.status().as_u16();
+    let response_headers = websocket_response_headers(response.headers());
+    if status_code != 101 {
+        if let Some(state) = state {
+            if crate::orchestration::is_codex_cloudflare_challenge(
+                status_code,
+                Some(&response_headers),
+                None,
+            ) {
+                if let Err(err) = crate::orchestration::record_codex_cloudflare_challenge(
+                    state,
+                    decision.provider_type.as_deref(),
+                    decision.key_id.as_deref(),
+                    &decision.provider_request_headers,
+                    Some(&response_headers),
+                )
+                .await
+                {
+                    crate::orchestration::log_codex_risk_breaker_error("ws_cf_challenge", &err);
+                }
+            } else if crate::orchestration::is_codex_cloudflare_empty_404(
+                status_code,
+                Some(&response_headers),
+                None,
+            ) {
+                if let Err(err) = crate::orchestration::record_codex_cloudflare_empty_404(
+                    state,
+                    decision.provider_type.as_deref(),
+                    decision.key_id.as_deref(),
+                    &decision.provider_request_headers,
+                )
+                .await
+                {
+                    crate::orchestration::log_codex_risk_breaker_error("ws_cf_404", &err);
+                }
+            }
+        }
         return Err(errors.upgrade_rejected);
     }
-    let response_headers = websocket_response_headers(response.headers());
     let socket = response
         .into_websocket()
         .await

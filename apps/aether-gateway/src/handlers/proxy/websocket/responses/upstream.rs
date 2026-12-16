@@ -18,7 +18,7 @@ use super::turn_state::ResponsesTurnState;
 use crate::ai_serving::{AiExecutionDecision, ResponsesWebSocketBodyNormalization};
 use crate::handlers::proxy::websocket::session::RESPONSES_WEBSOCKET_SESSION_LIMITS;
 use crate::handlers::proxy::websocket::transport::{
-    close_upstream_socket, connect_upstream_websocket, feed_upstream_message,
+    close_upstream_socket, connect_upstream_websocket_with_state, feed_upstream_message,
     flush_upstream_messages, WebSocketWriteError,
 };
 
@@ -54,7 +54,32 @@ pub(super) fn resolve_upstream_handshake_deadline(decision: &AiExecutionDecision
     Duration::from_millis(deadline_ms)
 }
 
+#[cfg(test)]
 pub(super) async fn bind_responses_upstream<F>(
+    decision: &AiExecutionDecision,
+    normalization: ResponsesWebSocketBodyNormalization,
+    initial_event: &Value,
+    adapter: &'static dyn ResponsesWebSocketProtocolAdapter,
+    plan_usage_permit: Option<&aether_runtime::AdmissionPermit>,
+    record_upstream_request_state: F,
+) -> Result<BoundResponsesConnection, ResponsesWebSocketUpstreamBindError>
+where
+    F: FnMut(UpstreamRequestState),
+{
+    bind_responses_upstream_with_state(
+        None,
+        decision,
+        normalization,
+        initial_event,
+        adapter,
+        plan_usage_permit,
+        record_upstream_request_state,
+    )
+    .await
+}
+
+pub(super) async fn bind_responses_upstream_with_state<F>(
+    state: Option<&crate::AppState>,
     decision: &AiExecutionDecision,
     normalization: ResponsesWebSocketBodyNormalization,
     initial_event: &Value,
@@ -71,6 +96,7 @@ where
     tokio::time::timeout(
         handshake_deadline,
         bind_responses_upstream_inner(
+            state,
             decision,
             normalization,
             initial_event,
@@ -89,6 +115,7 @@ where
 
 /// 实际执行握手 + 首条事件发送的内部函数，由外层 timeout 包裹。
 async fn bind_responses_upstream_inner<F>(
+    state: Option<&crate::AppState>,
     decision: &AiExecutionDecision,
     normalization: ResponsesWebSocketBodyNormalization,
     initial_event: &Value,
@@ -113,7 +140,8 @@ where
                 }
             })
         })?;
-    let mut upstream = connect_upstream_websocket(
+    let mut upstream = connect_upstream_websocket_with_state(
+        state,
         decision,
         RESPONSES_WEBSOCKET_SESSION_LIMITS,
         adapter.upstream_errors(),

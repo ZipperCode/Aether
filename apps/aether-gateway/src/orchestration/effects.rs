@@ -573,15 +573,21 @@ pub(crate) async fn apply_local_stream_failure_effects(
             }),
         )
         .await;
-        apply_local_execution_effect(
-            state,
-            context,
-            LocalExecutionEffect::OauthInvalidation(LocalOAuthInvalidationEffect {
-                status_code: effect.status_code,
-                response_text: effect.response_text,
-            }),
-        )
-        .await;
+        if !super::is_codex_cloudflare_challenge(
+            effect.status_code,
+            Some(effect.headers),
+            effect.response_text,
+        ) {
+            apply_local_execution_effect(
+                state,
+                context,
+                LocalExecutionEffect::OauthInvalidation(LocalOAuthInvalidationEffect {
+                    status_code: effect.status_code,
+                    response_text: effect.response_text,
+                }),
+            )
+            .await;
+        }
         apply_local_execution_effect(
             state,
             context,
@@ -2156,9 +2162,55 @@ async fn record_pool_error_effect(
     ) {
         return;
     }
+    let context_provider_type = context
+        .report_context
+        .and_then(|ctx| ctx.pointer("/local_failover_policy/provider_type"))
+        .and_then(Value::as_str);
+    let codex_cf_challenge = super::is_codex_cloudflare_challenge(
+        effect.status_code,
+        Some(effect.headers),
+        effect.error_body,
+    );
+    let codex_cf_empty_404 = super::is_codex_cloudflare_empty_404(
+        effect.status_code,
+        Some(effect.headers),
+        effect.error_body,
+    );
+    let pool_context = resolve_pool_feedback_context(state, context).await;
+    let effective_provider_type = pool_context
+        .as_ref()
+        .map(|ctx| ctx.provider_type.as_str())
+        .or(context_provider_type);
+    let is_codex =
+        effective_provider_type.is_some_and(|value| value.trim().eq_ignore_ascii_case("codex"));
+    if is_codex && codex_cf_challenge {
+        if let Err(err) = super::record_codex_cloudflare_challenge(
+            state,
+            effective_provider_type,
+            Some(&context.plan.key_id),
+            &context.plan.headers,
+            Some(effect.headers),
+        )
+        .await
+        {
+            super::log_codex_risk_breaker_error("cf_challenge", &err);
+        }
+    } else if is_codex && codex_cf_empty_404 {
+        if let Err(err) = super::record_codex_cloudflare_empty_404(
+            state,
+            effective_provider_type,
+            Some(&context.plan.key_id),
+            &context.plan.headers,
+        )
+        .await
+        {
+            super::log_codex_risk_breaker_error("cf_empty_404", &err);
+        }
+    }
+
     let terminal_error_reason =
         admin_provider_pool_key_terminal_error_reason(effect.status_code, effect.error_body);
-    let Some(pool_context) = resolve_pool_feedback_context(state, context).await else {
+    let Some(pool_context) = pool_context else {
         return;
     };
     let antigravity = pool_context
@@ -2171,6 +2223,7 @@ async fn record_pool_error_effect(
     let antigravity_rate_limit = antigravity && effect.status_code == 429;
     if !antigravity_forbidden
         && !antigravity_rate_limit
+        && !(is_codex && (codex_cf_challenge || codex_cf_empty_404))
         && terminal_error_reason.is_none()
         && !local_candidate_failure_should_record_pool_error(
             effect.classification,
@@ -2194,7 +2247,12 @@ async fn record_pool_error_effect(
             "classification": format!("{:?}", effect.classification)
         }
     });
-    let hard_state = if antigravity_forbidden
+    let (hard_state, score_delta) = if is_codex && codex_cf_challenge {
+        // Cloudflare 403 challenge is transient WAF friction, not a revoked token or banned key.
+        (Some(PoolMemberHardState::Cooldown), -150)
+    } else if is_codex && codex_cf_empty_404 {
+        (Some(PoolMemberHardState::Cooldown), -100)
+    } else if antigravity_forbidden
         && resolve_local_oauth_invalid_reason(
             &pool_context.provider_type,
             effect.status_code,
@@ -2231,7 +2289,10 @@ async fn record_pool_error_effect(
         }
         tracing::info!(provider_id = %context.plan.provider_id, key_id = %context.plan.key_id, retry_at,
             "Antigravity inference denied; account eligible to retry after cooldown");
-        Some(PoolMemberHardState::Cooldown)
+        (
+            Some(PoolMemberHardState::Cooldown),
+            pool_score_delta_for_status(effect.status_code),
+        )
     } else {
         record_admin_provider_pool_error(
             state.runtime_state.as_ref(),
@@ -2243,20 +2304,21 @@ async fn record_pool_error_effect(
             Some(effect.headers),
         )
         .await;
-        if antigravity_rate_limit {
+        let state = if antigravity_rate_limit {
             // Confirmed quota took the scheduling-state branch. Unscoped 429
             // text here must not upgrade the finite cooldown to a permanent hold.
             Some(PoolMemberHardState::Cooldown)
         } else {
             pool_score_hard_state_for_status(effect.status_code, effect.error_body)
-        }
+        };
+        (state, pool_score_delta_for_status(effect.status_code))
     };
     record_pool_score_schedule_feedback(
         state,
         context,
         Some(false),
         hard_state,
-        Some(pool_score_delta_for_status(effect.status_code)),
+        Some(score_delta),
         feedback,
     )
     .await;
@@ -2363,6 +2425,30 @@ async fn record_oauth_invalidation_effect(
     }
     if !execution_plan_bearer_matches_transport(plan, &transport) {
         return;
+    }
+
+    if transport
+        .provider
+        .provider_type
+        .trim()
+        .eq_ignore_ascii_case("codex")
+    {
+        let report_headers = context
+            .report_context
+            .and_then(|ctx| ctx.get("provider_response_headers"))
+            .and_then(Value::as_object)
+            .map(|obj| {
+                obj.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect::<BTreeMap<String, String>>()
+            });
+        if super::is_codex_cloudflare_challenge(
+            effect.status_code,
+            report_headers.as_ref(),
+            effect.response_text,
+        ) {
+            return;
+        }
     }
 
     let Some(invalid_reason) = resolve_local_oauth_invalid_reason(
@@ -6319,5 +6405,90 @@ mod tests {
             state.read_scheduler_affinity_target(cache_key.as_str(), SCHEDULER_AFFINITY_TTL),
             Some(target)
         );
+    }
+
+    #[tokio::test]
+    async fn codex_cloudflare_challenge_403_cools_down_without_invalidating_oauth_or_banning_key() {
+        let state = codex_state();
+        let mut plan = sample_codex_plan();
+        plan.url = "https://chatgpt.com/backend-api/codex/responses".to_string();
+        plan.headers.insert(
+            "chatgpt-account-id".to_string(),
+            "acct-cf-guard-1".to_string(),
+        );
+
+        crate::orchestration::record_codex_response_set_cookies(
+            &state,
+            Some("codex"),
+            &plan.key_id,
+            &plan.url,
+            &plan.headers,
+            &[
+                "oai-did=did-keep; Path=/; Max-Age=3600; Secure".to_string(),
+                "cf_clearance=stale-cf; Path=/; Max-Age=3600; Secure".to_string(),
+            ],
+        )
+        .await;
+
+        let cf_headers = BTreeMap::from([("cf-mitigated".to_string(), "challenge".to_string())]);
+        let report_context = json!({
+            "local_failover_policy": {
+                "provider_type": "codex"
+            }
+        });
+        apply_local_stream_failure_effects(
+            &state,
+            LocalExecutionEffectContext {
+                plan: &plan,
+                report_context: Some(&report_context),
+            },
+            crate::orchestration::LocalStreamFailureEffect {
+                status_code: 403,
+                headers: &cf_headers,
+                response_text: Some("<!DOCTYPE html><title>Just a moment...</title>"),
+                transport_error: false,
+                stream_timeout: false,
+            },
+        )
+        .await;
+
+        // OAuth key must remain valid/active (not marked invalid or auto-removed).
+        let stored_key = state
+            .read_provider_catalog_keys_by_ids(std::slice::from_ref(&plan.key_id))
+            .await
+            .expect("provider catalog keys should load")
+            .into_iter()
+            .next()
+            .expect("stored key should remain present");
+        assert!(stored_key.is_active);
+        let oauth_status = stored_key
+            .status_snapshot
+            .as_ref()
+            .and_then(|s| s.pointer("/oauth/status"))
+            .and_then(Value::as_str);
+        assert_ne!(oauth_status, Some("invalid"));
+
+        // Risk breaker must block candidate during short cooldown and evict cf_clearance.
+        assert!(crate::orchestration::codex_risk_breaker_blocks_candidate(
+            &state,
+            Some("codex"),
+            Some(&plan.key_id),
+            &plan.headers,
+        )
+        .await
+        .expect("risk breaker lookup should succeed"));
+
+        let remaining_cookie = crate::orchestration::resolve_codex_outbound_cookie_header(
+            &state,
+            Some("codex"),
+            &plan.key_id,
+            &plan.url,
+            &plan.headers,
+            None,
+        )
+        .await
+        .expect("oai-did should remain after cf_clearance eviction");
+        assert!(remaining_cookie.contains("oai-did=did-keep"));
+        assert!(!remaining_cookie.contains("cf_clearance"));
     }
 }

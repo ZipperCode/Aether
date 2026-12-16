@@ -1057,6 +1057,18 @@ async fn codex_quota_blocks_http_attempt<Attempt: AiExecutionAttempt>(
     if quota_blocked {
         return true;
     }
+    match crate::orchestration::codex_risk_breaker_blocks_candidate(
+        state,
+        provider_type,
+        Some(&plan.key_id),
+        &plan.headers,
+    )
+    .await
+    {
+        Ok(true) => return true,
+        Ok(false) => {}
+        Err(error) => crate::orchestration::log_codex_risk_breaker_error("check", &error),
+    }
     match crate::orchestration::codex_cyber_policy_blocks_candidate(
         state,
         provider_type,
