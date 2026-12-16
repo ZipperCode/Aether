@@ -2214,6 +2214,15 @@ pub(crate) fn spawn_pool_quota_probe_worker(
             interval.tick().await;
             loop {
                 interval.tick().await;
+                if config.scan_interval >= Duration::from_secs(5) {
+                    let jitter = crate::orchestration::periodic_refresh_jitter(
+                        crate::orchestration::random_jitter_sample(),
+                        config.scan_interval,
+                    );
+                    if !jitter.is_zero() {
+                        tokio::time::sleep(jitter).await;
+                    }
+                }
                 if perform_pool_quota_probe_once_with_config(&state, config)
                     .await
                     .is_err()

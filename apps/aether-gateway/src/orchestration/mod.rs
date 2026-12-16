@@ -9,6 +9,8 @@ mod antigravity_model_quota;
 mod antigravity_pool_pause;
 mod attempt;
 mod classifier;
+mod codex_cyber_exclusion;
+mod codex_jitter;
 mod codex_quota_breaker;
 mod effects;
 mod health;
@@ -46,10 +48,19 @@ pub(crate) use self::attempt::{
 pub(crate) use self::classifier::{
     classify_anthropic_failure_disposition, classify_failure_disposition, classify_local_failover,
     classify_local_transport_error, failure_disposition_from_local_classification,
-    local_failover_error_message, local_quota_exhaustion_error_code, FailureDisposition,
-    FailureRetryAction, FailureScope, FailureTokenAction, LocalFailoverClassification,
-    LocalFailoverInput, LocalQuotaExhaustionConfidence, LocalQuotaExhaustionEvidence,
+    local_error_response_has_cyber_policy_code, local_failover_error_message,
+    local_quota_exhaustion_error_code, FailureDisposition, FailureRetryAction, FailureScope,
+    FailureTokenAction, LocalFailoverClassification, LocalFailoverInput,
+    LocalQuotaExhaustionConfidence, LocalQuotaExhaustionEvidence,
     LocalTransportFailoverClassification,
+};
+pub(crate) use self::codex_cyber_exclusion::{
+    clear_codex_cyber_policy_session_exclusions, codex_cyber_policy_blocks_candidate,
+    codex_cyber_session_hash_for_client_session, log_codex_cyber_policy_exclusion_error,
+    record_codex_cyber_policy_session_exclusion, CODEX_CYBER_SESSION_HASH_REPORT_FIELD,
+};
+pub(crate) use self::codex_jitter::{
+    codex_same_key_retry_jitter, periodic_refresh_jitter, random_jitter_sample,
 };
 pub(crate) use self::codex_quota_breaker::{
     clear_codex_quota_breaker_after_refresh, codex_account_id_from_headers,
@@ -112,6 +123,19 @@ pub(crate) async fn resolve_local_failover_analysis_for_attempt(
     let input = LocalFailoverInput::new(status_code, response_text).with_quota_reset_deadline(
         response_headers.is_some_and(local_quota_reset_deadline_header_present),
     );
+    if policy.provider_type.trim().eq_ignore_ascii_case("codex")
+        && !policy.stop_cyber_policy_errors
+        && status_code >= 400
+        && local_error_response_has_cyber_policy_code(response_text)
+    {
+        if let Err(error) =
+            record_codex_cyber_policy_session_exclusion(state, report_context, plan.key_id.as_str())
+                .await
+        {
+            log_codex_cyber_policy_exclusion_error("record", &error);
+        }
+    }
+
     let analysis = analyze_local_failover(&policy, input);
     apply_provider_failure_disposition(&plan.provider_api_format, status_code, analysis)
 }

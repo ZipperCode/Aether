@@ -341,6 +341,186 @@
         </div>
 
         <div
+          v-if="form.provider_type === 'codex'"
+          class="flex items-center justify-between gap-4 p-3 border rounded-lg bg-muted/50"
+          data-testid="codex-anonymize-workspaces-setting"
+        >
+          <div class="space-y-0.5">
+            <div class="flex items-center gap-1">
+              <Label
+                for="codex-anonymize-workspaces"
+                class="text-sm font-medium"
+              >
+                {{ t('ui.codexAnonymizeWorkspaces') }}
+              </Label>
+              <HelpHint
+                :label="t('ui.codexAnonymizeWorkspaces')"
+                :text="t('ui.codexAnonymizeWorkspacesHelp')"
+              />
+            </div>
+            <p class="text-xs text-muted-foreground leading-relaxed">
+              {{ t('ui.codexAnonymizeWorkspacesDesc') }}
+            </p>
+          </div>
+          <Switch
+            id="codex-anonymize-workspaces"
+            :model-value="form.codex_anonymize_workspaces_enabled"
+            :aria-label="t('ui.codexAnonymizeWorkspaces')"
+            @update:model-value="(v: boolean) => form.codex_anonymize_workspaces_enabled = v"
+          />
+        </div>
+
+        <div
+          v-if="form.provider_type === 'codex'"
+          class="space-y-3 p-3 border rounded-lg bg-muted/50"
+          data-testid="codex-location-alignment-setting"
+        >
+          <div class="flex items-center justify-between gap-4">
+            <div class="space-y-0.5">
+              <Label
+                for="codex-request-country-mode"
+                class="text-sm font-medium"
+              >
+                {{ t('ui.codexRequestCountryMode') }}
+              </Label>
+              <p class="text-xs text-muted-foreground leading-relaxed">
+                {{ t('ui.codexRequestCountryModeDesc') }}
+              </p>
+            </div>
+            <Select
+              :model-value="form.codex_request_country_mode"
+              @update:model-value="(v) => form.codex_request_country_mode = String(v) as CodexRequestCountryMode"
+            >
+              <SelectTrigger
+                id="codex-request-country-mode"
+                class="w-44 shrink-0"
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="passthrough">
+                  {{ t('ui.codexRequestCountryModePassthrough') }}
+                </SelectItem>
+                <SelectItem value="default_null">
+                  {{ t('ui.codexRequestCountryModeDefaultNull') }}
+                </SelectItem>
+                <SelectItem value="follow_location">
+                  {{ t('ui.codexRequestCountryModeFollowLocation') }}
+                </SelectItem>
+                <SelectItem value="custom">
+                  {{ t('ui.codexRequestCountryModeCustom') }}
+                </SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+
+          <div
+            v-if="form.codex_request_country_mode === 'custom'"
+            class="space-y-1.5"
+          >
+            <Label
+              for="codex-request-country"
+              class="text-xs font-medium"
+            >
+              {{ t('ui.codexRequestCountryCode') }}
+            </Label>
+            <Input
+              id="codex-request-country"
+              v-model="form.codex_request_country"
+              placeholder="US"
+              maxlength="2"
+              class="w-28 uppercase"
+            />
+          </div>
+
+          <div class="flex items-center justify-between gap-4 pt-2 border-t border-border/60">
+            <div class="space-y-0.5">
+              <Label
+                for="codex-align-location-fields"
+                class="text-sm font-medium"
+              >
+                {{ t('ui.codexAlignLocationFields') }}
+              </Label>
+              <p class="text-xs text-muted-foreground leading-relaxed">
+                {{ t('ui.codexAlignLocationFieldsDesc') }}
+              </p>
+            </div>
+            <Switch
+              id="codex-align-location-fields"
+              :model-value="form.codex_align_location_fields_enabled"
+              :aria-label="t('ui.codexAlignLocationFields')"
+              @update:model-value="(v: boolean) => form.codex_align_location_fields_enabled = v"
+            />
+          </div>
+
+          <div
+            v-if="form.codex_align_location_fields_enabled || form.codex_request_country_mode === 'follow_location'"
+            class="space-y-2 pt-2 border-t border-border/60"
+            data-testid="codex-location-fields"
+          >
+            <p class="text-xs font-medium text-muted-foreground">
+              {{ t('ui.codexDefaultEgressLocation') }}
+            </p>
+            <div class="grid grid-cols-2 gap-3">
+              <div class="space-y-1">
+                <Label
+                  for="codex-location-country"
+                  class="text-xs"
+                >
+                  {{ t('ui.codexLocationCountry') }}
+                </Label>
+                <Input
+                  id="codex-location-country"
+                  v-model="form.codex_location_country"
+                  placeholder="US"
+                  maxlength="2"
+                  class="uppercase"
+                />
+              </div>
+              <div class="space-y-1">
+                <Label
+                  for="codex-location-region"
+                  class="text-xs"
+                >
+                  {{ t('ui.codexLocationRegion') }}
+                </Label>
+                <Input
+                  id="codex-location-region"
+                  v-model="form.codex_location_region"
+                  placeholder="Ohio"
+                />
+              </div>
+              <div class="space-y-1">
+                <Label
+                  for="codex-location-city"
+                  class="text-xs"
+                >
+                  {{ t('ui.codexLocationCity') }}
+                </Label>
+                <Input
+                  id="codex-location-city"
+                  v-model="form.codex_location_city"
+                  placeholder="Piketon"
+                />
+              </div>
+              <div class="space-y-1">
+                <Label
+                  for="codex-location-timezone"
+                  class="text-xs"
+                >
+                  {{ t('ui.codexLocationTimezone') }}
+                </Label>
+                <Input
+                  id="codex-location-timezone"
+                  v-model="form.codex_location_timezone"
+                  placeholder="America/New_York"
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div
           class="flex items-center justify-between p-3 border rounded-lg bg-muted/50"
           data-testid="responses-websocket-setting"
         >
@@ -417,6 +597,8 @@ import {
   createProvider,
   normalizePoolAdvancedConfig,
   updateProvider,
+  type CodexRequestCountryMode,
+  type CodexRequestLocation,
   type ProviderType,
   type ProviderWithEndpointsSummary,
 } from '@/api/endpoints'
@@ -488,6 +670,14 @@ const form = ref({
   pool_mode_enabled: false,
   // Codex 专属配置
   codex_fingerprint_convergence_enabled: false,
+  codex_anonymize_workspaces_enabled: false,
+  codex_request_country_mode: 'passthrough' as CodexRequestCountryMode,
+  codex_request_country: '',
+  codex_align_location_fields_enabled: false,
+  codex_location_country: '',
+  codex_location_region: '',
+  codex_location_city: '',
+  codex_location_timezone: '',
   // Kiro 专属配置
   kiro_simulated_cache_enabled: false,
   // Responses WebSocket 配置
@@ -552,6 +742,14 @@ function resetForm() {
     pool_mode_enabled: false,
     // Codex 专属配置
     codex_fingerprint_convergence_enabled: false,
+    codex_anonymize_workspaces_enabled: false,
+    codex_request_country_mode: 'passthrough' as CodexRequestCountryMode,
+    codex_request_country: '',
+    codex_align_location_fields_enabled: false,
+    codex_location_country: '',
+    codex_location_region: '',
+    codex_location_city: '',
+    codex_location_timezone: '',
     // Kiro 专属配置
     kiro_simulated_cache_enabled: false,
     // Responses WebSocket 配置
@@ -586,6 +784,14 @@ function loadProviderData() {
     pool_mode_enabled: poolAdvanced !== null,
     // Codex 专属配置
     codex_fingerprint_convergence_enabled: props.provider.codex_fingerprint_convergence_enabled ?? false,
+    codex_anonymize_workspaces_enabled: props.provider.codex_anonymize_workspaces_enabled ?? false,
+    codex_request_country_mode: props.provider.codex_request_country_mode ?? 'passthrough',
+    codex_request_country: props.provider.codex_request_country ?? '',
+    codex_align_location_fields_enabled: props.provider.codex_align_location_fields_enabled ?? false,
+    codex_location_country: props.provider.codex_location?.country ?? '',
+    codex_location_region: props.provider.codex_location?.region ?? '',
+    codex_location_city: props.provider.codex_location?.city ?? '',
+    codex_location_timezone: props.provider.codex_location?.timezone ?? '',
     // Kiro 专属配置
     kiro_simulated_cache_enabled: props.provider.kiro_simulated_cache_enabled ?? false,
     // Responses WebSocket 配置
@@ -618,6 +824,14 @@ watch(() => form.value.provider_type, () => {
   }
   if (form.value.provider_type !== 'codex') {
     form.value.codex_fingerprint_convergence_enabled = false
+    form.value.codex_anonymize_workspaces_enabled = false
+    form.value.codex_request_country_mode = 'passthrough'
+    form.value.codex_request_country = ''
+    form.value.codex_align_location_fields_enabled = false
+    form.value.codex_location_country = ''
+    form.value.codex_location_region = ''
+    form.value.codex_location_city = ''
+    form.value.codex_location_timezone = ''
   }
 })
 
@@ -660,9 +874,32 @@ const handleSubmit = async () => {
         ? (currentPoolAdvanced ?? {})
         : null,
       ...(form.value.provider_type === 'codex'
-        ? {
-            codex_fingerprint_convergence_enabled: form.value.codex_fingerprint_convergence_enabled,
-          }
+        ? (() => {
+            const locCountry = form.value.codex_location_country.trim().toUpperCase()
+            const locRegion = form.value.codex_location_region.trim()
+            const locCity = form.value.codex_location_city.trim()
+            const locTimezone = form.value.codex_location_timezone.trim()
+            const hasAnyLocationField = Boolean(locCountry || locRegion || locCity || locTimezone)
+            const codexLocation: CodexRequestLocation | null = hasAnyLocationField
+              ? {
+                  country: locCountry,
+                  region: locRegion,
+                  city: locCity,
+                  timezone: locTimezone,
+                }
+              : null
+            const customCountry = form.value.codex_request_country.trim().toUpperCase()
+            return {
+              codex_fingerprint_convergence_enabled: form.value.codex_fingerprint_convergence_enabled,
+              codex_anonymize_workspaces_enabled: form.value.codex_anonymize_workspaces_enabled,
+              codex_request_country_mode: form.value.codex_request_country_mode,
+              codex_request_country: form.value.codex_request_country_mode === 'custom' && customCountry
+                ? customCountry
+                : null,
+              codex_align_location_fields_enabled: form.value.codex_align_location_fields_enabled,
+              codex_location: codexLocation,
+            }
+          })()
         : {}),
       ...(form.value.provider_type === 'kiro'
         ? {

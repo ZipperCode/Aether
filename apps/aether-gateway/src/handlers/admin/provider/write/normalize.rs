@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 
+use serde_json::{json, Map, Value};
+
 pub(crate) fn provider_conversion_endpoint_has_official_origin(
     provider_type: &str,
     base_url: &str,
@@ -424,6 +426,193 @@ fn normalize_json_like_object(
     }
 }
 
+pub(in crate::handlers::admin::provider::write) struct CodexRiskConfigPatch<'a> {
+    pub(in crate::handlers::admin::provider::write) anonymize_workspaces_enabled:
+        Option<Option<bool>>,
+    pub(in crate::handlers::admin::provider::write) request_country_mode: Option<Option<&'a str>>,
+    pub(in crate::handlers::admin::provider::write) request_country: Option<Option<&'a str>>,
+    pub(in crate::handlers::admin::provider::write) align_location_fields_enabled:
+        Option<Option<bool>>,
+    pub(in crate::handlers::admin::provider::write) location: Option<Option<&'a Value>>,
+}
+
+pub(in crate::handlers::admin::provider::write) fn apply_codex_risk_config(
+    provider_type: &str,
+    config_map: &mut Map<String, Value>,
+    patch: CodexRiskConfigPatch<'_>,
+) -> Result<(), String> {
+    let is_codex = provider_type == "codex";
+
+    if let Some(enabled_opt) = patch.anonymize_workspaces_enabled {
+        let Some(enabled) = enabled_opt else {
+            return Err("codex_anonymize_workspaces_enabled 必须是布尔值".to_string());
+        };
+        if !is_codex && enabled {
+            return Err(
+                "codex_anonymize_workspaces_enabled 仅适用于 provider_type=codex".to_string(),
+            );
+        }
+        if is_codex {
+            let codex_config = ensure_codex_config_object(config_map)?;
+            codex_config.insert(
+                crate::provider_transport::CODEX_ANONYMIZE_WORKSPACES_ENABLED_CONFIG_KEY
+                    .to_string(),
+                json!(enabled),
+            );
+        }
+    }
+
+    if let Some(mode_opt) = patch.request_country_mode {
+        let mode = match mode_opt {
+            Some(raw) if !raw.trim().is_empty() => {
+                crate::provider_transport::CodexRequestCountryMode::parse(raw)?
+            }
+            _ => crate::provider_transport::CodexRequestCountryMode::Passthrough,
+        };
+        if !is_codex && mode != crate::provider_transport::CodexRequestCountryMode::Passthrough {
+            return Err("codex_request_country_mode 仅适用于 provider_type=codex".to_string());
+        }
+        if is_codex {
+            let codex_config = ensure_codex_config_object(config_map)?;
+            codex_config.insert(
+                crate::provider_transport::CODEX_REQUEST_COUNTRY_MODE_CONFIG_KEY.to_string(),
+                json!(mode.as_str()),
+            );
+        }
+    }
+
+    if let Some(country_opt) = patch.request_country {
+        match country_opt.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(raw) => {
+                if !is_codex {
+                    return Err("codex_request_country 仅适用于 provider_type=codex".to_string());
+                }
+                let normalized = crate::provider_transport::validate_codex_country_code(
+                    raw,
+                    "codex_request_country",
+                )?;
+                let codex_config = ensure_codex_config_object(config_map)?;
+                codex_config.insert(
+                    crate::provider_transport::CODEX_REQUEST_COUNTRY_CONFIG_KEY.to_string(),
+                    json!(normalized),
+                );
+            }
+            None => {
+                if is_codex {
+                    if let Some(codex_config) = config_map
+                        .get_mut(crate::provider_transport::CODEX_FINGERPRINT_CONFIG_NAMESPACE)
+                        .and_then(Value::as_object_mut)
+                    {
+                        codex_config
+                            .remove(crate::provider_transport::CODEX_REQUEST_COUNTRY_CONFIG_KEY);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(align_opt) = patch.align_location_fields_enabled {
+        let Some(enabled) = align_opt else {
+            return Err("codex_align_location_fields_enabled 必须是布尔值".to_string());
+        };
+        if !is_codex && enabled {
+            return Err(
+                "codex_align_location_fields_enabled 仅适用于 provider_type=codex".to_string(),
+            );
+        }
+        if is_codex {
+            let codex_config = ensure_codex_config_object(config_map)?;
+            codex_config.insert(
+                crate::provider_transport::CODEX_ALIGN_LOCATION_FIELDS_ENABLED_CONFIG_KEY
+                    .to_string(),
+                json!(enabled),
+            );
+        }
+    }
+
+    if let Some(location_opt) = patch.location {
+        match location_opt {
+            Some(value) if !value.is_null() => {
+                if !is_codex {
+                    return Err("codex_location 仅适用于 provider_type=codex".to_string());
+                }
+                let validated = crate::provider_transport::validate_codex_request_location(value)?;
+                let codex_config = ensure_codex_config_object(config_map)?;
+                codex_config.insert(
+                    crate::provider_transport::CODEX_LOCATION_CONFIG_KEY.to_string(),
+                    serde_json::to_value(&validated)
+                        .map_err(|_| "codex_location 序列化失败".to_string())?,
+                );
+            }
+            _ => {
+                if is_codex {
+                    if let Some(codex_config) = config_map
+                        .get_mut(crate::provider_transport::CODEX_FINGERPRINT_CONFIG_NAMESPACE)
+                        .and_then(Value::as_object_mut)
+                    {
+                        codex_config.remove(crate::provider_transport::CODEX_LOCATION_CONFIG_KEY);
+                    }
+                }
+            }
+        }
+    }
+
+    if is_codex {
+        let config_value = Value::Object(config_map.clone());
+        let final_mode = crate::provider_transport::codex_request_country_mode(
+            provider_type,
+            Some(&config_value),
+        );
+        if final_mode == crate::provider_transport::CodexRequestCountryMode::Custom
+            && crate::provider_transport::codex_request_country(provider_type, Some(&config_value))
+                .is_none()
+        {
+            return Err(
+                "codex_request_country_mode 为 custom 时必须填写 2 位大写国家代码（例如 US）"
+                    .to_string(),
+            );
+        }
+    } else {
+        remove_codex_risk_config(config_map);
+    }
+
+    Ok(())
+}
+
+fn ensure_codex_config_object(
+    config_map: &mut Map<String, Value>,
+) -> Result<&mut Map<String, Value>, String> {
+    let codex_config = config_map
+        .entry(crate::provider_transport::CODEX_FINGERPRINT_CONFIG_NAMESPACE.to_string())
+        .or_insert_with(|| json!({}));
+    codex_config
+        .as_object_mut()
+        .ok_or_else(|| "config.codex 必须是 JSON 对象".to_string())
+}
+
+pub(in crate::handlers::admin::provider::write) fn remove_codex_risk_config(
+    config_map: &mut Map<String, Value>,
+) {
+    let namespace = crate::provider_transport::CODEX_FINGERPRINT_CONFIG_NAMESPACE;
+    let mut remove_namespace = false;
+    if let Some(codex_config) = config_map.get_mut(namespace).and_then(Value::as_object_mut) {
+        for key in [
+            crate::provider_transport::CODEX_FINGERPRINT_ENABLED_CONFIG_KEY,
+            crate::provider_transport::CODEX_ANONYMIZE_WORKSPACES_ENABLED_CONFIG_KEY,
+            crate::provider_transport::CODEX_REQUEST_COUNTRY_MODE_CONFIG_KEY,
+            crate::provider_transport::CODEX_REQUEST_COUNTRY_CONFIG_KEY,
+            crate::provider_transport::CODEX_ALIGN_LOCATION_FIELDS_ENABLED_CONFIG_KEY,
+            crate::provider_transport::CODEX_LOCATION_CONFIG_KEY,
+        ] {
+            codex_config.remove(key);
+        }
+        remove_namespace = codex_config.is_empty();
+    }
+    if remove_namespace {
+        config_map.remove(namespace);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -790,5 +979,85 @@ mod tests {
             ],
         )
         .is_ok());
+    }
+
+    #[test]
+    fn apply_codex_risk_config_persists_valid_settings_and_rejects_invalid_combinations() {
+        use super::{apply_codex_risk_config, CodexRiskConfigPatch};
+        use serde_json::Map;
+
+        let mut config = Map::new();
+        let location = json!({
+            "country": "us",
+            "region": "Ohio",
+            "city": "Piketon",
+            "timezone": "America/New_York"
+        });
+        apply_codex_risk_config(
+            "codex",
+            &mut config,
+            CodexRiskConfigPatch {
+                anonymize_workspaces_enabled: Some(Some(true)),
+                request_country_mode: Some(Some("follow_location")),
+                request_country: None,
+                align_location_fields_enabled: Some(Some(true)),
+                location: Some(Some(&location)),
+            },
+        )
+        .expect("valid codex risk settings");
+
+        assert_eq!(config["codex"]["anonymize_workspaces_enabled"], json!(true));
+        assert_eq!(
+            config["codex"]["request_country_mode"],
+            json!("follow_location")
+        );
+        assert_eq!(
+            config["codex"]["align_location_fields_enabled"],
+            json!(true)
+        );
+        assert_eq!(config["codex"]["location"]["country"], json!("US"));
+
+        // Custom mode without country code must fail.
+        let mut bad_custom = Map::new();
+        assert!(apply_codex_risk_config(
+            "codex",
+            &mut bad_custom,
+            CodexRiskConfigPatch {
+                anonymize_workspaces_enabled: None,
+                request_country_mode: Some(Some("custom")),
+                request_country: None,
+                align_location_fields_enabled: None,
+                location: None,
+            },
+        )
+        .is_err());
+
+        // Non-codex provider rejects enabling codex risk settings and strips stale keys.
+        assert!(apply_codex_risk_config(
+            "openai",
+            &mut config,
+            CodexRiskConfigPatch {
+                anonymize_workspaces_enabled: Some(Some(true)),
+                request_country_mode: None,
+                request_country: None,
+                align_location_fields_enabled: None,
+                location: None,
+            },
+        )
+        .is_err());
+
+        apply_codex_risk_config(
+            "openai",
+            &mut config,
+            CodexRiskConfigPatch {
+                anonymize_workspaces_enabled: None,
+                request_country_mode: None,
+                request_country: None,
+                align_location_fields_enabled: None,
+                location: None,
+            },
+        )
+        .expect("cleanup for non-codex succeeds");
+        assert!(config.get("codex").is_none());
     }
 }

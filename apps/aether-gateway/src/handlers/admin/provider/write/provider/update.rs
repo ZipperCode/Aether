@@ -294,6 +294,27 @@ pub(crate) async fn build_admin_update_provider_record(
             );
         }
     }
+    super::super::normalize::apply_codex_risk_config(
+        target_provider_type.as_str(),
+        &mut config_map,
+        super::super::normalize::CodexRiskConfigPatch {
+            anonymize_workspaces_enabled: fields
+                .contains("codex_anonymize_workspaces_enabled")
+                .then_some(payload.codex_anonymize_workspaces_enabled),
+            request_country_mode: fields
+                .contains("codex_request_country_mode")
+                .then_some(payload.codex_request_country_mode.as_deref()),
+            request_country: fields
+                .contains("codex_request_country")
+                .then_some(payload.codex_request_country.as_deref()),
+            align_location_fields_enabled: fields
+                .contains("codex_align_location_fields_enabled")
+                .then_some(payload.codex_align_location_fields_enabled),
+            location: fields
+                .contains("codex_location")
+                .then_some(payload.codex_location.as_ref()),
+        },
+    )?;
     if target_provider_type != "codex" {
         remove_codex_fingerprint_config(&mut config_map);
     }

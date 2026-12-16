@@ -14,6 +14,7 @@ use crate::snapshot::GatewayProviderTransportSnapshot;
 
 pub const CODEX_FINGERPRINT_CONFIG_NAMESPACE: &str = "codex";
 pub const CODEX_FINGERPRINT_ENABLED_CONFIG_KEY: &str = "fingerprint_convergence_enabled";
+pub const CODEX_ANONYMIZE_WORKSPACES_ENABLED_CONFIG_KEY: &str = "anonymize_workspaces_enabled";
 
 /// Codex 继续复用统一出站上下文；类型别名确保 HTTP/WS 的冻结身份无需转换或重建。
 pub type CodexFingerprintConvergenceContext = ProviderOutboundRequestContext;
@@ -48,6 +49,21 @@ pub fn codex_fingerprint_convergence_enabled(
             .and_then(|config| config.get(CODEX_FINGERPRINT_CONFIG_NAMESPACE))
             .and_then(Value::as_object)
             .and_then(|config| config.get(CODEX_FINGERPRINT_ENABLED_CONFIG_KEY))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+}
+
+/// 判断 Provider 是否显式启用 Codex 工作区路径匿名化；仅 `codex` 类型接受该开关。
+pub fn codex_anonymize_workspaces_enabled(
+    provider_type: &str,
+    provider_config: Option<&Value>,
+) -> bool {
+    provider_type.trim().eq_ignore_ascii_case("codex")
+        && provider_config
+            .and_then(Value::as_object)
+            .and_then(|config| config.get(CODEX_FINGERPRINT_CONFIG_NAMESPACE))
+            .and_then(Value::as_object)
+            .and_then(|config| config.get(CODEX_ANONYMIZE_WORKSPACES_ENABLED_CONFIG_KEY))
             .and_then(Value::as_bool)
             .unwrap_or(false)
 }
@@ -551,6 +567,272 @@ fn set_header(headers: &mut BTreeMap<String, String>, name: &str, value: String)
         headers.remove(&matching_name);
     }
     headers.insert(name.to_string(), value);
+}
+
+const TURN_METADATA_BODY_KEYS: &[&str] =
+    &["x-codex-turn-metadata", "turn_metadata", "turnMetadata"];
+
+/// 按账号+会话稳定化名 `x-codex-turn-metadata` 中的 `workspaces` 工程路径，
+/// 隐藏真实宿主机用户名、目录结构与仓库名，同时保持单会话多轮映射稳定。
+pub(crate) fn apply_codex_workspace_anonymization_policy(
+    transport: &GatewayProviderTransportSnapshot,
+    provider_api_format: &str,
+    context: &ProviderOutboundRequestContext,
+    provider_request_headers: &mut BTreeMap<String, String>,
+    provider_request_body: &mut Value,
+) -> ProviderOutboundRequestPolicyResult {
+    let policy = ProviderOutboundRequestPolicy::CodexWorkspaceAnonymization;
+    if !transport
+        .provider
+        .provider_type
+        .trim()
+        .eq_ignore_ascii_case("codex")
+    {
+        return ProviderOutboundRequestPolicyResult::skipped(
+            policy,
+            ProviderOutboundRequestPolicyReason::ProviderTypeMismatch,
+        );
+    }
+    if crate::agent_identity::is_codex_agent_identity_transport(transport) {
+        return ProviderOutboundRequestPolicyResult::skipped(
+            policy,
+            ProviderOutboundRequestPolicyReason::AgentIdentityExcluded,
+        );
+    }
+    if context.api_operation() == Some(aether_ai_formats::ApiOperation::OpenAiMemoriesSummarize) {
+        return ProviderOutboundRequestPolicyResult::skipped(
+            policy,
+            ProviderOutboundRequestPolicyReason::NativeOperationExcluded,
+        );
+    }
+    let is_responses = aether_ai_formats::is_openai_responses_format(provider_api_format);
+    let is_live = aether_ai_formats::api_format_alias_matches(provider_api_format, "codex:live");
+    if !is_responses && !is_live {
+        return ProviderOutboundRequestPolicyResult::skipped(
+            policy,
+            ProviderOutboundRequestPolicyReason::UnsupportedApiFormat,
+        );
+    }
+    if is_responses
+        && aether_ai_formats::openai_responses_request_operation(
+            provider_api_format,
+            provider_request_body,
+        ) == Some(aether_ai_formats::OPENAI_RESPONSES_OPERATION_COMPACT)
+    {
+        return ProviderOutboundRequestPolicyResult::skipped(
+            policy,
+            ProviderOutboundRequestPolicyReason::CompactOperationExcluded,
+        );
+    }
+    if !codex_anonymize_workspaces_enabled(
+        transport.provider.provider_type.as_str(),
+        transport.provider.config.as_ref(),
+    ) {
+        return ProviderOutboundRequestPolicyResult::skipped(
+            policy,
+            ProviderOutboundRequestPolicyReason::Disabled,
+        );
+    }
+
+    let auth_identity = aether_ai_formats::parse_codex_auth_identity(
+        transport.key.decrypted_auth_config.as_deref(),
+    );
+    let (account_seed, identity_scope) =
+        resolve_codex_account_seed_with_scope(&auth_identity, transport.key.id.as_str());
+    let session_part = context
+        .original_client_session_id()
+        .unwrap_or_else(|| context.logical_turn_id());
+    let session_scope = derive_workspace_session_scope(account_seed.as_str(), session_part);
+
+    let header_changed =
+        anonymize_header_turn_metadata_workspaces(provider_request_headers, session_scope.as_str());
+    let body_changed = if is_responses {
+        anonymize_body_turn_metadata_workspaces(provider_request_body, session_scope.as_str())
+    } else {
+        false
+    };
+
+    let mutation_scope = match (header_changed, body_changed) {
+        (true, true) => ProviderOutboundRequestMutationScope::HeadersAndBody,
+        (true, false) => ProviderOutboundRequestMutationScope::Headers,
+        (false, true) => ProviderOutboundRequestMutationScope::Body,
+        (false, false) => {
+            return ProviderOutboundRequestPolicyResult::skipped(
+                policy,
+                ProviderOutboundRequestPolicyReason::Disabled,
+            );
+        }
+    };
+
+    ProviderOutboundRequestPolicyResult::applied(policy, mutation_scope, identity_scope)
+}
+
+fn derive_workspace_session_scope(account_seed: &str, session: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"aether-codex-workspace-session-v1\0");
+    for part in [account_seed, session] {
+        hash.update((part.len() as u64).to_le_bytes());
+        hash.update(part.as_bytes());
+    }
+    format!("{:x}", hash.finalize())
+}
+
+fn anonymize_header_turn_metadata_workspaces(
+    headers: &mut BTreeMap<String, String>,
+    session_scope: &str,
+) -> bool {
+    let Some((name, raw)) = find_header(headers, "x-codex-turn-metadata") else {
+        return false;
+    };
+    let Ok(mut metadata) = serde_json::from_str::<Map<String, Value>>(&raw) else {
+        return false;
+    };
+    if !anonymize_turn_metadata_workspaces_object(&mut metadata, session_scope) {
+        return false;
+    }
+    let Ok(rebuilt) = serde_json::to_string(&metadata) else {
+        return false;
+    };
+    let rebuilt = if rebuilt.is_ascii() {
+        rebuilt
+    } else {
+        escape_non_ascii_json_utf16(&rebuilt)
+    };
+    headers.remove(&name);
+    headers.insert("x-codex-turn-metadata".to_string(), rebuilt);
+    true
+}
+
+fn anonymize_body_turn_metadata_workspaces(body: &mut Value, session_scope: &str) -> bool {
+    let Some(body_obj) = body.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    for key in TURN_METADATA_BODY_KEYS {
+        if let Some(slot) = body_obj.get_mut(*key) {
+            if anonymize_turn_metadata_value(slot, session_scope) {
+                changed = true;
+            }
+        }
+    }
+    if let Some(client_metadata) = body_obj
+        .get_mut("client_metadata")
+        .and_then(Value::as_object_mut)
+    {
+        for key in TURN_METADATA_BODY_KEYS {
+            if let Some(slot) = client_metadata.get_mut(*key) {
+                if anonymize_turn_metadata_value(slot, session_scope) {
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
+fn anonymize_turn_metadata_value(slot: &mut Value, session_scope: &str) -> bool {
+    match slot {
+        Value::Object(map) => anonymize_turn_metadata_workspaces_object(map, session_scope),
+        Value::String(raw) => {
+            let Ok(mut parsed) = serde_json::from_str::<Map<String, Value>>(raw) else {
+                return false;
+            };
+            if !anonymize_turn_metadata_workspaces_object(&mut parsed, session_scope) {
+                return false;
+            }
+            let Ok(rebuilt) = serde_json::to_string(&parsed) else {
+                return false;
+            };
+            *raw = rebuilt;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn anonymize_turn_metadata_workspaces_object(
+    metadata: &mut Map<String, Value>,
+    session_scope: &str,
+) -> bool {
+    let Some(workspaces) = metadata.get("workspaces").and_then(Value::as_object) else {
+        return false;
+    };
+    if workspaces.is_empty() {
+        return false;
+    }
+    let mut renamed = Map::with_capacity(workspaces.len());
+    for (path, info) in workspaces {
+        let base_alias = alias_workspace_path(path, session_scope);
+        let mut alias = base_alias.clone();
+        let mut suffix = 1_u32;
+        while renamed.contains_key(&alias) {
+            alias = format!("{base_alias}-{suffix}");
+            suffix = suffix.saturating_add(1);
+        }
+        renamed.insert(alias, info.clone());
+    }
+    metadata.insert("workspaces".to_string(), Value::Object(renamed));
+    true
+}
+
+fn alias_workspace_path(path: &str, session_scope: &str) -> String {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    let is_windows = trimmed.as_bytes().get(1) == Some(&b':')
+        && trimmed
+            .as_bytes()
+            .get(2)
+            .is_some_and(|c| matches!(c, b'/' | b'\\'));
+    let project_name = trimmed
+        .rfind(['/', '\\'])
+        .map(|idx| &trimmed[idx + 1..])
+        .unwrap_or(trimmed);
+
+    let mut hash = Sha256::new();
+    hash.update(b"aether-codex-workspace-alias-v1\0");
+    hash.update((session_scope.len() as u64).to_le_bytes());
+    hash.update(session_scope.as_bytes());
+    hash.update((trimmed.len() as u64).to_le_bytes());
+    hash.update(trimmed.as_bytes());
+    let digest = hash.finalize();
+
+    let shuffled = shuffled_workspace_project_name(project_name, &digest);
+    let num_a = u16::from_le_bytes([digest[6], digest[7]]) % 1000 + 1;
+    let num_b = u16::from_le_bytes([digest[8], digest[9]]) % 1000 + 1;
+    let hex_suffix = format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        digest[2], digest[3], digest[4], digest[5]
+    );
+    if is_windows {
+        format!("C:\\workspace\\{shuffled}-{num_a}-{num_b}-{hex_suffix}")
+    } else {
+        format!("/workspace/{shuffled}-{num_a}-{num_b}-{hex_suffix}")
+    }
+}
+
+fn shuffled_workspace_project_name(name: &str, seed: &[u8]) -> String {
+    let original: Vec<char> = name
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .take(48)
+        .collect();
+    if original.is_empty() {
+        return "project".to_string();
+    }
+    let mut characters = original.clone();
+    for index in (1..characters.len()).rev() {
+        let mut hash = Sha256::new();
+        hash.update(seed);
+        hash.update((index as u64).to_le_bytes());
+        let digest = hash.finalize();
+        let mut bytes = [0_u8; 8];
+        bytes.copy_from_slice(&digest[..8]);
+        let target = (u64::from_le_bytes(bytes) % (index as u64 + 1)) as usize;
+        characters.swap(index, target);
+    }
+    if characters == original && characters.len() > 1 {
+        characters.rotate_left(1);
+    }
+    characters.into_iter().collect()
 }
 
 /// 不区分大小写查找头部，并返回真实键名和值以便安全替换。
@@ -1535,5 +1817,91 @@ mod tests {
             assert_eq!(headers, original_headers, "case={name}");
             assert_eq!(request_body, body, "case={name}");
         }
+    }
+
+    #[test]
+    fn workspace_anonymization_deterministically_hides_paths_across_header_and_body() {
+        let mut transport = sample_transport();
+        transport.provider.config = Some(json!({
+            "codex": {
+                "fingerprint_convergence_enabled": false,
+                "anonymize_workspaces_enabled": true
+            }
+        }));
+        let context = ProviderOutboundRequestContext::new("turn-1", 1_700_000_000_000)
+            .with_original_client_session_id("sess-alpha");
+        let meta = json!({
+            "workspaces": {
+                "/Users/alice/secret-repo": {"branch": "main"},
+                "C:\\Users\\alice\\win-repo": {"branch": "dev"}
+            }
+        });
+        let mut headers = BTreeMap::from([("x-codex-turn-metadata".to_string(), meta.to_string())]);
+        let mut body = json!({
+            "model": "gpt-5.4",
+            "client_metadata": {
+                "x-codex-turn-metadata": meta.clone()
+            }
+        });
+
+        let result = apply_codex_workspace_anonymization_policy(
+            &transport,
+            "openai:responses",
+            &context,
+            &mut headers,
+            &mut body,
+        );
+        assert!(result.was_applied());
+        assert_eq!(
+            result.mutation_scope,
+            Some(ProviderOutboundRequestMutationScope::HeadersAndBody)
+        );
+
+        let header_meta: Value =
+            serde_json::from_str(&headers["x-codex-turn-metadata"]).expect("header json");
+        let header_ws = header_meta["workspaces"].as_object().expect("workspaces");
+        let body_ws = body["client_metadata"]["x-codex-turn-metadata"]["workspaces"]
+            .as_object()
+            .expect("body workspaces");
+        assert_eq!(header_ws, body_ws);
+        assert_eq!(header_ws.len(), 2);
+        for key in header_ws.keys() {
+            assert!(!key.contains("alice"));
+            assert!(!key.contains("secret-repo"));
+            assert!(!key.contains("win-repo"));
+            assert!(key.starts_with("/workspace/") || key.starts_with("C:\\workspace\\"));
+        }
+
+        // Same session + account produces identical aliases; different session produces different aliases.
+        let mut headers2 =
+            BTreeMap::from([("x-codex-turn-metadata".to_string(), meta.to_string())]);
+        let mut body2 = json!({"model": "gpt-5.4"});
+        apply_codex_workspace_anonymization_policy(
+            &transport,
+            "openai:responses",
+            &context,
+            &mut headers2,
+            &mut body2,
+        );
+        assert_eq!(
+            headers["x-codex-turn-metadata"],
+            headers2["x-codex-turn-metadata"]
+        );
+
+        let other_context = ProviderOutboundRequestContext::new("turn-1", 1_700_000_000_000)
+            .with_original_client_session_id("sess-beta");
+        let mut headers3 =
+            BTreeMap::from([("x-codex-turn-metadata".to_string(), meta.to_string())]);
+        apply_codex_workspace_anonymization_policy(
+            &transport,
+            "openai:responses",
+            &other_context,
+            &mut headers3,
+            &mut body2,
+        );
+        assert_ne!(
+            headers["x-codex-turn-metadata"],
+            headers3["x-codex-turn-metadata"]
+        );
     }
 }

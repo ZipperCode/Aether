@@ -795,7 +795,7 @@ fn should_failover_local_upstream_status(
     status_code >= 500 || status_code >= 400 && retry_client_errors_by_default
 }
 
-fn local_error_response_has_cyber_policy_code(response_text: Option<&str>) -> bool {
+pub(crate) fn local_error_response_has_cyber_policy_code(response_text: Option<&str>) -> bool {
     let Some(response_text) = response_text else {
         return false;
     };

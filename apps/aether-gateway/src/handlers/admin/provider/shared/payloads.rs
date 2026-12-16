@@ -210,6 +210,16 @@ pub(crate) struct AdminProviderCreateRequest {
     #[serde(default)]
     pub(crate) codex_fingerprint_convergence_enabled: Option<bool>,
     #[serde(default)]
+    pub(crate) codex_anonymize_workspaces_enabled: Option<bool>,
+    #[serde(default)]
+    pub(crate) codex_request_country_mode: Option<String>,
+    #[serde(default)]
+    pub(crate) codex_request_country: Option<String>,
+    #[serde(default)]
+    pub(crate) codex_align_location_fields_enabled: Option<bool>,
+    #[serde(default)]
+    pub(crate) codex_location: Option<serde_json::Value>,
+    #[serde(default)]
     pub(crate) responses_websocket_enabled: Option<bool>,
     #[serde(default)]
     pub(crate) is_active: Option<bool>,
@@ -272,6 +282,16 @@ pub(crate) struct AdminProviderUpdateRequest {
     pub(crate) keep_priority_on_conversion: Option<bool>,
     #[serde(default)]
     pub(crate) codex_fingerprint_convergence_enabled: Option<bool>,
+    #[serde(default)]
+    pub(crate) codex_anonymize_workspaces_enabled: Option<bool>,
+    #[serde(default)]
+    pub(crate) codex_request_country_mode: Option<String>,
+    #[serde(default)]
+    pub(crate) codex_request_country: Option<String>,
+    #[serde(default)]
+    pub(crate) codex_align_location_fields_enabled: Option<bool>,
+    #[serde(default)]
+    pub(crate) codex_location: Option<serde_json::Value>,
     #[serde(default)]
     pub(crate) responses_websocket_enabled: Option<bool>,
     #[serde(default)]

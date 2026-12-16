@@ -296,7 +296,14 @@ where
 
     /// 为同步执行按路由预算延迟派生下一次同 Key 尝试，预算耗尽时返回空。
     async fn next_same_key_retry(&self, attempt: &T) -> Result<Option<T>, Self::Error> {
-        Ok(crate::orchestration::next_same_key_retry_attempt(attempt))
+        let next = crate::orchestration::next_same_key_retry_attempt(attempt);
+        if next.is_some() && is_codex_attempt(attempt) {
+            tokio::time::sleep(crate::orchestration::codex_same_key_retry_jitter(
+                crate::orchestration::random_jitter_sample(),
+            ))
+            .await;
+        }
+        Ok(next)
     }
 
     async fn record_attempt_failed(&self, attempt: &T) -> Result<(), Self::Error> {
@@ -1016,6 +1023,14 @@ fn log_provider_transfer_limit_reached(
     );
 }
 
+fn is_codex_attempt<Attempt: AiExecutionAttempt>(attempt: &Attempt) -> bool {
+    attempt
+        .report_context_ref()
+        .and_then(|report| report.pointer("/local_failover_policy/provider_type"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("codex"))
+}
+
 async fn codex_quota_blocks_http_attempt<Attempt: AiExecutionAttempt>(
     state: &AppState,
     attempt: &Attempt,
@@ -1025,7 +1040,7 @@ async fn codex_quota_blocks_http_attempt<Attempt: AiExecutionAttempt>(
         .and_then(|report| report.pointer("/local_failover_policy/provider_type"))
         .and_then(serde_json::Value::as_str);
     let plan = attempt.execution_plan();
-    match crate::orchestration::codex_quota_breaker_blocks_candidate(
+    let quota_blocked = match crate::orchestration::codex_quota_breaker_blocks_candidate(
         state,
         provider_type,
         Some(&plan.key_id),
@@ -1036,6 +1051,23 @@ async fn codex_quota_blocks_http_attempt<Attempt: AiExecutionAttempt>(
         Ok(blocked) => blocked,
         Err(error) => {
             crate::orchestration::log_codex_quota_breaker_check_failure(&error);
+            false
+        }
+    };
+    if quota_blocked {
+        return true;
+    }
+    match crate::orchestration::codex_cyber_policy_blocks_candidate(
+        state,
+        provider_type,
+        Some(&plan.key_id),
+        attempt.report_context_ref(),
+    )
+    .await
+    {
+        Ok(blocked) => blocked,
+        Err(error) => {
+            crate::orchestration::log_codex_cyber_policy_exclusion_error("check", &error);
             false
         }
     }
@@ -1380,7 +1412,14 @@ where
 
     /// 为流式执行按路由预算延迟派生下一次同 Key 尝试，预算耗尽时返回空。
     async fn next_same_key_retry(&self, attempt: &T) -> Result<Option<T>, Self::Error> {
-        Ok(crate::orchestration::next_same_key_retry_attempt(attempt))
+        let next = crate::orchestration::next_same_key_retry_attempt(attempt);
+        if next.is_some() && is_codex_attempt(attempt) {
+            tokio::time::sleep(crate::orchestration::codex_same_key_retry_jitter(
+                crate::orchestration::random_jitter_sample(),
+            ))
+            .await;
+        }
+        Ok(next)
     }
 
     async fn record_attempt_failed(&self, attempt: &T) -> Result<(), Self::Error> {

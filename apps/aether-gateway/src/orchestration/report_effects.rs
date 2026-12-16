@@ -570,6 +570,14 @@ async fn apply_local_sync_report_effect(state: &AppState, payload: &GatewaySyncR
         }
     }
     if (200..300).contains(&payload.status_code) {
+        if let Err(err) = super::clear_codex_cyber_policy_session_exclusions(
+            state,
+            payload.report_context.as_ref(),
+        )
+        .await
+        {
+            super::log_codex_cyber_policy_exclusion_error("clear", &err);
+        }
         if let Err(err) = sync_codex_quota_from_response_headers(
             state,
             payload.report_context.as_ref(),
@@ -659,6 +667,16 @@ async fn apply_local_stream_report_effect(state: &AppState, payload: &GatewayStr
             false
         }
     };
+    if (200..300).contains(&payload.status_code) {
+        if let Err(err) = super::clear_codex_cyber_policy_session_exclusions(
+            state,
+            payload.report_context.as_ref(),
+        )
+        .await
+        {
+            super::log_codex_cyber_policy_exclusion_error("clear", &err);
+        }
+    }
     if !websocket_quota_seen {
         if (200..300).contains(&payload.status_code) {
             if let Err(err) = sync_codex_quota_from_response_headers(

@@ -100,6 +100,8 @@ impl ProviderOutboundRequestContext {
 #[serde(rename_all = "snake_case")]
 pub enum ProviderOutboundRequestPolicy {
     CodexFingerprintConvergence,
+    CodexWorkspaceAnonymization,
+    CodexLocationAlignment,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,7 +227,21 @@ pub fn apply_provider_outbound_request_policies(
         return Vec::new();
     }
 
-    vec![
+    // 终态出站边界再次确保不向 Codex 上游泄漏跨账号遥测与设备证明头。
+    provider_request_headers.retain(|name, _| {
+        !matches!(
+            name.trim().to_ascii_lowercase().as_str(),
+            "traceparent"
+                | "tracestate"
+                | "sentry-trace"
+                | "baggage"
+                | "x-oai-attestation"
+                | "x-oai-is"
+                | "x-oai-is-update"
+        )
+    });
+
+    let mut results = vec![
         crate::codex_fingerprint::apply_codex_fingerprint_convergence_policy(
             transport,
             provider_api_format,
@@ -233,7 +249,38 @@ pub fn apply_provider_outbound_request_policies(
             provider_request_headers,
             provider_request_body,
         ),
-    ]
+    ];
+
+    if crate::codex_fingerprint::codex_anonymize_workspaces_enabled(
+        transport.provider.provider_type.as_str(),
+        transport.provider.config.as_ref(),
+    ) {
+        results.push(
+            crate::codex_fingerprint::apply_codex_workspace_anonymization_policy(
+                transport,
+                provider_api_format,
+                context,
+                provider_request_headers,
+                provider_request_body,
+            ),
+        );
+    }
+
+    if crate::codex_location::codex_location_policy_configured(
+        transport.provider.provider_type.as_str(),
+        transport.provider.config.as_ref(),
+    ) {
+        results.push(
+            crate::codex_location::apply_codex_location_alignment_policy(
+                transport,
+                provider_api_format,
+                context,
+                provider_request_body,
+            ),
+        );
+    }
+
+    results
 }
 
 fn canonical_required_value(value: String, field: &str) -> String {

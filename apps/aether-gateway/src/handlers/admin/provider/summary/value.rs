@@ -224,6 +224,27 @@ pub(crate) fn build_admin_provider_summary_value(
             &provider.provider_type,
             provider.config.as_ref(),
         ),
+        "codex_anonymize_workspaces_enabled": crate::provider_transport::codex_anonymize_workspaces_enabled(
+            &provider.provider_type,
+            provider.config.as_ref(),
+        ),
+        "codex_request_country_mode": crate::provider_transport::codex_request_country_mode(
+            &provider.provider_type,
+            provider.config.as_ref(),
+        )
+        .as_str(),
+        "codex_request_country": crate::provider_transport::codex_request_country(
+            &provider.provider_type,
+            provider.config.as_ref(),
+        ),
+        "codex_align_location_fields_enabled": crate::provider_transport::codex_align_location_fields_enabled(
+            &provider.provider_type,
+            provider.config.as_ref(),
+        ),
+        "codex_location": crate::provider_transport::codex_configured_location(
+            &provider.provider_type,
+            provider.config.as_ref(),
+        ),
         "responses_websocket_enabled": responses_websocket_adapter(&provider.provider_type, provider.config.as_ref()).is_some(),
         "ops_quota_alert_enabled": ops_quota_alert_enabled,
         "created_at": endpoint_timestamp_or_now(provider.created_at_unix_ms, now_unix_secs),

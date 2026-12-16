@@ -62,13 +62,22 @@ pub(crate) fn spawn_model_fetch_worker(state: AppState) -> Option<tokio::task::J
                 info!("gateway model fetch startup disabled");
             }
 
-            let mut interval = tokio::time::interval(Duration::from_secs(
-                model_fetch_interval_minutes().saturating_mul(60),
-            ));
+            let base_interval =
+                Duration::from_secs(model_fetch_interval_minutes().saturating_mul(60));
+            let mut interval = tokio::time::interval(base_interval);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             interval.tick().await;
             loop {
                 interval.tick().await;
+                if base_interval >= Duration::from_secs(5) {
+                    let jitter = crate::orchestration::periodic_refresh_jitter(
+                        crate::orchestration::random_jitter_sample(),
+                        base_interval,
+                    );
+                    if !jitter.is_zero() {
+                        tokio::time::sleep(jitter).await;
+                    }
+                }
                 if let Err(err) = run_model_fetch_cycle(&state, "tick").await {
                     warn!(
                         error = %safe_model_fetch_error(&err.clone().into_message()),

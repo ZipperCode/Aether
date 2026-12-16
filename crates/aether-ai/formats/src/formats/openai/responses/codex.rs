@@ -1979,6 +1979,18 @@ pub fn apply_codex_openai_special_headers(
 
     remove_btree_header(provider_request_headers, "chatgpt-account-id");
     remove_btree_header(provider_request_headers, "x-openai-fedramp");
+    // 剥离跨账号客户端遥测与设备证明头，避免下游宿主或原账号指纹透传到上游。
+    for header in [
+        "traceparent",
+        "tracestate",
+        "sentry-trace",
+        "baggage",
+        "x-oai-attestation",
+        "x-oai-is",
+        "x-oai-is-update",
+    ] {
+        remove_btree_header(provider_request_headers, header);
+    }
     if let Some(account_id) = auth_identity.account_id {
         provider_request_headers.insert("chatgpt-account-id".to_string(), account_id);
     }
@@ -4361,5 +4373,47 @@ mod tests {
             provider_request_body["tool_choice"],
             json!({"type": "function", "name": "shell"})
         );
+    }
+
+    #[test]
+    fn codex_special_headers_strip_cross_account_telemetry_and_attestation_headers() {
+        let mut headers = std::collections::BTreeMap::from([
+            ("traceparent".to_string(), "00-abc-def-01".to_string()),
+            ("TraceState".to_string(), "vendor=1".to_string()),
+            ("sentry-trace".to_string(), "123-456-1".to_string()),
+            ("baggage".to_string(), "sentry-environment=prod".to_string()),
+            ("x-oai-attestation".to_string(), "att-token".to_string()),
+            ("x-oai-is".to_string(), "is-token".to_string()),
+            ("x-oai-is-update".to_string(), "1".to_string()),
+            ("x-custom-keep".to_string(), "ok".to_string()),
+        ]);
+        let body = json!({"model": "gpt-5.4"});
+        let incoming = http::HeaderMap::new();
+
+        apply_codex_openai_special_headers(
+            &mut headers,
+            &body,
+            &incoming,
+            "codex",
+            "openai:responses",
+            None,
+            None,
+        );
+
+        for stripped in [
+            "traceparent",
+            "TraceState",
+            "sentry-trace",
+            "baggage",
+            "x-oai-attestation",
+            "x-oai-is",
+            "x-oai-is-update",
+        ] {
+            assert!(
+                !headers.keys().any(|k| k.eq_ignore_ascii_case(stripped)),
+                "header {stripped} should be stripped"
+            );
+        }
+        assert_eq!(headers.get("x-custom-keep").map(String::as_str), Some("ok"));
     }
 }

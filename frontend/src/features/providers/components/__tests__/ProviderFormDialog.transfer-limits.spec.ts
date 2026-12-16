@@ -410,5 +410,55 @@ describe('ProviderFormDialog provider types', () => {
 
     const payload = endpointMocks.createProvider.mock.calls[0]?.[0]
     expect(payload).not.toHaveProperty('codex_fingerprint_convergence_enabled')
+    expect(payload).not.toHaveProperty('codex_anonymize_workspaces_enabled')
+    expect(payload).not.toHaveProperty('codex_request_country_mode')
+  })
+
+  it('submits Codex workspace anonymization and egress location alignment settings', async () => {
+    mountDialog(makeProvider({
+      provider_type: 'codex',
+      codex_fingerprint_convergence_enabled: true,
+      codex_anonymize_workspaces_enabled: false,
+      codex_request_country_mode: 'passthrough',
+      codex_align_location_fields_enabled: false,
+      codex_location: null,
+    }))
+    await settle()
+
+    document.body.querySelector<HTMLButtonElement>('#codex-anonymize-workspaces')?.click()
+    document.body.querySelector<HTMLButtonElement>('#codex-align-location-fields')?.click()
+    await nextTick()
+
+    const countryModeSelect = [...document.body.querySelectorAll<HTMLSelectElement>('select')]
+      .find(select => select.querySelector('option[value="follow_location"]'))
+    if (!countryModeSelect) throw new Error('Missing codex request country mode select')
+    countryModeSelect.value = 'follow_location'
+    countryModeSelect.dispatchEvent(new Event('change', { bubbles: true }))
+    await nextTick()
+
+    await setInput('#codex-location-country', 'us')
+    await setInput('#codex-location-region', 'Ohio')
+    await setInput('#codex-location-city', 'Piketon')
+    await setInput('#codex-location-timezone', 'America/New_York')
+
+    clickButton('保存')
+    await settle()
+
+    expect(endpointMocks.updateProvider).toHaveBeenCalledWith(
+      'provider-1',
+      expect.objectContaining({
+        provider_type: 'codex',
+        codex_anonymize_workspaces_enabled: true,
+        codex_request_country_mode: 'follow_location',
+        codex_request_country: null,
+        codex_align_location_fields_enabled: true,
+        codex_location: {
+          country: 'US',
+          region: 'Ohio',
+          city: 'Piketon',
+          timezone: 'America/New_York',
+        },
+      }),
+    )
   })
 })

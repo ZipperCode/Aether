@@ -2,6 +2,8 @@ import client from '../client'
 import { buildCacheKey, cache, cachedRequest, dedupedRequest } from '@/utils/cache'
 import type {
   ClaudeCodeAdvancedConfig,
+  CodexRequestCountryMode,
+  CodexRequestLocation,
   FailoverRulesConfig,
   PoolAdvancedConfig,
   ProviderConfig,
@@ -53,6 +55,11 @@ function normalizeProviderSummary(
     chat_pii_redaction: normalizeChatPiiRedactionProvider(provider.chat_pii_redaction),
     pool_advanced: normalizePoolAdvanced(provider.pool_advanced),
     codex_fingerprint_convergence_enabled: provider.codex_fingerprint_convergence_enabled ?? false,
+    codex_anonymize_workspaces_enabled: provider.codex_anonymize_workspaces_enabled ?? false,
+    codex_request_country_mode: provider.codex_request_country_mode ?? 'passthrough',
+    codex_request_country: provider.codex_request_country ?? null,
+    codex_align_location_fields_enabled: provider.codex_align_location_fields_enabled ?? false,
+    codex_location: provider.codex_location ?? null,
     kiro_simulated_cache_enabled: provider.kiro_simulated_cache_enabled ?? false,
     max_transfer_count: provider.max_transfer_count ?? 0,
     max_transfer_timeout_seconds: provider.max_transfer_timeout_seconds ?? 0,
@@ -132,6 +139,11 @@ export type ProviderUpdatePayload = Partial<{
   is_active: boolean
   claude_code_advanced: ClaudeCodeAdvancedConfig | null
   codex_fingerprint_convergence_enabled: boolean
+  codex_anonymize_workspaces_enabled: boolean
+  codex_request_country_mode: CodexRequestCountryMode
+  codex_request_country: string | null
+  codex_align_location_fields_enabled: boolean
+  codex_location: CodexRequestLocation | null
   pool_advanced: PoolAdvancedConfig | null
   failover_rules: FailoverRulesConfig | null
   config: ProviderConfig | null
@@ -185,6 +197,11 @@ export async function createProvider(
     proxy?: ProxyConfig | null
     claude_code_advanced?: ClaudeCodeAdvancedConfig | null
     codex_fingerprint_convergence_enabled?: boolean
+    codex_anonymize_workspaces_enabled?: boolean
+    codex_request_country_mode?: CodexRequestCountryMode
+    codex_request_country?: string | null
+    codex_align_location_fields_enabled?: boolean
+    codex_location?: CodexRequestLocation | null
     pool_advanced?: PoolAdvancedConfig | null
     failover_rules?: FailoverRulesConfig | null
     config?: ProviderConfig | null

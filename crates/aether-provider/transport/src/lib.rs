@@ -8,6 +8,7 @@ mod capabilities;
 pub mod claude_code;
 pub mod client_identity;
 mod codex_fingerprint;
+mod codex_location;
 pub mod conversion;
 mod diagnostics;
 pub mod gemini_cli;
@@ -68,8 +69,17 @@ pub use capabilities::{
 };
 pub use codex_fingerprint::{
     apply_codex_fingerprint_convergence, apply_codex_fingerprint_convergence_with_context,
-    codex_fingerprint_convergence_enabled, CodexFingerprintConvergenceContext,
+    codex_anonymize_workspaces_enabled, codex_fingerprint_convergence_enabled,
+    CodexFingerprintConvergenceContext, CODEX_ANONYMIZE_WORKSPACES_ENABLED_CONFIG_KEY,
     CODEX_FINGERPRINT_CONFIG_NAMESPACE, CODEX_FINGERPRINT_ENABLED_CONFIG_KEY,
+};
+pub use codex_location::{
+    codex_align_location_fields_enabled, codex_configured_location,
+    codex_location_policy_configured, codex_request_country, codex_request_country_mode,
+    resolve_codex_request_location, validate_codex_country_code, validate_codex_request_location,
+    CodexRequestCountryMode, CodexRequestLocation, CODEX_ALIGN_LOCATION_FIELDS_ENABLED_CONFIG_KEY,
+    CODEX_LOCATION_CONFIG_KEY, CODEX_REQUEST_COUNTRY_CONFIG_KEY,
+    CODEX_REQUEST_COUNTRY_MODE_CONFIG_KEY,
 };
 pub use conversion::{
     candidate_common_transport_skip_reason, candidate_transport_pair_skip_reason,

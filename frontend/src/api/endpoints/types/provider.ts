@@ -188,8 +188,26 @@ export interface ChatPiiRedactionProviderConfig {
   enabled: boolean
 }
 
+export type CodexRequestCountryMode =
+  | 'passthrough'
+  | 'default_null'
+  | 'follow_location'
+  | 'custom'
+
+export interface CodexRequestLocation {
+  country: string
+  region: string
+  city: string
+  timezone: string
+}
+
 export interface CodexProviderConfig {
   fingerprint_convergence_enabled?: boolean
+  anonymize_workspaces_enabled?: boolean
+  request_country_mode?: CodexRequestCountryMode
+  request_country?: string | null
+  align_location_fields_enabled?: boolean
+  location?: CodexRequestLocation | null
   [key: string]: unknown
 }
 
@@ -1012,6 +1030,11 @@ export interface ProviderWithEndpointsSummary {
   ops_configured: boolean  // 是否配置了扩展操作（余额监控等）
   ops_architecture_id?: string  // 扩展操作使用的架构 ID（如 cubence, anyrouter）
   codex_fingerprint_convergence_enabled?: boolean
+  codex_anonymize_workspaces_enabled?: boolean
+  codex_request_country_mode?: CodexRequestCountryMode
+  codex_request_country?: string | null
+  codex_align_location_fields_enabled?: boolean
+  codex_location?: CodexRequestLocation | null
   kiro_simulated_cache_enabled?: boolean
   responses_websocket_enabled?: boolean
   ops_quota_alert_enabled?: boolean

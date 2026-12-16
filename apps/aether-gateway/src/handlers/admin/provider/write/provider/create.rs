@@ -168,6 +168,17 @@ pub(crate) async fn build_admin_create_provider_record(
             );
         }
     }
+    super::super::normalize::apply_codex_risk_config(
+        provider_type.as_str(),
+        &mut config_map,
+        super::super::normalize::CodexRiskConfigPatch {
+            anonymize_workspaces_enabled: payload.codex_anonymize_workspaces_enabled.map(Some),
+            request_country_mode: payload.codex_request_country_mode.as_deref().map(Some),
+            request_country: payload.codex_request_country.as_deref().map(Some),
+            align_location_fields_enabled: payload.codex_align_location_fields_enabled.map(Some),
+            location: payload.codex_location.as_ref().map(Some),
+        },
+    )?;
     if provider_type != "codex" {
         remove_codex_fingerprint_config(&mut config_map);
     }

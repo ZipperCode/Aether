@@ -506,6 +506,22 @@ fn apply_provider_outbound_request_policies_to_decision(
     let Some(serde_json::Value::Object(report_context)) = decision.report_context.as_mut() else {
         return;
     };
+    if transport
+        .provider
+        .provider_type
+        .trim()
+        .eq_ignore_ascii_case("codex")
+    {
+        if let Some(session_hash) = context
+            .original_client_session_id()
+            .and_then(crate::orchestration::codex_cyber_session_hash_for_client_session)
+        {
+            report_context.insert(
+                crate::orchestration::CODEX_CYBER_SESSION_HASH_REPORT_FIELD.to_string(),
+                serde_json::Value::String(session_hash),
+            );
+        }
+    }
     report_context.insert(
         "provider_outbound_policies".to_string(),
         serde_json::json!({
