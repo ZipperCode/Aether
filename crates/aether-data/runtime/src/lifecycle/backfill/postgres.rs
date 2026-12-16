@@ -1,5 +1,12 @@
 use std::collections::{HashMap, HashSet};
 
+use aether_data_contracts::repository::usage::{
+    extract_provider_model_from_response_capture, extract_provider_model_from_response_headers,
+    read_decompressed_usage_json,
+};
+use flate2::read::GzDecoder;
+use futures_util::TryStreamExt;
+use serde_json::Value;
 use sqlx::{
     migrate::{Migrate, MigrateError, Migrator},
     query, query_scalar, Connection, PgConnection, PgPool, Row,
@@ -11,6 +18,7 @@ use super::types::PendingBackfillInfo;
 // Historical backfill manifests must remain available after they are applied;
 // deployed databases retain their versions for startup compatibility checks.
 static BACKFILL_MIGRATOR: Migrator = sqlx::migrate!("./backfills/postgres");
+const USAGE_RESPONSE_MODELS_VERSION: i64 = 20261216010000;
 
 const SCHEMA_BACKFILLS_TABLE_EXISTS_SQL: &str =
     "SELECT to_regclass('public.schema_backfills') IS NOT NULL";
@@ -130,6 +138,9 @@ async fn run_backfills_locked(conn: &mut PgConnection) -> Result<(), MigrateErro
         let mut tx = conn.begin().await?;
         let started_at = std::time::Instant::now();
         sqlx::raw_sql(&backfill.sql).execute(&mut *tx).await?;
+        if backfill.version == USAGE_RESPONSE_MODELS_VERSION {
+            backfill_usage_response_models(&mut tx).await?;
+        }
         let elapsed_ms = i64::try_from(started_at.elapsed().as_millis()).unwrap_or(i64::MAX);
         query(INSERT_APPLIED_BACKFILL_SQL)
             .bind(backfill.version)
@@ -151,6 +162,65 @@ async fn run_backfills_locked(conn: &mut PgConnection) -> Result<(), MigrateErro
     }
 
     info!(pending_backfills = 0, "database backfills complete");
+    Ok(())
+}
+
+// The manifest opens a cursor in this transaction. Stream the bodies one at a time;
+// only request IDs and extracted names are retained for the batched UPDATE.
+async fn backfill_usage_response_models(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    let mut updated = 0;
+    let mut unreadable = 0;
+    let mut ids = Vec::<String>::new();
+    let mut models = Vec::new();
+    loop {
+        // Same batch size as PostgreSQL pending usage writes.
+        let mut rows = query("FETCH FORWARD 128 FROM usage_response_models").fetch(&mut *conn);
+        let mut fetched = false;
+        while let Some(row) = rows.try_next().await? {
+            fetched = true;
+            let format: Option<&str> = row.try_get("provider_format")?;
+            let mut body: Option<Value> = row.try_get("response_body")?;
+            if let (None, Some(bytes)) = (&body, row.try_get::<Option<&[u8]>, _>("payload_gzip")?) {
+                body = read_decompressed_usage_json(GzDecoder::new(bytes))
+                    .ok()
+                    .and_then(|json| serde_json::from_slice(&json).ok());
+                if body.is_none() {
+                    unreadable += 1;
+                }
+            }
+            let headers: Option<Value> = row.try_get("response_headers")?;
+            let model = extract_provider_model_from_response_capture(body.as_ref(), None, format)
+                .or_else(|| extract_provider_model_from_response_headers(headers.as_ref(), format));
+            if let Some(model) = model.filter(|name| !name.chars().any(char::is_control)) {
+                ids.push(row.try_get("request_id")?);
+                models.push(model);
+            }
+        }
+        drop(rows);
+        if !fetched {
+            break;
+        }
+        if ids.is_empty() {
+            continue;
+        }
+        updated += query(
+            r#"UPDATE public.usage u
+               SET request_metadata = (COALESCE(NULLIF(u.request_metadata::jsonb, 'null'::jsonb), '{}'::jsonb)
+                   || jsonb_build_object('provider_response_model', recovered.model))::json
+               FROM unnest($1::text[], $2::text[]) AS recovered(request_id, model)
+               WHERE u.request_id = recovered.request_id
+                 AND NULLIF(btrim(u.request_metadata->>'provider_response_model'), '') IS NULL"#,
+        )
+        .bind(&ids)
+        .bind(&models)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+        ids.clear();
+        models.clear();
+    }
+    query("CLOSE usage_response_models").execute(conn).await?;
+    info!(updated, unreadable, "backfilled upstream response models");
     Ok(())
 }
 

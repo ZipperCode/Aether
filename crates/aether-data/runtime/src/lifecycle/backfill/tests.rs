@@ -39,7 +39,8 @@ fn pending_backfills_from_applied_returns_all_versions_when_none_applied() {
             20260505120000,
             20260517012000,
             20260716010000,
-            20260722140744
+            20260722140744,
+            20261216010000
         ]
     );
 }
@@ -61,7 +62,8 @@ fn pending_backfills_from_applied_skips_versions_already_applied() {
             20260505120000,
             20260517012000,
             20260716010000,
-            20260722140744
+            20260722140744,
+            20261216010000
         ]
     );
 }
@@ -77,6 +79,78 @@ fn corrected_legacy_backfill_is_not_requeued_after_application() {
     .collect::<Vec<_>>();
 
     assert!(!pending_versions.contains(&LEGACY_SYNC_ENABLED_ACTIVE_FLAGS_VERSION));
+}
+
+#[tokio::test]
+async fn backfill_recovers_only_reported_upstream_models() {
+    use aether_data_postgres::cleanup::compress_usage_json_value;
+    use serde_json::json;
+
+    let Some(server) = ManagedPostgresServer::try_start().await.unwrap() else {
+        return;
+    };
+    let pool = PgPool::connect(server.database_url()).await.unwrap();
+    prepare_database_for_startup(&pool).await.unwrap();
+    let codex = compress_usage_json_value(&json!({"chunks":[{
+        "type":"codex.response.metadata", "headers":{"openai-model":"codex-real"}
+    }]}))
+    .unwrap();
+    let gemini =
+        compress_usage_json_value(&json!({"response":{"modelVersion":"gemini-real"}})).unwrap();
+    query(r#"INSERT INTO public.usage
+        (id, request_id, provider_name, model, target_model, endpoint_api_format, response_body,
+         response_body_compressed, request_metadata, client_response_body)
+        SELECT name, name, name, 'requested', 'mapped', format, body::json, gzip, metadata::json,
+               '{"model":"client-rewrite"}'::json
+        FROM (VALUES
+          ('codex', 'openai:responses', NULL, NULL::bytea, '{"other":42}'),
+          ('claude', 'claude:messages', '{"message":{"model":"claude-real"}}', NULL, NULL),
+          ('gemini', 'gemini:generate_content', NULL, $1, NULL),
+          ('stream', 'openai:responses', '{"chunks":[{"type":"response.created","response":{"model":"early"}},
+             {"type":"response.completed","response":{"model":"terminal"}}]}', NULL, NULL),
+          ('header', 'openai:responses', NULL, NULL, NULL),
+          ('missing', 'openai:responses', NULL, NULL, NULL),
+          ('existing', 'openai:responses', '{"model":"ignored"}', NULL, '{"provider_response_model":"original"}'),
+          ('truncated', 'openai:responses', '{"model":"partial"}', NULL, NULL)
+        ) AS fixtures(name, format, body, gzip, metadata)"#)
+        .bind(gemini).execute(&pool).await.unwrap();
+    query(r#"INSERT INTO public.usage_http_audits
+        (request_id, response_headers, response_body_state, response_body_ref) VALUES
+        ('codex', '{"openai-model":"header-fallback"}', 'reference', 'usage://request/codex/response_body'),
+        ('header', '{"OpenAI-Model":"header-real"}', 'none', NULL),
+        ('truncated', NULL, 'truncated', NULL)"#).execute(&pool).await.unwrap();
+    query(
+        r#"INSERT INTO public.usage_body_blobs(body_ref, request_id, body_field, payload_gzip)
+        VALUES ('usage://request/codex/response_body','codex','response_body',$1)"#,
+    )
+    .bind(codex)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    run_backfills(&pool).await.unwrap();
+    run_backfills(&pool).await.unwrap();
+    let models: serde_json::Value = query_scalar(
+        r#"SELECT json_object_agg(request_id,
+        request_metadata->>'provider_response_model') FROM public.usage"#,
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        models,
+        json!({
+            "codex":"codex-real", "claude":"claude-real", "gemini":"gemini-real", "stream":"terminal",
+            "header":"header-real", "missing":null, "existing":"original", "truncated":null
+        })
+    );
+    let other: String = query_scalar(
+        "SELECT request_metadata->>'other' FROM public.usage WHERE request_id='codex'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(other, "42");
 }
 
 #[tokio::test]
@@ -215,7 +289,7 @@ async fn run_backfills_rebuilds_stats_and_records_execution() {
     let pending_before = pending_backfills(&pool)
         .await
         .expect("pending backfills should load");
-    assert_eq!(pending_before.len(), 7);
+    assert_eq!(pending_before.len(), 8);
     assert_eq!(pending_before[0].version, 20260422110000);
     assert_eq!(pending_before[1].version, 20260422120000);
     assert_eq!(pending_before[2].version, 20260504120000);
@@ -223,6 +297,7 @@ async fn run_backfills_rebuilds_stats_and_records_execution() {
     assert_eq!(pending_before[4].version, 20260517012000);
     assert_eq!(pending_before[5].version, 20260716010000);
     assert_eq!(pending_before[6].version, 20260722140744);
+    assert_eq!(pending_before[7].version, 20261216010000);
 
     run_backfills(&pool)
         .await
@@ -247,7 +322,8 @@ async fn run_backfills_rebuilds_stats_and_records_execution() {
             20260505120000,
             20260517012000,
             20260716010000,
-            20260722140744
+            20260722140744,
+            20261216010000
         ]
     );
 
@@ -921,5 +997,5 @@ ORDER BY total_tokens
         .fetch_one(&pool)
         .await
         .expect("backfill count should load");
-    assert_eq!(applied_count, 7);
+    assert_eq!(applied_count, 8);
 }
