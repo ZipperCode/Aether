@@ -235,9 +235,28 @@ pub(crate) fn normalize_pool_advanced_config(
     match value {
         serde_json::Value::Null => Ok(None),
         // `pool_advanced: {}` still means "enable pool mode with defaults".
-        serde_json::Value::Object(map) => {
+        serde_json::Value::Object(mut map) => {
             if let Some(settings) = map.get("antigravity") {
                 validate_antigravity_advanced_config(settings)?;
+            }
+            if let Some(settings) = map.get("duty_schedule") {
+                if !settings.is_null() {
+                    let normalized =
+                        aether_provider_pool::validate_pool_duty_schedule_config(settings)?;
+                    let serialized = serde_json::to_value(normalized)
+                        .map_err(|err| format!("pool_advanced.duty_schedule 序列化失败: {err}"))?;
+                    map.insert("duty_schedule".to_string(), serialized);
+                }
+            }
+            if let Some(settings) = map.get("error_protection") {
+                if !settings.is_null() {
+                    let normalized =
+                        aether_provider_pool::validate_pool_error_protection_config(settings)?;
+                    let serialized = serde_json::to_value(normalized).map_err(|err| {
+                        format!("pool_advanced.error_protection 序列化失败: {err}")
+                    })?;
+                    map.insert("error_protection".to_string(), serialized);
+                }
             }
             Ok(Some(serde_json::Value::Object(map)))
         }
@@ -1059,5 +1078,50 @@ mod tests {
         )
         .expect("cleanup for non-codex succeeds");
         assert!(config.get("codex").is_none());
+    }
+
+    #[test]
+    fn normalize_pool_advanced_validates_duty_schedule_and_error_protection() {
+        let valid = normalize_pool_advanced_config(Some(json!({
+            "duty_schedule": {
+                "enabled": true,
+                "timezone": "Asia/Shanghai",
+                "off_shift_behavior": "hard_exclude",
+                "shifts": [{ "id": "day", "start_minute": 540, "end_minute": 1320 }],
+                "daily_usage_limit_percent": 80
+            },
+            "error_protection": {
+                "enabled": true,
+                "rules": [{
+                    "id": "r1",
+                    "name": "Risk 403",
+                    "enabled": true,
+                    "status_codes": [403],
+                    "error_code_patterns": ["risk_hold"],
+                    "message_patterns": [],
+                    "cooldown_seconds": 600,
+                    "auto_probe_recovery": true
+                }]
+            }
+        })))
+        .expect("valid duty schedule and error protection should normalize")
+        .expect("normalized object");
+        assert_eq!(valid["duty_schedule"]["timezone"], "Asia/Shanghai");
+        assert_eq!(
+            valid["error_protection"]["rules"][0]["cooldown_seconds"],
+            600
+        );
+
+        assert!(normalize_pool_advanced_config(Some(json!({
+            "duty_schedule": { "enabled": true, "timezone": "Not/A_Zone" }
+        })))
+        .is_err());
+        assert!(normalize_pool_advanced_config(Some(json!({
+            "error_protection": {
+                "enabled": true,
+                "rules": [{ "enabled": true, "cooldown_seconds": 600 }]
+            }
+        })))
+        .is_err());
     }
 }

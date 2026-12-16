@@ -575,6 +575,12 @@ async fn clear_codex_risk_breaker_from_report_context(
     {
         super::log_codex_risk_breaker_error("clear_on_success", &err);
     }
+    let provider_id = report_context
+        .and_then(|ctx| ctx.get("provider_id"))
+        .and_then(Value::as_str);
+    if let Err(err) = super::clear_pool_error_freeze(state, provider_id, key_id.as_deref()).await {
+        super::log_pool_error_protection_error("clear_on_success", &err);
+    }
 }
 
 async fn apply_local_sync_report_effect(state: &AppState, payload: &GatewaySyncReportRequest) {

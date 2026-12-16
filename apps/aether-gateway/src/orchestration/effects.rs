@@ -392,6 +392,7 @@ struct PoolFeedbackContext {
     provider_type: String,
     pool_config: AdminProviderPoolConfig,
     sticky_session_token: Option<String>,
+    error_protection: Option<aether_provider_pool::PoolErrorProtectionConfig>,
 }
 
 #[derive(Debug, Clone)]
@@ -1480,11 +1481,19 @@ async fn resolve_pool_feedback_context(
 
     let sticky_session_token = pool_feedback_request_body(plan, context.report_context)
         .and_then(extract_pool_sticky_session_token);
+    let error_protection = aether_provider_pool::parse_pool_error_protection_config(
+        transport
+            .provider
+            .config
+            .as_ref()
+            .and_then(|cfg| cfg.get("pool_advanced")),
+    );
 
     Some(PoolFeedbackContext {
         provider_type: transport.provider.provider_type.clone(),
         pool_config,
         sticky_session_token,
+        error_protection,
     })
 }
 
@@ -2219,10 +2228,32 @@ async fn record_pool_error_effect(
     if antigravity && effect.status_code == 409 {
         return;
     }
+    let error_protection_frozen = if !(is_codex && (codex_cf_challenge || codex_cf_empty_404)) {
+        match super::evaluate_and_freeze_pool_error_protection(
+            state,
+            pool_context.error_protection.as_ref(),
+            &context.plan.provider_id,
+            &context.plan.key_id,
+            effect.status_code,
+            effect.error_body,
+        )
+        .await
+        {
+            Ok(matched) => matched.is_some(),
+            Err(err) => {
+                super::log_pool_error_protection_error("freeze", &err);
+                false
+            }
+        }
+    } else {
+        false
+    };
+
     let antigravity_forbidden = antigravity && effect.status_code == 403;
     let antigravity_rate_limit = antigravity && effect.status_code == 429;
     if !antigravity_forbidden
         && !antigravity_rate_limit
+        && !error_protection_frozen
         && !(is_codex && (codex_cf_challenge || codex_cf_empty_404))
         && terminal_error_reason.is_none()
         && !local_candidate_failure_should_record_pool_error(
@@ -2252,6 +2283,8 @@ async fn record_pool_error_effect(
         (Some(PoolMemberHardState::Cooldown), -150)
     } else if is_codex && codex_cf_empty_404 {
         (Some(PoolMemberHardState::Cooldown), -100)
+    } else if error_protection_frozen {
+        (Some(PoolMemberHardState::Cooldown), -150)
     } else if antigravity_forbidden
         && resolve_local_oauth_invalid_reason(
             &pool_context.provider_type,

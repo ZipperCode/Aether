@@ -2232,6 +2232,7 @@ pub(crate) fn spawn_pool_quota_probe_worker(
                         "gateway pool quota probe worker tick failed"
                     );
                 }
+                let _ = crate::orchestration::run_pool_error_freeze_recovery_once(&state).await;
             }
         },
     ))

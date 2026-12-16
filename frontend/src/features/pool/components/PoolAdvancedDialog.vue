@@ -643,6 +643,226 @@
           </div>
         </div>
       </section>
+
+      <!-- 值班排班与日耗上限 -->
+      <section class="space-y-4 rounded-xl border border-border/70 bg-background/80 p-4">
+        <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+          <div class="space-y-1">
+            <h4 class="text-sm font-semibold">
+              {{ t('ui.poolDutySchedule') }}
+            </h4>
+            <p class="text-xs leading-5 text-muted-foreground">
+              {{ t('ui.poolDutyScheduleDesc') }}
+            </p>
+          </div>
+          <Switch
+            id="pool-duty-schedule-enabled"
+            :model-value="dutyForm.enabled"
+            class="shrink-0"
+            @update:model-value="(v: boolean) => dutyForm.enabled = v"
+          />
+        </div>
+
+        <div
+          v-if="dutyForm.enabled"
+          class="space-y-4 rounded-xl border border-dashed border-primary/25 bg-primary/5 p-4"
+        >
+          <div class="grid gap-3 sm:grid-cols-3">
+            <div class="space-y-1.5">
+              <Label for="pool-duty-timezone">{{ t('ui.poolDutyTimezone') }}</Label>
+              <Input
+                id="pool-duty-timezone"
+                :model-value="dutyForm.timezone"
+                placeholder="Asia/Shanghai"
+                @update:model-value="(v) => dutyForm.timezone = String(v)"
+              />
+            </div>
+            <div class="space-y-1.5">
+              <Label for="pool-duty-off-shift-behavior">{{ t('ui.poolDutyOffShiftBehavior') }}</Label>
+              <select
+                id="pool-duty-off-shift-behavior"
+                v-model="dutyForm.off_shift_behavior"
+                class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              >
+                <option value="hard_exclude">{{ t('ui.poolDutyOffShiftHardExclude') }}</option>
+                <option value="soft_penalty">{{ t('ui.poolDutyOffShiftSoftPenalty') }}</option>
+              </select>
+            </div>
+            <div class="space-y-1.5">
+              <Label for="pool-duty-daily-limit">{{ t('ui.poolDutyDailyUsageLimitPercent') }}</Label>
+              <Input
+                id="pool-duty-daily-limit"
+                :model-value="dutyForm.daily_usage_limit_percent ?? ''"
+                type="number"
+                min="1"
+                max="100"
+                :placeholder="t('ui.emptyUnlimited')"
+                @update:model-value="(v) => dutyForm.daily_usage_limit_percent = parseNum(v) ?? null"
+              />
+            </div>
+          </div>
+
+          <div class="space-y-2">
+            <div class="flex items-center justify-between">
+              <Label>{{ t('ui.poolDutyShifts') }}</Label>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                @click="addDutyShift"
+              >
+                {{ t('ui.poolDutyAddShift') }}
+              </Button>
+            </div>
+            <div
+              v-for="(shift, idx) in dutyForm.shifts"
+              :key="shift.id || idx"
+              class="grid items-end gap-2 sm:grid-cols-[1fr_1fr_auto]"
+            >
+              <div class="space-y-1">
+                <Label :for="`pool-duty-shift-start-${idx}`" class="text-xs text-muted-foreground">{{ t('ui.poolDutyShiftStart') }}</Label>
+                <Input
+                  :id="`pool-duty-shift-start-${idx}`"
+                  :model-value="shift.start"
+                  type="time"
+                  @update:model-value="(v) => shift.start = String(v)"
+                />
+              </div>
+              <div class="space-y-1">
+                <Label :for="`pool-duty-shift-end-${idx}`" class="text-xs text-muted-foreground">{{ t('ui.poolDutyShiftEnd') }}</Label>
+                <Input
+                  :id="`pool-duty-shift-end-${idx}`"
+                  :model-value="shift.end"
+                  type="time"
+                  @update:model-value="(v) => shift.end = String(v)"
+                />
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                @click="removeDutyShift(idx)"
+              >
+                {{ t('ui.poolDutyRemoveShift') }}
+              </Button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 异常自动冻结与探活恢复 -->
+      <section class="space-y-4 rounded-xl border border-border/70 bg-background/80 p-4">
+        <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+          <div class="space-y-1">
+            <h4 class="text-sm font-semibold">
+              {{ t('ui.poolErrorProtection') }}
+            </h4>
+            <p class="text-xs leading-5 text-muted-foreground">
+              {{ t('ui.poolErrorProtectionDesc') }}
+            </p>
+          </div>
+          <Switch
+            id="pool-error-protection-enabled"
+            :model-value="errorProtectionForm.enabled"
+            class="shrink-0"
+            @update:model-value="(v: boolean) => errorProtectionForm.enabled = v"
+          />
+        </div>
+
+        <div
+          v-if="errorProtectionForm.enabled"
+          class="space-y-3 rounded-xl border border-dashed border-primary/25 bg-primary/5 p-4"
+        >
+          <div class="flex justify-end">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              @click="addErrorProtectionRule"
+            >
+              {{ t('ui.poolErrorProtectionAddRule') }}
+            </Button>
+          </div>
+
+          <div
+            v-for="(rule, idx) in errorProtectionForm.rules"
+            :key="rule.id || idx"
+            class="space-y-3 rounded-lg border border-border/60 bg-background/80 p-3"
+          >
+            <div class="grid gap-3 sm:grid-cols-3">
+              <div class="space-y-1">
+                <Label :for="`pool-ep-name-${idx}`">{{ t('ui.poolErrorProtectionRuleName') }}</Label>
+                <Input
+                  :id="`pool-ep-name-${idx}`"
+                  :model-value="rule.name"
+                  placeholder="Risk 403"
+                  @update:model-value="(v) => rule.name = String(v)"
+                />
+              </div>
+              <div class="space-y-1">
+                <Label :for="`pool-ep-status-${idx}`">{{ t('ui.poolErrorProtectionStatusCodes') }}</Label>
+                <Input
+                  :id="`pool-ep-status-${idx}`"
+                  :model-value="rule.status_codes_text"
+                  placeholder="403, 429"
+                  @update:model-value="(v) => rule.status_codes_text = String(v)"
+                />
+              </div>
+              <div class="space-y-1">
+                <Label :for="`pool-ep-cooldown-${idx}`">{{ t('ui.poolErrorProtectionCooldownSeconds') }}</Label>
+                <Input
+                  :id="`pool-ep-cooldown-${idx}`"
+                  :model-value="rule.cooldown_seconds"
+                  type="number"
+                  min="30"
+                  max="86400"
+                  @update:model-value="(v) => rule.cooldown_seconds = parseNum(v) ?? 600"
+                />
+              </div>
+            </div>
+
+            <div class="grid gap-3 sm:grid-cols-2">
+              <div class="space-y-1">
+                <Label :for="`pool-ep-codes-${idx}`">{{ t('ui.poolErrorProtectionErrorCodes') }}</Label>
+                <Input
+                  :id="`pool-ep-codes-${idx}`"
+                  :model-value="rule.error_codes_text"
+                  placeholder="account_suspended, risk_blocked"
+                  @update:model-value="(v) => rule.error_codes_text = String(v)"
+                />
+              </div>
+              <div class="space-y-1">
+                <Label :for="`pool-ep-messages-${idx}`">{{ t('ui.poolErrorProtectionMessagePatterns') }}</Label>
+                <Input
+                  :id="`pool-ep-messages-${idx}`"
+                  :model-value="rule.message_patterns_text"
+                  placeholder="temporarily restricted"
+                  @update:model-value="(v) => rule.message_patterns_text = String(v)"
+                />
+              </div>
+            </div>
+
+            <div class="flex items-center justify-between gap-2">
+              <label class="flex items-center gap-2 text-xs text-muted-foreground">
+                <Switch
+                  :id="`pool-ep-probe-${idx}`"
+                  :model-value="rule.auto_probe_recovery"
+                  @update:model-value="(v: boolean) => rule.auto_probe_recovery = v"
+                />
+                <span>{{ t('ui.poolErrorProtectionAutoProbe') }}</span>
+              </label>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                @click="removeErrorProtectionRule(idx)"
+              >
+                {{ t('ui.poolErrorProtectionRemoveRule') }}
+              </Button>
+            </div>
+          </div>
+        </div>
+      </section>
     </div>
 
     <template #footer>
@@ -682,6 +902,7 @@ import {
 } from '@/features/pool/utils/poolAdvancedDialog'
 import type {
   PoolAdvancedConfig,
+  PoolOffShiftBehavior,
   ClaudeCodeAdvancedConfig,
   ProviderWithEndpointsSummary,
 } from '@/api/endpoints/types/provider'
@@ -771,6 +992,90 @@ const claudeForm = ref<ClaudeFormState>({
   cli_only_enabled: false,
 })
 
+interface DutyShiftFormItem {
+  id: string
+  start: string
+  end: string
+}
+
+const dutyForm = ref({
+  enabled: false,
+  timezone: 'Asia/Shanghai',
+  off_shift_behavior: 'hard_exclude' as PoolOffShiftBehavior,
+  daily_usage_limit_percent: null as number | null,
+  shifts: [] as DutyShiftFormItem[],
+})
+
+interface ErrorProtectionRuleFormItem {
+  id: string
+  name: string
+  enabled: boolean
+  status_codes_text: string
+  error_codes_text: string
+  message_patterns_text: string
+  cooldown_seconds: number
+  auto_probe_recovery: boolean
+}
+
+const errorProtectionForm = ref({
+  enabled: false,
+  rules: [] as ErrorProtectionRuleFormItem[],
+})
+
+function formatMinutesToHHMM(totalMinutes: number): string {
+  const clamped = Math.max(0, Math.min(1439, Math.floor(totalMinutes)))
+  const hh = String(Math.floor(clamped / 60)).padStart(2, '0')
+  const mm = String(clamped % 60).padStart(2, '0')
+  return `${hh}:${mm}`
+}
+
+function parseHHMMToMinutes(value: string): number {
+  const [hRaw, mRaw] = value.split(':')
+  const h = Number(hRaw)
+  const m = Number(mRaw)
+  if (!Number.isFinite(h) || !Number.isFinite(m)) return 0
+  return Math.max(0, Math.min(1439, Math.floor(h) * 60 + Math.floor(m)))
+}
+
+function splitCommaPatterns(text: string): string[] {
+  return text.split(',').map(item => item.trim()).filter(Boolean)
+}
+
+function parseStatusCodes(text: string): number[] {
+  return splitCommaPatterns(text)
+    .map(token => Number(token))
+    .filter(code => Number.isInteger(code) && code >= 400 && code <= 599)
+}
+
+function addDutyShift(): void {
+  dutyForm.value.shifts.push({
+    id: `shift-${dutyForm.value.shifts.length + 1}`,
+    start: '09:00',
+    end: '22:00',
+  })
+}
+
+function removeDutyShift(index: number): void {
+  dutyForm.value.shifts.splice(index, 1)
+}
+
+function addErrorProtectionRule(): void {
+  errorProtectionForm.value.rules.push({
+    id: `rule-${errorProtectionForm.value.rules.length + 1}`,
+    name: '',
+    enabled: true,
+    status_codes_text: '403, 429',
+    error_codes_text: '',
+    message_patterns_text: '',
+    cooldown_seconds: 600,
+    auto_probe_recovery: true,
+  })
+}
+
+function removeErrorProtectionRule(index: number): void {
+  errorProtectionForm.value.rules.splice(index, 1)
+}
+
 function parseNum(v: string | number): number | undefined {
   if (v === '' || v === null || v === undefined) return undefined
   const n = Number(v)
@@ -857,6 +1162,34 @@ watch([() => props.modelValue, () => props.providerId], ([open]) => {
     auto_publish_discovered_models: cfg?.auto_publish_discovered_models === true,
   }
 
+  const duty = cfg?.duty_schedule
+  dutyForm.value = {
+    enabled: duty?.enabled === true,
+    timezone: duty?.timezone?.trim() || 'Asia/Shanghai',
+    off_shift_behavior: duty?.off_shift_behavior === 'soft_penalty' ? 'soft_penalty' : 'hard_exclude',
+    daily_usage_limit_percent: duty?.daily_usage_limit_percent ?? null,
+    shifts: (duty?.shifts ?? []).map((shift, idx) => ({
+      id: shift.id || `shift-${idx + 1}`,
+      start: formatMinutesToHHMM(shift.start_minute),
+      end: formatMinutesToHHMM(shift.end_minute),
+    })),
+  }
+
+  const ep = cfg?.error_protection
+  errorProtectionForm.value = {
+    enabled: ep?.enabled === true,
+    rules: (ep?.rules ?? []).map((rule, idx) => ({
+      id: rule.id || `rule-${idx + 1}`,
+      name: rule.name || '',
+      enabled: rule.enabled !== false,
+      status_codes_text: (rule.status_codes ?? []).join(', '),
+      error_codes_text: (rule.error_code_patterns ?? []).join(', '),
+      message_patterns_text: (rule.message_patterns ?? []).join(', '),
+      cooldown_seconds: rule.cooldown_seconds ?? 600,
+      auto_probe_recovery: rule.auto_probe_recovery !== false,
+    })),
+  }
+
   const cc = props.currentClaudeConfig
   claudeForm.value = {
     session_control_enabled: cc?.max_sessions !== null,
@@ -933,6 +1266,34 @@ async function handleSave() {
         tos_pause_seconds: Number(antigravityForm.value.tos_pause_seconds),
         short_retry_max_delay_ms: Number(antigravityForm.value.short_retry_max_delay_ms),
         identity_neutralization_rules: antigravityForm.value.identity_neutralization_rules.map(rule => ({ ...rule })),
+      }
+    }
+    if (dutyForm.value.enabled || latestAdvanced?.duty_schedule) {
+      poolAdvanced.duty_schedule = {
+        enabled: dutyForm.value.enabled,
+        timezone: dutyForm.value.timezone.trim() || 'Asia/Shanghai',
+        off_shift_behavior: dutyForm.value.off_shift_behavior,
+        shifts: dutyForm.value.shifts.map((shift, idx) => ({
+          id: shift.id || `shift-${idx + 1}`,
+          start_minute: parseHHMMToMinutes(shift.start),
+          end_minute: parseHHMMToMinutes(shift.end),
+        })),
+        daily_usage_limit_percent: dutyForm.value.daily_usage_limit_percent ?? null,
+      }
+    }
+    if (errorProtectionForm.value.enabled || latestAdvanced?.error_protection) {
+      poolAdvanced.error_protection = {
+        enabled: errorProtectionForm.value.enabled,
+        rules: errorProtectionForm.value.rules.map((rule, idx) => ({
+          id: rule.id || `rule-${idx + 1}`,
+          name: rule.name.trim() || `rule-${idx + 1}`,
+          enabled: rule.enabled,
+          status_codes: parseStatusCodes(rule.status_codes_text),
+          error_code_patterns: splitCommaPatterns(rule.error_codes_text),
+          message_patterns: splitCommaPatterns(rule.message_patterns_text),
+          cooldown_seconds: Number(rule.cooldown_seconds) || 600,
+          auto_probe_recovery: rule.auto_probe_recovery,
+        })),
       }
     }
     const payload: Parameters<typeof updateProvider>[1] = {

@@ -2214,6 +2214,8 @@ async fn read_pool_catalog_key_contexts_by_id(
     let mut key_ids = Vec::new();
     let mut provider_type_by_key_id = BTreeMap::<String, String>::new();
     let mut reserve_minimum_quota_key_ids = BTreeSet::new();
+    let mut duty_schedule_by_key_id =
+        BTreeMap::<String, aether_provider_pool::PoolDutyScheduleConfig>::new();
 
     for candidate in candidates.iter() {
         let Some(pool_config) = effective_pool_config
@@ -2225,6 +2227,20 @@ async fn read_pool_catalog_key_contexts_by_id(
         let key_id = candidate.candidate.key_id.clone();
         if pool_config.reserve_minimum_quota {
             reserve_minimum_quota_key_ids.insert(key_id.clone());
+        }
+        if !duty_schedule_by_key_id.contains_key(&key_id) {
+            if let Some(duty) = aether_provider_pool::parse_pool_duty_schedule_config(
+                candidate
+                    .transport
+                    .provider
+                    .config
+                    .as_ref()
+                    .and_then(|cfg| cfg.get("pool_advanced")),
+            ) {
+                if duty.enabled {
+                    duty_schedule_by_key_id.insert(key_id.clone(), duty);
+                }
+            }
         }
         if let Entry::Vacant(entry) = provider_type_by_key_id.entry(key_id.clone()) {
             entry.insert(candidate.transport.provider.provider_type.clone());
@@ -2364,8 +2380,18 @@ async fn read_pool_catalog_key_contexts_by_id(
                 provider_type.as_str(),
                 provider_model_name,
             ));
-        context.quota_exhausted |= reserve_reached;
-        context.quota_hard_blocked |= reserve_reached;
+        let duty_blocked = duty_schedule_by_key_id.get(&key.id).is_some_and(|duty| {
+            let used_percent =
+                aether_provider_pool::extract_key_daily_used_percent(key.status_snapshot.as_ref());
+            aether_provider_pool::evaluate_pool_duty_schedule(
+                duty,
+                used_percent,
+                chrono::Utc::now(),
+            )
+            .hard_excludes_candidate()
+        });
+        context.quota_exhausted |= reserve_reached || duty_blocked;
+        context.quota_hard_blocked |= reserve_reached || duty_blocked;
         contexts.insert(key.id.clone(), context);
     }
     (contexts, keys_by_id, resolution_skipped)

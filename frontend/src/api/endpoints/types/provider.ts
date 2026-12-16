@@ -896,6 +896,38 @@ export interface AntigravityAdvancedConfig {
   identity_neutralization_rules?: Array<{ match: string, replacement: string }>
 }
 
+export type PoolOffShiftBehavior = 'hard_exclude' | 'soft_penalty'
+
+export interface PoolDutyShift {
+  id: string
+  start_minute: number
+  end_minute: number
+}
+
+export interface PoolDutyScheduleConfig {
+  enabled: boolean
+  timezone: string
+  off_shift_behavior: PoolOffShiftBehavior
+  shifts: PoolDutyShift[]
+  daily_usage_limit_percent?: number | null
+}
+
+export interface PoolErrorProtectionRule {
+  id: string
+  name: string
+  enabled: boolean
+  status_codes: number[]
+  error_code_patterns: string[]
+  message_patterns: string[]
+  cooldown_seconds: number
+  auto_probe_recovery: boolean
+}
+
+export interface PoolErrorProtectionConfig {
+  enabled: boolean
+  rules: PoolErrorProtectionRule[]
+}
+
 export interface PoolAdvancedConfig {
   // deprecated: hidden from pool advanced dialog, retained for backward-compatible reads
   global_priority?: number | null
@@ -946,6 +978,8 @@ export interface PoolAdvancedConfig {
   auto_remove_quota_exhausted_keys?: boolean
   auto_publish_discovered_models?: boolean
   antigravity?: AntigravityAdvancedConfig
+  duty_schedule?: PoolDutyScheduleConfig | null
+  error_protection?: PoolErrorProtectionConfig | null
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

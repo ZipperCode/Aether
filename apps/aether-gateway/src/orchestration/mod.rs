@@ -18,6 +18,7 @@ mod effects;
 mod health;
 mod oauth_error;
 mod policy;
+mod pool_error_protection;
 mod recovery;
 mod report_effects;
 
@@ -105,6 +106,11 @@ pub(crate) use self::policy::{
     routing_execution_policy_from_report_context, LocalFailoverPolicy, LocalFailoverRegexRule,
     ResponsesWebSocketAdapter, PROVIDER_KEY_CREDENTIAL_FINGERPRINT_REPORT_FIELD,
     RESPONSES_WEBSOCKET_CONFIG_KEY, ROUTING_EXECUTION_POLICY_REPORT_FIELD,
+};
+pub(crate) use self::pool_error_protection::{
+    clear_pool_error_freeze, evaluate_and_freeze_pool_error_protection,
+    log_pool_error_protection_error, pool_error_freeze_blocks_candidate,
+    run_pool_error_freeze_recovery_once,
 };
 pub(crate) use self::recovery::{
     analyze_local_failover, analyze_local_transport_error, apply_provider_failure_disposition,

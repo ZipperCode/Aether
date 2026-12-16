@@ -1,5 +1,7 @@
 mod background_limiter;
 mod capability;
+mod duty;
+mod error_protection;
 mod plan;
 mod presets;
 mod provider;
@@ -15,6 +17,18 @@ pub use background_limiter::OfficialProviderBackgroundLimiter;
 pub use capability::{
     ProviderPoolCapabilities, ProviderPoolCapability, ProviderQuotaHealthTransition,
     ProviderQuotaServingPolicy,
+};
+pub use duty::{
+    evaluate_pool_duty_schedule, extract_key_daily_used_percent, parse_pool_duty_schedule_config,
+    validate_pool_duty_schedule_config, PoolDutyScheduleConfig, PoolDutyShift, PoolDutyStatus,
+    PoolOffShiftBehavior, MAX_POOL_DUTY_SHIFTS, POOL_DUTY_SCHEDULE_CONFIG_KEY,
+};
+pub use error_protection::{
+    match_pool_error_protection, parse_pool_error_protection_config,
+    validate_pool_error_protection_config, PoolErrorProtectionConfig, PoolErrorProtectionRule,
+    DEFAULT_POOL_ERROR_FREEZE_COOLDOWN_SECS, MAX_POOL_ERROR_FREEZE_COOLDOWN_SECS,
+    MAX_POOL_ERROR_PROTECTION_RULES, MIN_POOL_ERROR_FREEZE_COOLDOWN_SECS,
+    POOL_ERROR_PROTECTION_CONFIG_KEY,
 };
 pub use plan::{derive_oauth_plan_type, derive_plan_tier, normalize_provider_plan_tier};
 pub use presets::{

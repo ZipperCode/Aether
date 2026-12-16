@@ -620,11 +620,12 @@ async fn read_provider_quota_block_map(
     Ok(quota_blocks)
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct ProviderPoolState {
     pool_enabled: bool,
     skip_exhausted_accounts: bool,
     reserve_minimum_quota: bool,
+    duty_schedule: Option<aether_provider_pool::PoolDutyScheduleConfig>,
 }
 
 async fn read_provider_pool_state_map(
@@ -662,12 +663,15 @@ async fn read_provider_pool_state_map(
                 .and_then(|value| value.get("reserve_minimum_quota"))
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
+            let duty_schedule =
+                aether_provider_pool::parse_pool_duty_schedule_config(pool_advanced);
             (
                 provider.id,
                 ProviderPoolState {
                     pool_enabled: pool_advanced.is_some(),
                     skip_exhausted_accounts,
                     reserve_minimum_quota,
+                    duty_schedule,
                 },
             )
         })
@@ -737,8 +741,19 @@ fn candidate_account_quota_exhausted(
             );
             let pool_state = provider_pool_state
                 .get(candidate.provider_id.as_str())
-                .copied()
+                .cloned()
                 .unwrap_or_default();
+            let duty_blocked = pool_state.duty_schedule.as_ref().is_some_and(|duty| {
+                let used_percent = aether_provider_pool::extract_key_daily_used_percent(
+                    key.status_snapshot.as_ref(),
+                );
+                aether_provider_pool::evaluate_pool_duty_schedule(
+                    duty,
+                    used_percent,
+                    chrono::Utc::now(),
+                )
+                .hard_excludes_candidate()
+            });
             let reserve_reached =
                 admin_provider_pool_pure::admin_pool_key_weekly_quota_reserve_reached(
                     key,
@@ -751,6 +766,7 @@ fn candidate_account_quota_exhausted(
                         Some(candidate.selected_provider_model_name.as_str()),
                     ));
             hard_blocked
+                || duty_blocked
                 || reserve_reached
                 || (pool_state.skip_exhausted_accounts && account_exhausted)
         })
@@ -1487,6 +1503,7 @@ mod tests {
                     pool_enabled: false,
                     skip_exhausted_accounts: !ignore_exhausted_accounts,
                     reserve_minimum_quota: false,
+                    duty_schedule: None,
                 },
             )]);
             for candidates in [
@@ -1667,6 +1684,7 @@ mod tests {
                     pool_enabled: false,
                     skip_exhausted_accounts: !ignore_exhausted_accounts,
                     reserve_minimum_quota: false,
+                    duty_schedule: None,
                 },
             )]);
             for candidates in [
@@ -1756,6 +1774,7 @@ mod reserve_minimum_quota_tests {
                             pool_enabled: true,
                             reserve_minimum_quota: reserve_enabled,
                             skip_exhausted_accounts: false,
+                            duty_schedule: None,
                         },
                     )]),
                 );
@@ -1832,6 +1851,7 @@ mod reserve_minimum_quota_tests {
                         pool_enabled: true,
                         reserve_minimum_quota: false,
                         skip_exhausted_accounts: false,
+                        duty_schedule: None,
                     },
                 )]),
             );

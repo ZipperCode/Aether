@@ -5329,7 +5329,7 @@ fn apply_transport_profile(
         return builder;
     }
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    ensure_rustls_crypto_provider();
 
     builder.use_preconfigured_tls(build_best_effort_transport_tls_config(
         transport_profile_http1_only(transport_profile),
@@ -5352,14 +5352,93 @@ fn apply_transport_profile_cache_key(
         return builder;
     }
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    ensure_rustls_crypto_provider();
 
     builder.use_preconfigured_tls(build_best_effort_transport_tls_config(http1_only))
 }
 
+/// Align rustls outbound TLS with official Codex (`aws-lc-rs`, supporting P-521 and hybrid PQ
+/// key exchange). Keeps any crypto provider already installed by the host process.
+pub(crate) fn ensure_rustls_crypto_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
+const CODEX_CA_CERT_ENV: &str = "CODEX_CA_CERTIFICATE";
+const SSL_CERT_FILE_ENV: &str = "SSL_CERT_FILE";
+
+fn parse_pem_certificates(pem_bytes: &[u8]) -> Vec<rustls::pki_types::CertificateDer<'static>> {
+    use base64::Engine as _;
+
+    let normalized =
+        String::from_utf8_lossy(pem_bytes).replace("TRUSTED CERTIFICATE", "CERTIFICATE");
+    let mut certs = Vec::new();
+    let mut in_block = false;
+    let mut b64 = String::new();
+    for line in normalized.lines() {
+        let trimmed = line.trim();
+        if trimmed == "-----BEGIN CERTIFICATE-----" {
+            in_block = true;
+            b64.clear();
+            continue;
+        }
+        if trimmed == "-----END CERTIFICATE-----" {
+            if in_block && !b64.is_empty() {
+                if let Ok(der) = base64::engine::general_purpose::STANDARD.decode(&b64) {
+                    certs.push(rustls::pki_types::CertificateDer::from(der));
+                }
+            }
+            in_block = false;
+            b64.clear();
+            continue;
+        }
+        if in_block {
+            b64.push_str(trimmed);
+        }
+    }
+    certs
+}
+
+fn load_configured_custom_ca_certificates() -> Vec<rustls::pki_types::CertificateDer<'static>> {
+    let path = std::env::var(CODEX_CA_CERT_ENV)
+        .ok()
+        .or_else(|| std::env::var(SSL_CERT_FILE_ENV).ok())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let Some(path) = path else {
+        return Vec::new();
+    };
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let certs = parse_pem_certificates(&bytes);
+            if certs.is_empty() {
+                tracing::warn!(
+                    event_name = "custom_ca_bundle_empty",
+                    log_type = "ops",
+                    ca_path = %path,
+                    "configured custom CA file contained no parseable CERTIFICATE blocks"
+                );
+            }
+            certs
+        }
+        Err(error) => {
+            tracing::warn!(
+                event_name = "custom_ca_bundle_read_failed",
+                log_type = "ops",
+                ca_path = %path,
+                error = %error,
+                "failed to read configured custom CA certificate file"
+            );
+            Vec::new()
+        }
+    }
+}
+
 fn build_best_effort_transport_tls_config(http1_only: bool) -> rustls::ClientConfig {
-    let root_store =
+    let mut root_store =
         rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    for cert in load_configured_custom_ca_certificates() {
+        let _ = root_store.add(cert);
+    }
     let mut config = rustls::ClientConfig::builder_with_protocol_versions(&[
         &rustls::version::TLS13,
         &rustls::version::TLS12,
