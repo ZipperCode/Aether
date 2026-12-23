@@ -1810,10 +1810,8 @@ fn collect_openai_responses_image_input(
     images: &mut Vec<Value>,
 ) {
     match value {
-        Value::String(text) => {
-            if !text.trim().is_empty() {
-                prompt_parts.push(text.to_string());
-            }
+        Value::String(text) if !text.trim().is_empty() => {
+            prompt_parts.push(text.to_string());
         }
         Value::Array(items) => {
             for item in items {
