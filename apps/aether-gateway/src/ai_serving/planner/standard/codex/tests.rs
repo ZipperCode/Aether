@@ -81,6 +81,44 @@ fn applies_codex_defaults_when_body_rules_do_not_handle_fields() {
 }
 
 #[test]
+fn codex_image_generation_keeps_hosted_tool_and_uses_standard_headers() {
+    let request = json!({
+        "model":"gpt-6.1-sol", "input":"Draw a glass city", "instructions":"Keep the title",
+        "tools":[{"type":"function","name":"lookup"},
+            {"type":"image_generation","model":"gpt-image-2.5-flare","size":"2048x1152"}],
+        "tool_choice":{"type":"image_generation"}
+    });
+    let body = build_local_openai_responses_request_body(
+        &request,
+        "gpt-6.1-sol",
+        true,
+        false,
+        "codex",
+        "openai:responses",
+        None,
+        None,
+        &HeaderMap::new(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(body["model"], "gpt-6.1-sol");
+    assert_eq!(body["instructions"], request["instructions"]);
+    assert_eq!(body["tools"][1]["model"], "gpt-image-2.5-flare");
+    assert_eq!(body["tools"][1]["size"], "2048x1152");
+    let mut headers = BTreeMap::new();
+    crate::ai_serving::apply_codex_openai_responses_lite_header_for_request_body_with_capabilities(
+        &mut headers,
+        Some(&body),
+        "codex",
+        "openai:responses",
+        "gpt-6.1-sol",
+        "gpt-6.1-sol",
+        None,
+    );
+    assert!(!headers.contains_key(crate::ai_serving::CODEX_RESPONSES_LITE_HEADER));
+}
+
+#[test]
 fn local_openai_responses_codex_body_wraps_string_input_for_backend() {
     let body = json!({
         "model": "gpt-5",

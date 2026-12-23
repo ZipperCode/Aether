@@ -3716,9 +3716,17 @@ fn try_aggregate_gemini_stream_sync_response(
             saw_candidate = true;
         }
 
-        let line = format!("data: {event}\n").into_bytes();
-        let frames = provider.push_line(&report_context, line)?;
-        for frame in frames {
+        let mut native_media = Vec::new();
+        let frames = provider.push_event_with_native_media(
+            &report_context,
+            event,
+            Some(&mut native_media),
+        )?;
+        let mut native_media = native_media.into_iter().peekable();
+        for (index, frame) in frames.into_iter().enumerate() {
+            while let Some((_, part)) = native_media.next_if(|(position, _)| *position == index) {
+                parts.push(part.clone());
+            }
             if response_id.is_none() && !frame.id.is_empty() {
                 response_id = Some(Value::String(frame.id.clone()));
             }
@@ -3835,6 +3843,7 @@ fn try_aggregate_gemini_stream_sync_response(
                 }
             }
         }
+        parts.extend(native_media.map(|(_, part)| part.clone()));
     }
 
     let observed_end = provider.observed_end();
@@ -4529,7 +4538,8 @@ mod tests {
             "data: {\"responseId\":\"resp_gem_stream_123\",\"modelVersion\":\"gemini-2.5-pro\",\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"rea\",\"thought\":true}]}}]}\n\n",
             "data: {\"responseId\":\"resp_gem_stream_123\",\"modelVersion\":\"gemini-2.5-pro\",\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"son\",\"thought\":true}]}}]}\n\n",
             "data: {\"responseId\":\"resp_gem_stream_123\",\"modelVersion\":\"gemini-2.5-pro\",\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"\",\"thought\":true,\"thoughtSignature\":\"sig_123\"}]}}]}\n\n",
-            "data: {\"responseId\":\"resp_gem_stream_123\",\"modelVersion\":\"gemini-2.5-pro\",\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}}]}}]}\n\n",
+            "data: {\"candidates\":[{\"index\":0,\"content\":{\"parts\":[{\"thought\":true,\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"ZHJhZnQ=\"}}]}}]}\n\n",
+            "data: {\"responseId\":\"resp_gem_stream_123\",\"modelVersion\":\"gemini-2.5-pro\",\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"thoughtSignature\":\"signed\",\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}}]}}]}\n\n",
             "data: {\"responseId\":\"resp_gem_stream_123\",\"modelVersion\":\"gemini-2.5-pro\",\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":2,\"candidatesTokenCount\":3,\"totalTokenCount\":5}}\n\n",
         );
 
@@ -4545,12 +4555,21 @@ mod tests {
             aggregated["candidates"][0]["content"]["parts"][0]["thoughtSignature"],
             "sig_123"
         );
-        assert_eq!(
-            aggregated["candidates"][0]["content"]["parts"][1]["inlineData"]["mimeType"],
-            "image/png"
-        );
+        let parts = &aggregated["candidates"][0]["content"]["parts"];
+        assert_eq!(parts[1]["thought"], true);
+        assert_eq!(parts[2]["thoughtSignature"], "signed");
+        assert_eq!(parts[2]["inlineData"]["mimeType"], "image/png");
         assert_eq!(aggregated["candidates"][0]["finishReason"], "STOP");
         assert_eq!(aggregated["usageMetadata"]["totalTokenCount"], 5);
+        let images =
+            crate::formats::shared::image_bridge::build_openai_image_response_from_gemini_response(
+                &aggregated,
+                None,
+            )
+            .unwrap();
+        assert_eq!(images["data"].as_array().unwrap().len(), 1);
+        assert_eq!(images["data"][0]["b64_json"], "iVBORw0KGgo=");
+        assert!(images["data"][0]["revised_prompt"].is_null());
     }
 
     #[test]

@@ -1450,13 +1450,15 @@ async fn resolve_openai_responses_to_openai_image_payload_parts(
         .provider_type
         .trim()
         .eq_ignore_ascii_case("codex");
-    let upstream_is_stream = resolve_upstream_is_stream_for_provider(
-        transport.endpoint.config.as_ref(),
-        transport.provider.provider_type.as_str(),
-        provider_api_format,
-        spec_metadata.require_streaming && candidate.supports_streaming,
-        false,
-    );
+    // Responses 的事件结构不同，原生 Images 的结果由 JSON → Responses 桥接器输出。
+    let upstream_is_stream = !is_codex
+        && resolve_upstream_is_stream_for_provider(
+            transport.endpoint.config.as_ref(),
+            transport.provider.provider_type.as_str(),
+            provider_api_format,
+            spec_metadata.require_streaming && candidate.supports_streaming,
+            false,
+        );
     let Some((mut provider_request_body, image_request_summary)) = (if is_chatgpt_web {
         build_chatgpt_web_image_provider_body_from_openai_responses_body(
             body_json,
@@ -1595,22 +1597,20 @@ fn build_openai_image_provider_body_from_openai_responses_body(
 ) -> Option<(Value, Value)> {
     let object = body_json.as_object()?;
     let tool = openai_responses_image_generation_tool(object);
-    let (prompt, images) = collect_openai_responses_image_prompt_and_images(object.get("input"))?;
-    let operation = if images.is_empty() {
-        OpenAiImageOperation::Generate
-    } else {
-        OpenAiImageOperation::Edit
-    };
-    if let Some(action) = tool
+    let (prompt, images) = collect_openai_responses_image_prompt_and_images(object)?;
+    let action = tool
         .as_ref()
         .and_then(|tool| tool.get("action"))
         .and_then(Value::as_str)
-    {
-        let expected = operation.as_str();
-        if !action.trim().eq_ignore_ascii_case(expected) {
-            return None;
-        }
-    }
+        .unwrap_or("auto")
+        .trim()
+        .to_ascii_lowercase();
+    let operation = match action.as_str() {
+        "generate" => OpenAiImageOperation::Generate,
+        "auto" if images.is_empty() => OpenAiImageOperation::Generate,
+        "edit" | "auto" if !images.is_empty() => OpenAiImageOperation::Edit,
+        _ => return None,
+    };
 
     let mut body = serde_json::Map::new();
     let requested_model = requested_model.trim();
@@ -1625,6 +1625,8 @@ fn build_openai_image_provider_body_from_openai_responses_body(
     for key in [
         "background",
         "quality",
+        "complexity",
+        "style",
         "size",
         "output_format",
         "output_compression",
@@ -1642,7 +1644,25 @@ fn build_openai_image_provider_body_from_openai_responses_body(
             body.insert(key.to_string(), value.clone());
         }
     }
-    if operation == OpenAiImageOperation::Edit {
+    if let Some(tool) = &tool {
+        for (alias, key) in [
+            ("format", "output_format"),
+            ("compression", "output_compression"),
+        ] {
+            if let Some(value) = tool.get(alias) {
+                body.entry(key).or_insert_with(|| value.clone());
+            }
+        }
+    }
+    if !images.is_empty() {
+        if let Some(mask) = tool
+            .as_ref()
+            .and_then(|tool| tool.get("input_image_mask"))
+            .or_else(|| object.get("input_image_mask"))
+            .or_else(|| object.get("mask"))
+        {
+            body.insert("mask".to_string(), mask.clone());
+        }
         let image_urls = openai_image_inputs_as_api_urls(&images);
         if image_urls.len() != images.len() {
             return None;
@@ -1658,8 +1678,7 @@ fn build_openai_image_provider_body_from_openai_responses_body(
         Value::String(operation.as_str().to_string()),
     );
     for key in ["output_format", "partial_images", "size", "quality"] {
-        let tool_value = tool.as_ref().and_then(|tool| tool.get(key));
-        if let Some(value) = tool_value.or_else(|| object.get(key)) {
+        if let Some(value) = body.get(key) {
             summary.insert(key.to_string(), value.clone());
         }
     }
@@ -1675,9 +1694,9 @@ fn openai_image_operation_from_summary(summary: &Value) -> Option<OpenAiImageOpe
     }
 }
 
-fn openai_responses_image_generation_tool(
+pub(super) fn openai_responses_image_generation_tool(
     object: &serde_json::Map<String, Value>,
-) -> Option<serde_json::Map<String, Value>> {
+) -> Option<&serde_json::Map<String, Value>> {
     object
         .get("tools")
         .and_then(Value::as_array)?
@@ -1688,7 +1707,6 @@ fn openai_responses_image_generation_tool(
                 .and_then(Value::as_str)
                 .is_some_and(|value| value.trim().eq_ignore_ascii_case("image_generation"))
         })
-        .cloned()
 }
 
 fn build_chatgpt_web_image_provider_body_from_openai_responses_body(
@@ -1696,25 +1714,24 @@ fn build_chatgpt_web_image_provider_body_from_openai_responses_body(
     requested_model: &str,
 ) -> Option<(Value, Value)> {
     let object = body_json.as_object()?;
-    let (prompt, images) = collect_openai_responses_image_prompt_and_images(object.get("input"))?;
+    let (prompt, images) = collect_openai_responses_image_prompt_and_images(object)?;
     let operation = if images.is_empty() {
         "generate"
     } else {
         "edit"
     };
     let tool = openai_responses_image_generation_tool(object);
-    let size = image_option_string(tool.as_ref(), object, "size").unwrap_or("1024x1024");
-    let output_format =
-        image_option_string(tool.as_ref(), object, "output_format").unwrap_or("png");
-    let quality = image_option_string(tool.as_ref(), object, "quality").unwrap_or("medium");
+    let size = image_option_string(tool, object, "size").unwrap_or("1024x1024");
+    let output_format = image_option_string(tool, object, "output_format").unwrap_or("png");
+    let quality = image_option_string(tool, object, "quality").unwrap_or("medium");
     let model = object
         .get("model")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| requested_model.trim());
-    let web_model = image_option_string(tool.as_ref(), object, "web_model")
-        .or_else(|| image_option_string(tool.as_ref(), object, "model"))
+    let web_model = image_option_string(tool, object, "web_model")
+        .or_else(|| image_option_string(tool, object, "model"))
         .unwrap_or("gpt-5-5-thinking");
     let image_urls = openai_image_inputs_as_urls(&images);
 
@@ -1770,14 +1787,21 @@ fn image_option_string<'a>(
 }
 
 fn collect_openai_responses_image_prompt_and_images(
-    input: Option<&Value>,
+    object: &serde_json::Map<String, Value>,
 ) -> Option<(String, Vec<Value>)> {
-    let input = input?;
+    let input = object.get("input").or_else(|| object.get("prompt"))?;
     let mut prompt_parts = Vec::new();
     let mut images = Vec::new();
+    if let Some(instructions) = object
+        .get("instructions")
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+    {
+        prompt_parts.push(format!("[instructions]\n{instructions}"));
+    }
     collect_openai_responses_image_input(input, &mut prompt_parts, &mut images);
-    let prompt = prompt_parts.join("\n").trim().to_string();
-    (!prompt.is_empty()).then_some((prompt, images))
+    let prompt = prompt_parts.join("\n");
+    (!prompt.trim().is_empty()).then_some((prompt, images))
 }
 
 fn collect_openai_responses_image_input(
@@ -1787,8 +1811,7 @@ fn collect_openai_responses_image_input(
 ) {
     match value {
         Value::String(text) => {
-            let text = text.trim();
-            if !text.is_empty() {
+            if !text.trim().is_empty() {
                 prompt_parts.push(text.to_string());
             }
         }
@@ -1803,12 +1826,11 @@ fn collect_openai_responses_image_input(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or_default();
-            if matches!(item_type, "input_text" | "text") {
+            if matches!(item_type, "input_text" | "output_text" | "text") {
                 if let Some(text) = object
                     .get("text")
                     .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
+                    .filter(|value| !value.trim().is_empty())
                 {
                     prompt_parts.push(text.to_string());
                 }
@@ -1816,7 +1838,17 @@ fn collect_openai_responses_image_input(
                 collect_openai_image_input_object(object, images);
             }
             if let Some(content) = object.get("content") {
+                let start = prompt_parts.len();
                 collect_openai_responses_image_input(content, prompt_parts, images);
+                if let Some(role @ ("system" | "developer" | "assistant" | "user")) =
+                    object.get("role").and_then(Value::as_str)
+                {
+                    if role != "user" || start > 0 {
+                        if let Some(first) = prompt_parts.get_mut(start) {
+                            first.insert_str(0, &format!("[{role}]\n"));
+                        }
+                    }
+                }
             }
         }
         _ => {}
@@ -2120,6 +2152,36 @@ mod tests {
         )
         .expect("responses image body should convert for a sync upstream");
         assert!(sync_provider_body.get("stream").is_none());
+    }
+
+    #[test]
+    fn responses_image_edit_keeps_role_context_mask_and_tool_options() {
+        let body = json!({
+            "instructions": "Keep typography",
+            "input": [
+                {"role":"developer","content":"Only edit the sky"},
+                {"role":"user","content":[{"type":"input_text","text":"  蓝色！  "},
+                    {"type":"input_image","image_url":"https://example.test/source.png"}]}
+            ],
+            "tools": [{"type":"function","name":"lookup"}, {"type":"image_generation",
+                "action":"auto", "complexity":"high", "format":"webp", "compression":90,
+                "input_image_mask":{"image_url":"https://example.test/mask.png"}}]
+        });
+        let (request, summary) = build_openai_image_provider_body_from_openai_responses_body(
+            &body,
+            "gpt-image-2.6",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            request["prompt"],
+            "[instructions]\nKeep typography\n[developer]\nOnly edit the sky\n[user]\n  蓝色！  "
+        );
+        assert_eq!(request["mask"], body["tools"][1]["input_image_mask"]);
+        assert_eq!(request["complexity"], "high");
+        assert_eq!(request["output_compression"], 90);
+        assert_eq!(summary["output_format"], "webp");
+        assert_eq!(summary["operation"], "edit");
     }
 
     #[test]

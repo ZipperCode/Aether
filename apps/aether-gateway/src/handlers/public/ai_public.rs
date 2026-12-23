@@ -32,12 +32,11 @@ const AI_PUBLIC_INTERNAL_ERROR_DETAIL: &str = "Service temporarily unavailable";
 const AI_PUBLIC_UPSTREAM_ERROR_DETAIL: &str = "Upstream request failed";
 const OPENAI_IMAGE_PROMPT_DETAIL: &str = "图片生成/编辑请求缺少 prompt";
 const OPENAI_IMAGE_EDIT_INPUT_DETAIL: &str = "图片编辑请求至少需要 1 张输入图片";
-const OPENAI_IMAGE_PARTIAL_IMAGES_DETAIL: &str =
-    "partial_images 仅支持 0-3，且必须配合 stream=true";
-const OPENAI_IMAGE_STYLE_DETAIL: &str = "当前 Codex 图片反代暂不支持 style 参数";
+const OPENAI_IMAGE_PARTIAL_IMAGES_DETAIL: &str = "partial_images 仅支持 0-3";
 const OPENAI_IMAGE_RESPONSE_FORMAT_DETAIL: &str = "response_format 仅支持 url 或 b64_json";
 const OPENAI_IMAGE_OUTPUT_FORMAT_DETAIL: &str = "output_format 仅支持 png、jpeg 或 webp";
-const OPENAI_IMAGE_QUALITY_DETAIL: &str = "quality 仅支持 auto、low、medium、high、standard 或 hd";
+const OPENAI_IMAGE_QUALITY_DETAIL: &str =
+    "quality 仅支持 auto、low、medium、high、xhigh、standard 或 hd";
 const OPENAI_IMAGE_BACKGROUND_DETAIL: &str = "background 仅支持 auto、opaque 或 transparent";
 const OPENAI_IMAGE_MODERATION_DETAIL: &str = "moderation 仅支持 auto 或 low";
 const OPENAI_IMAGE_INPUT_FIDELITY_DETAIL: &str = "input_fidelity 仅支持 low 或 high";
@@ -96,7 +95,6 @@ struct OpenAiImageValidationInput {
     prompt: Option<String>,
     image_count: usize,
     n: Option<u64>,
-    stream: bool,
     partial_images: Option<u64>,
     response_format: Option<String>,
     output_format: Option<String>,
@@ -105,7 +103,6 @@ struct OpenAiImageValidationInput {
     moderation: Option<String>,
     input_fidelity: Option<String>,
     output_compression: Option<u64>,
-    style_present: bool,
 }
 
 pub(crate) fn ai_public_local_requires_buffered_body(
@@ -543,19 +540,10 @@ fn maybe_build_local_openai_request_validation_response(
         ));
     }
 
-    if validation.partial_images.is_some_and(|value| value > 3)
-        || (validation.partial_images.is_some() && !validation.stream)
-    {
+    if validation.partial_images.is_some_and(|value| value > 3) {
         return Some(build_ai_public_error_response(
             http::StatusCode::BAD_REQUEST,
             OPENAI_IMAGE_PARTIAL_IMAGES_DETAIL,
-        ));
-    }
-
-    if validation.style_present {
-        return Some(build_ai_public_error_response(
-            http::StatusCode::BAD_REQUEST,
-            OPENAI_IMAGE_STYLE_DETAIL,
         ));
     }
 
@@ -897,10 +885,6 @@ fn parse_openai_image_validation_input_from_json(
             .map(ToOwned::to_owned),
         image_count: count_json_images(object),
         n: object.get("n").and_then(image_request_count),
-        stream: object
-            .get("stream")
-            .and_then(value_as_bool)
-            .unwrap_or(false),
         partial_images: object.get("partial_images").and_then(image_request_count),
         response_format: object
             .get("response_format")
@@ -941,11 +925,6 @@ fn parse_openai_image_validation_input_from_json(
         output_compression: object
             .get("output_compression")
             .and_then(image_request_count),
-        style_present: object
-            .get("style")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .is_some_and(|value| !value.is_empty()),
     })
 }
 
@@ -978,9 +957,6 @@ fn parse_openai_image_validation_input_from_multipart(
             })
             .count(),
         n: multipart_text_field(&fields, "n").and_then(|value| value.trim().parse::<u64>().ok()),
-        stream: multipart_text_field(&fields, "stream")
-            .and_then(|value| parse_bool_string(&value))
-            .unwrap_or(false),
         partial_images: multipart_text_field(&fields, "partial_images")
             .and_then(|value| value.trim().parse::<u64>().ok()),
         response_format: multipart_text_field(&fields, "response_format")
@@ -996,7 +972,6 @@ fn parse_openai_image_validation_input_from_multipart(
             .map(|value| value.to_ascii_lowercase()),
         output_compression: multipart_text_field(&fields, "output_compression")
             .and_then(|value| value.trim().parse::<u64>().ok()),
-        style_present: multipart_text_field(&fields, "style").is_some(),
     })
 }
 

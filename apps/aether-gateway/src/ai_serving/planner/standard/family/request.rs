@@ -1625,18 +1625,20 @@ async fn resolve_local_gemini_image_to_openai_image_candidate_payload_parts(
         return None;
     };
 
-    let upstream_is_stream = resolve_upstream_is_stream_for_provider(
-        transport.endpoint.config.as_ref(),
-        transport.provider.provider_type.as_str(),
-        provider_api_format,
-        client_requires_streaming && candidate.supports_streaming,
-        false,
-    );
     let is_codex = transport
         .provider
         .provider_type
         .trim()
         .eq_ignore_ascii_case("codex");
+    // Gemini 客户端需要完整的 Images 结果来构造 candidates。
+    let upstream_is_stream = !is_codex
+        && resolve_upstream_is_stream_for_provider(
+            transport.endpoint.config.as_ref(),
+            transport.provider.provider_type.as_str(),
+            provider_api_format,
+            client_requires_streaming && candidate.supports_streaming,
+            false,
+        );
     let mut provider_request_body = converted.body_json;
     if upstream_is_stream {
         provider_request_body

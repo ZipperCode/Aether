@@ -1572,6 +1572,9 @@ fn build_openai_image_provider_body_from_openai_chat_body(
     let mut image_options = serde_json::Map::new();
     copy_openai_chat_image_option(body_json, &mut image_options, "size");
     copy_openai_chat_image_option(body_json, &mut image_options, "quality");
+    copy_openai_chat_image_option(body_json, &mut image_options, "complexity");
+    copy_openai_chat_image_option(body_json, &mut image_options, "style");
+    copy_openai_chat_image_option(body_json, &mut image_options, "mask");
     copy_openai_chat_image_option(body_json, &mut image_options, "background");
     copy_openai_chat_image_option(body_json, &mut image_options, "output_format");
     copy_openai_chat_image_option(body_json, &mut image_options, "output_compression");

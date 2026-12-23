@@ -1,10 +1,12 @@
 use serde_json::Value;
 
 pub(super) fn openai_request_is_image_generation_intent(
-    _requested_model: &str,
+    requested_model: &str,
     body_json: &Value,
 ) -> bool {
     request_forces_image_generation_tool(body_json)
+        || requested_model.starts_with("gpt-image-")
+        || requested_model == "chatgpt-image-latest"
 }
 
 fn request_forces_image_generation_tool(body_json: &Value) -> bool {
@@ -15,8 +17,8 @@ fn request_forces_image_generation_tool(body_json: &Value) -> bool {
 
 fn value_is_image_generation_tool(value: &Value) -> bool {
     value
-        .get("type")
-        .and_then(Value::as_str)
+        .as_str()
+        .or_else(|| value.get("type").and_then(Value::as_str))
         .is_some_and(|tool_type| tool_type.trim().eq_ignore_ascii_case("image_generation"))
 }
 
@@ -27,14 +29,18 @@ mod tests {
     #[test]
     fn tools_declaration_without_tool_choice_does_not_trigger_image_generation() {
         let body_json = serde_json::json!({
-            "model": "gpt-image-2",
+            "model": "gpt-6-luna",
             "input": "Draw a mountain observatory",
             "tools": [{"type": "image_generation"}]
         });
 
         assert!(!openai_request_is_image_generation_intent(
-            "gpt-image-2",
+            "gpt-6-luna",
             &body_json
+        ));
+        assert!(openai_request_is_image_generation_intent(
+            "gpt-image-2.6",
+            &serde_json::json!({"model":"gpt-image-2.6", "prompt":"Draw a kite"})
         ));
     }
 
@@ -48,7 +54,7 @@ mod tests {
         });
 
         assert!(openai_request_is_image_generation_intent(
-            "gpt-image-2",
+            "gpt-6-luna",
             &body_json
         ));
     }

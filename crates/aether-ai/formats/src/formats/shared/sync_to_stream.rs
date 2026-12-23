@@ -215,20 +215,32 @@ fn maybe_bridge_openai_image_sync_json_to_stream(
         return Ok(None);
     };
     let outputs = collect_openai_image_outputs(response, report_context);
-    let Some(image) = outputs.iter().find_map(OpenAiImageOutput::b64_json) else {
-        return Ok(None);
-    };
-    let image_count = outputs.len() as u64;
-    let usage = response.get("usage").cloned().unwrap_or(Value::Null);
+    let as_url = report_context
+        .and_then(|ctx| ctx.pointer("/image_request/response_format"))
+        .and_then(Value::as_str)
+        == Some("url");
     let event_name = openai_image_completed_event_name(report_context);
-    let sse_body = encode_json_sse(
-        Some(event_name),
-        &json!({
-            "type": event_name,
-            "b64_json": image,
-            "usage": usage,
-        }),
-    )?;
+    let mut sse_body = Vec::new();
+    let mut image_count = 0;
+    for output in &outputs {
+        let mut event = json!({"type": event_name, "usage": response.get("usage")});
+        if as_url {
+            let Some(url) = output.source_url() else {
+                continue;
+            };
+            event["url"] = Value::String(url);
+        } else {
+            let Some(data) = output.b64_json() else {
+                continue;
+            };
+            event["b64_json"] = Value::String(data);
+        }
+        sse_body.extend(encode_json_sse(Some(event_name), &event)?);
+        image_count += 1;
+    }
+    if image_count == 0 {
+        return Ok(None);
+    }
 
     Ok(Some(SyncToStreamBridgeOutcome {
         sse_body,
@@ -1963,7 +1975,7 @@ mod tests {
                 "created": 1776971267,
                 "data": [{
                     "url": "data:image/webp;base64,d29ybGQ="
-                }],
+                }, {"b64_json":"aGVsbG8="}],
                 "usage": {
                     "total_tokens": 9,
                     "input_tokens": 4,
@@ -1981,6 +1993,8 @@ mod tests {
         assert!(output.contains("event: image_edit.completed"));
         assert!(output.contains("\"type\":\"image_edit.completed\""));
         assert!(output.contains("\"b64_json\":\"d29ybGQ=\""));
+        assert!(output.contains("\"b64_json\":\"aGVsbG8=\""));
+        assert_eq!(output.matches("event: image_edit.completed").count(), 2);
         assert!(output.contains("\"total_tokens\":9"));
     }
 

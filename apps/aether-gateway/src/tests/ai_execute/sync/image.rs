@@ -196,13 +196,14 @@ async fn assert_image_sync_heartbeat_runtime_miss(
             ..super::UsageRuntimeConfig::default()
         });
     let (gateway_url, gateway_handle) = start_server(build_router_with_state(state.clone())).await;
-    // user 在公共生成和编辑协议有效，但 Codex 当前未支持；不依赖本次修复的 output_format。
+    // 透明背景与 JPEG 冲突，公共字段分别合法，候选投影时才排除。
     let mut request_body = json!({
         "model": "gpt-image-2.5-flare",
         "prompt": "a blue square",
         "n": 1,
         "size": "1536x1024",
-        "user": "image-client"
+        "background": "transparent",
+        "output_format": "jpeg"
     });
     if path.ends_with("/edits") {
         request_body["images"] = json!([{"image_url": "data:image/png;base64,aGVsbG8="}]);
@@ -524,7 +525,7 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(
                 let body_json = if antigravity {
                     assert_eq!(body_json["model"], "gemini-2.5-flash-image-upstream");
                     assert_eq!(body_json["project"], "image-project");
-                    assert_eq!(body_json["requestType"], "image_gen");
+                    assert_eq!(body_json["requestType"], "agent");
                     assert_eq!(body_json["userAgent"], "antigravity");
                     if parts.headers.get(TRACE_ID_HEADER).and_then(|value| value.to_str().ok()) == Some("trace-image-edit") {
                         assert!(body_json["request"]["contents"][0]["parts"].as_array().unwrap().iter().any(|part|
@@ -607,7 +608,10 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(
                                     "role": "model",
                                     "parts": [
                                         {"text": "revised kite prompt"},
-                                        {"inlineData": {"mimeType": "image/png", "data": if slot == 0 { RED_PNG } else { BLUE_PNG }}}
+                                        {"thought": true, "text": "private sketch"},
+                                        {"thought": true, "inlineData": {"mimeType": "image/png", "data": BLUE_PNG}},
+                                        {"inlineData": {"mimeType": "audio/wav", "data": "YQ=="}},
+                                        {"thoughtSignature": "signed", "inlineData": {"mimeType": "image/png", "data": if slot == 0 { RED_PNG } else { BLUE_PNG }}}
                                     ]
                                 },
                                 "finishReason": "STOP"
@@ -786,8 +790,26 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(
     );
     assert_eq!(
         seen_execution_runtime_request.image_config,
-        json!({"imageSize":"1K","aspectRatio":"3:2"})
+        json!({"imageSize":"2K","aspectRatio":"3:2"})
     );
+    if force_upstream_sse {
+        let response = reqwest::Client::new()
+            .post(format!("{gateway_url}/v1/images/generations"))
+            .bearer_auth(client_api_key)
+            .header(TRACE_ID_HEADER, "trace-image-single-sse")
+            .json(&json!({"model":"gpt-image-2", "prompt":"Draw a red kite"}))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.text().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let output: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(output["data"].as_array().unwrap().len(), 1);
+        assert_eq!(output["data"][0]["b64_json"], RED_PNG);
+        assert_eq!(output["data"][0]["revised_prompt"], "revised kite prompt");
+        assert_eq!(output["usage"]["total_tokens"], 33);
+    }
     if antigravity && !force_upstream_sse {
         let multipart = concat!("--audio-image-boundary\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngpt-image-2\r\n",
             "--audio-image-boundary\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nDraw a red kite\r\n",
@@ -835,6 +857,7 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(
 
     if !force_upstream_sse {
         for (trace_id, n) in [
+            ("trace-image-sse-single", 1),
             ("trace-image-sse-success", 2),
             ("trace-image-sse-partial", 3),
         ] {
@@ -883,7 +906,7 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(
                 assert_eq!(event["type"], name);
                 events.push(event);
             }
-            assert_eq!(events.len(), 2, "{body}");
+            assert_eq!(events.len(), n.min(2), "{body}");
             for (slot, event) in events.iter().enumerate() {
                 if failing && slot == 1 {
                     assert_eq!(event["type"], "image_generation.failed");
@@ -906,10 +929,11 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(
             }
             let stored =
                 terminal_usage(trace_id, if failing { "failed" } else { "completed" }).await;
-            assert_eq!(stored.total_tokens, if failing { 33 } else { 66 });
+            let completed = if failing { 1 } else { n };
+            assert_eq!(stored.total_tokens, if completed == 1 { 33 } else { 66 });
             assert_eq!(
                 stored.request_metadata.as_ref().unwrap()["dimensions"]["image_count"],
-                if failing { 1 } else { 2 }
+                completed
             );
             assert_eq!(
                 seen_execution_runtime
@@ -918,7 +942,7 @@ async fn gateway_converts_openai_image_sync_to_gemini_image_provider_impl(
                     .iter()
                     .filter(|r| r.trace_id == trace_id)
                     .count(),
-                2
+                n.min(2)
             );
         }
     }
@@ -1647,7 +1671,8 @@ async fn gateway_executes_codex_image_sync_via_local_decision_gate_after_oauth_r
             "model": "gpt-image-2",
             "n": 1,
             "quality": "auto",
-            "size": "auto"
+            "size": "auto",
+            "stream": true
         })
     );
     assert_eq!(
@@ -1661,6 +1686,7 @@ async fn gateway_executes_codex_image_sync_via_local_decision_gate_after_oauth_r
     for header in ["x-client-request-id", "session-id", "thread-id"] {
         assert!(seen_execution_runtime_request.headers.get(header).is_none());
     }
+    // 上游请求体遵循 force_stream，执行器仍同步聚合后一次返回给客户端。
     assert!(!seen_execution_runtime_request.plan_stream);
 
     let persisted_transport_state =

@@ -200,6 +200,21 @@ async fn build_antigravity_v1internal_payload(
             return Err(AntigravityV1InternalRequestError::EnvelopeUnsupported);
         }
     };
+    let request = &body["request"];
+    if body.get("requestType").is_none()
+        && (crate::ai_serving::gemini_request_is_image_generation(request)
+            || request
+                .get("generationConfig")
+                .or_else(|| request.get("generation_config"))
+                .is_some_and(|config| {
+                    config
+                        .get("imageConfig")
+                        .or_else(|| config.get("image_config"))
+                        .is_some()
+                }))
+    {
+        body["requestType"] = Value::String("agent".to_string());
+    }
     apply_antigravity_identity_neutralization(
         &mut body,
         resolved_transport.provider.config.as_ref(),

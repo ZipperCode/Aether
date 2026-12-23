@@ -415,11 +415,20 @@ pub(crate) async fn build_local_openai_responses_image_candidate_attempt_source<
         input.required_capabilities.as_ref(),
         LocalCandidatePersistencePolicyKind::OpenAiResponsesDecision,
     );
+    // 用图片模型参与账号准入和别名解析，不能在选好账号后直接覆盖 mapped_model。
+    let image_model = body_json
+        .as_object()
+        .and_then(super::request::openai_responses_image_generation_tool)
+        .and_then(|tool| tool.get("model"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .unwrap_or(&input.requested_model);
     let preselection = preselect_local_execution_candidates_for_api_formats_with_serving(
         planner_state,
         &input.model_directive_policy,
         spec_metadata.api_format,
-        &input.requested_model,
+        image_model,
         None,
         false,
         input.required_capabilities.as_ref(),
@@ -439,7 +448,7 @@ pub(crate) async fn build_local_openai_responses_image_candidate_attempt_source<
         spec_metadata.api_format,
         spec_metadata.require_streaming,
         request_operation,
-        Some(&input.requested_model),
+        Some(image_model),
         Some(&input.auth_snapshot),
         input.client_session_affinity.as_ref(),
         input.required_capabilities.as_ref(),

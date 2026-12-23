@@ -183,6 +183,17 @@ impl GeminiProviderState {
         report_context: &Value,
         value: &Value,
     ) -> Result<Vec<CanonicalStreamFrame>, AiSurfaceFinalizeError> {
+        self.push_event_with_native_media(report_context, value, None)
+    }
+
+    /// Canonical media cannot represent Gemini's thought flag or signature. During native
+    /// sync aggregation retain those parts in their original order between frames.
+    pub(crate) fn push_event_with_native_media<'a>(
+        &mut self,
+        report_context: &Value,
+        value: &'a Value,
+        mut native_media: Option<&mut Vec<(usize, &'a Value)>>,
+    ) -> Result<Vec<CanonicalStreamFrame>, AiSurfaceFinalizeError> {
         let Some(raw_event_object) = value.as_object() else {
             return Ok(Vec::new());
         };
@@ -348,8 +359,7 @@ impl GeminiProviderState {
                     self.grounding = Some(grounding.clone());
                 }
             }
-            let empty_content = Map::new();
-            let content = match candidate_object.get("content") {
+            let parts: &[Value] = match candidate_object.get("content") {
                 Some(content) => {
                     let Some(content) = content.as_object() else {
                         // 已知终态错误载荷比整候选未知帧更权威；无终态错误时仍按未知结构 fail closed。
@@ -361,30 +371,28 @@ impl GeminiProviderState {
                         out.push(self.unknown_frame(report_context, candidate.clone()));
                         return Ok(out);
                     };
-                    content
-                }
-                None => &empty_content,
-            };
-            if cross_format
-                && content
-                    .keys()
-                    .any(|field| !matches!(field.as_str(), "role" | "parts"))
-            {
-                out.push(self.unknown_frame(report_context, Value::Object(content.clone())));
-                return Ok(out);
-            }
-            let empty_parts = Vec::new();
-            let parts = match content.get("parts") {
-                Some(parts) => {
-                    let Some(parts) = parts.as_array() else {
+                    if cross_format
+                        && content
+                            .keys()
+                            .any(|field| !matches!(field.as_str(), "role" | "parts"))
+                    {
                         out.push(
                             self.unknown_frame(report_context, Value::Object(content.clone())),
                         );
                         return Ok(out);
-                    };
-                    parts
+                    }
+                    match content.get("parts") {
+                        Some(Value::Array(parts)) => parts,
+                        None => &[],
+                        Some(_) => {
+                            out.push(
+                                self.unknown_frame(report_context, Value::Object(content.clone())),
+                            );
+                            return Ok(out);
+                        }
+                    }
                 }
-                None => &empty_parts,
+                None => &[],
             };
             if !parts.is_empty() {
                 self.ensure_started(report_context, &mut out);
@@ -395,6 +403,25 @@ impl GeminiProviderState {
                     out.push(self.unknown_frame(report_context, part.clone()));
                     return Ok(out);
                 };
+                if part_object.contains_key("inlineData")
+                    || part_object.contains_key("inline_data")
+                    || part_object.contains_key("fileData")
+                    || part_object.contains_key("file_data")
+                {
+                    let draft = part_object.get("thought").and_then(Value::as_bool) == Some(true);
+                    if draft
+                        || part_object.contains_key("thoughtSignature")
+                        || part_object.contains_key("thought_signature")
+                    {
+                        if let Some(media) = native_media.as_deref_mut() {
+                            media.push((out.len(), part));
+                            continue;
+                        }
+                        if draft {
+                            continue;
+                        }
+                    }
+                }
                 if cross_format
                     && audit_gemini_cross_format_response_part(part_object, true).is_err()
                 {
@@ -2733,7 +2760,8 @@ mod tests {
                         "index": 0,
                         "content": {
                             "parts": [
-                                { "inlineData": { "mimeType": "image/png", "data": "iVBORw0KGgo=" } }
+                                { "thought": true, "inline_data": { "mime_type": "image/png", "data": "ZHJhZnQ=" } },
+                                { "thoughtSignature": "signed", "inlineData": { "mimeType": "image/png", "data": "iVBORw0KGgo=" } }
                             ]
                         }
                     }]
@@ -2741,11 +2769,15 @@ mod tests {
             )
             .expect("chunk should parse");
 
-        assert!(frames.iter().any(|frame| matches!(
-            frame.event,
-            CanonicalStreamEvent::ContentPart(CanonicalContentPart::ImageUrl(ref url))
-                if url == "data:image/png;base64,iVBORw0KGgo="
-        )));
+        let mut media = frames.iter().filter_map(|frame| match &frame.event {
+            CanonicalStreamEvent::ContentPart(part) => Some(part),
+            _ => None,
+        });
+        assert!(
+            matches!(media.next(), Some(CanonicalContentPart::ImageUrl(url))
+            if url == "data:image/png;base64,iVBORw0KGgo=")
+        );
+        assert!(media.next().is_none());
     }
 
     #[test]

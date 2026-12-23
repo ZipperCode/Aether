@@ -32,15 +32,10 @@ const MAX_IMAGE_OUTPUT_KEYS: usize = 64;
 #[derive(Default)]
 pub struct OpenAiImageStreamState {
     buffered: Vec<u8>,
-    latest_image: Option<OpenAiImageFrame>,
+    completed_image: Option<String>,
     emitted_partial_count: u64,
     saw_upstream_partial: bool,
     emitted_failure: bool,
-}
-
-#[derive(Clone)]
-struct OpenAiImageFrame {
-    b64_json: String,
 }
 
 #[derive(Default)]
@@ -129,12 +124,24 @@ impl OpenAiImageStreamState {
         if data.is_empty() || data == "[DONE]" {
             return Ok(Vec::new());
         }
-        let event: Value = serde_json::from_str(&data)?;
+        let mut event: Value = serde_json::from_str(&data)?;
         let event_type = event
             .get("type")
             .and_then(Value::as_str)
             .or(event_name.as_deref())
             .unwrap_or_default();
+        if is_native_openai_image_event_type(event_type)
+            && report_context
+                .pointer("/image_request/response_format")
+                .and_then(Value::as_str)
+                == Some("url")
+        {
+            let name = event_type.to_owned();
+            if project_image_data_url(&mut event, report_context) {
+                return encode_json_sse(Some(&name), &event);
+            }
+            return Ok(block.to_vec());
+        }
         match event_type {
             "error" | "response.failed" => self.handle_failed(report_context, &event),
             "response.image_generation_call.partial_image" => {
@@ -176,9 +183,6 @@ impl OpenAiImageStreamState {
             .emitted_partial_count
             .max(partial_image_index.saturating_add(1));
         self.saw_upstream_partial = true;
-        self.latest_image = Some(OpenAiImageFrame {
-            b64_json: result.to_string(),
-        });
 
         encode_json_sse(
             Some(image_partial_event_name(report_context)),
@@ -210,9 +214,7 @@ impl OpenAiImageStreamState {
         if !is_safe_openai_image_base64_payload(result) {
             return Ok(Vec::new());
         }
-        self.latest_image = Some(OpenAiImageFrame {
-            b64_json: result.to_string(),
-        });
+        self.completed_image = Some(result.to_string());
 
         if requested_partial_images(report_context) == 0 || self.saw_upstream_partial {
             return Ok(Vec::new());
@@ -242,14 +244,10 @@ impl OpenAiImageStreamState {
         if self.emitted_failure {
             return Ok(Vec::new());
         }
-        if self.latest_image.is_none() {
-            if let Some(result) = completed_response_image_result(event) {
-                self.latest_image = Some(OpenAiImageFrame {
-                    b64_json: result.to_string(),
-                });
-            }
-        }
-        let Some(latest_image) = self.latest_image.clone() else {
+        let Some(image) = completed_response_image_result(event)
+            .map(str::to_owned)
+            .or_else(|| self.completed_image.take())
+        else {
             return Ok(Vec::new());
         };
         let usage = event
@@ -264,14 +262,17 @@ impl OpenAiImageStreamState {
             })
             .unwrap_or(Value::Null);
 
-        encode_json_sse(
-            Some(image_completed_event_name(report_context)),
-            &serde_json::json!({
-                "type": image_completed_event_name(report_context),
-                "b64_json": latest_image.b64_json,
-                "usage": usage,
-            }),
-        )
+        let name = image_completed_event_name(report_context);
+        let mut payload = serde_json::json!({"type": name, "usage": usage});
+        payload["b64_json"] = Value::String(image);
+        if report_context
+            .pointer("/image_request/response_format")
+            .and_then(Value::as_str)
+            == Some("url")
+        {
+            project_image_data_url(&mut payload, report_context);
+        }
+        encode_json_sse(Some(name), &payload)
     }
 
     fn handle_failed(
@@ -725,15 +726,19 @@ impl OpenAiImageStreamTerminalState {
 
     fn observe_image_completed(&mut self, event: &Value) {
         self.observed_finish = true;
-        if self.image_count == 0
-            && event
-                .get("b64_json")
-                .or_else(|| event.get("result"))
+        if event
+            .get("b64_json")
+            .or_else(|| event.get("result"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(is_safe_openai_image_base64_payload)
+            || event
+                .get("url")
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .is_some_and(is_safe_openai_image_base64_payload)
+                .and_then(crate::formats::openai::image::parse_safe_openai_image_data_url)
+                .is_some()
         {
-            self.image_count = 1;
+            self.image_count += 1;
         }
         self.usage = event.get("usage").cloned().or_else(|| self.usage.clone());
     }
@@ -1127,6 +1132,29 @@ fn is_native_openai_image_event_type(event_type: &str) -> bool {
     event_type.starts_with("image_generation.") || event_type.starts_with("image_edit.")
 }
 
+fn project_image_data_url(image: &mut Value, context: &Value) -> bool {
+    let Some(item) = image.as_object_mut() else {
+        return false;
+    };
+    let Some(data) = item
+        .get("b64_json")
+        .and_then(Value::as_str)
+        .filter(|data| is_safe_openai_image_base64_payload(data))
+    else {
+        return false;
+    };
+    let format = item
+        .get("output_format")
+        .or_else(|| context.pointer("/image_request/output_format"))
+        .and_then(Value::as_str)
+        .and_then(normalize_openai_image_output_format)
+        .unwrap_or(CODEX_OPENAI_IMAGE_DEFAULT_OUTPUT_FORMAT);
+    let url = format!("data:image/{format};base64,{data}");
+    item.remove("b64_json");
+    item.insert("url".to_string(), Value::String(url));
+    true
+}
+
 fn image_request_operation(report_context: &Value) -> Option<&str> {
     report_context
         .get("image_request")
@@ -1326,7 +1354,7 @@ pub fn maybe_build_openai_image_sync_finalize_product(
     }
     if let Some(provider_body_json) = body_json {
         if openai_image_response_has_standard_data(provider_body_json) {
-            let Some(client_body_json) = crate::formats::shared::image_bridge::
+            let Some(mut client_body_json) = crate::formats::shared::image_bridge::
                 build_openai_image_response_from_standard_image_response(
                     provider_body_json,
                     Some(report_context),
@@ -1334,6 +1362,17 @@ pub fn maybe_build_openai_image_sync_finalize_product(
             else {
                 return Ok(None);
             };
+            if report_context
+                .pointer("/image_request/response_format")
+                .and_then(Value::as_str)
+                == Some("url")
+            {
+                if let Some(images) = client_body_json["data"].as_array_mut() {
+                    for image in images {
+                        project_image_data_url(image, report_context);
+                    }
+                }
+            }
             return Ok(Some(OpenAiImageSyncFinalizeProduct {
                 client_body_json,
                 provider_body_json: provider_body_json.clone(),
@@ -1362,34 +1401,43 @@ pub fn maybe_build_openai_image_sync_finalize_product(
         .and_then(normalize_openai_image_output_format)
         .unwrap_or(CODEX_OPENAI_IMAGE_DEFAULT_OUTPUT_FORMAT);
     let body_bytes = decode_sync_report_body_base64(body_base64)?;
-    let text = std::str::from_utf8(&body_bytes)
-        .map_err(|err| AiSurfaceFinalizeError::new(err.to_string()))?;
-
     let mut created = None;
     let mut completed_response = None;
     let mut images = Vec::new();
     let mut image_keys = BTreeSet::new();
-
-    for raw_block in text.split("\n\n") {
-        let block = raw_block.trim();
-        if block.is_empty() {
+    let mut native_body = None;
+    for record in crate::formats::shared::sse::captured_sse_records(&body_bytes) {
+        let Some(data) = record.data else { continue };
+        if data.is_empty() || data == b"[DONE]" {
             continue;
         }
-        let data_line = block
-            .lines()
-            .find_map(|line| line.trim().strip_prefix("data:").map(str::trim));
-        let Some(data_line) = data_line else {
-            continue;
-        };
-        if data_line.is_empty() || data_line == "[DONE]" {
-            continue;
-        }
-        let event: Value = serde_json::from_str(data_line)?;
+        let event: Value = serde_json::from_slice(&data)?;
         match event
             .get("type")
             .and_then(Value::as_str)
+            .or(record.event.as_deref())
             .unwrap_or_default()
         {
+            "image_generation.completed" | "image_edit.completed" => {
+                let body = native_body.get_or_insert_with(|| serde_json::json!({"data": []}));
+                if let Some(created) = event.get("created_at").or_else(|| event.get("created")) {
+                    body["created"] = created.clone();
+                }
+                if let Some(usage) = event.get("usage") {
+                    body["usage"] = usage.clone();
+                }
+                let data = body["data"]
+                    .as_array_mut()
+                    .expect("native image output array");
+                if data.len() < MAX_IMAGE_OUTPUT_KEYS {
+                    data.push(event);
+                }
+            }
+            "image_generation.failed" | "image_edit.failed" | "error" | "response.failed" => {
+                return Err(AiSurfaceFinalizeError::new(
+                    "Upstream image generation failed",
+                ));
+            }
             "response.created" => {
                 created = event
                     .get("response")
@@ -1440,6 +1488,15 @@ pub fn maybe_build_openai_image_sync_finalize_product(
         }
     }
 
+    if let Some(body) = native_body {
+        return maybe_build_openai_image_sync_finalize_product(
+            report_kind,
+            status_code,
+            Some(report_context),
+            Some(&body),
+            None,
+        );
+    }
     if images.is_empty() {
         return Ok(None);
     }
@@ -1466,25 +1523,23 @@ pub fn maybe_build_openai_image_sync_finalize_product(
             }))
             .collect::<Vec<_>>(),
     });
-    let client_images = images
-        .iter()
-        .map(|image| {
-            let revised_prompt = image.get("revised_prompt").cloned().unwrap_or(Value::Null);
-            let b64_json = image
-                .get("b64_json")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            serde_json::json!({
-                "b64_json": b64_json,
-                "revised_prompt": revised_prompt,
-            })
-        })
-        .collect::<Vec<_>>();
-    let client_body_json = serde_json::json!({
+    let url = report_context
+        .pointer("/image_request/response_format")
+        .and_then(Value::as_str)
+        == Some("url");
+    for image in &mut images {
+        if url {
+            project_image_data_url(image, report_context);
+        }
+        if let Some(item) = image.as_object_mut() {
+            item.remove("output_format");
+        }
+    }
+    let mut client_body_json = serde_json::json!({
         "created": created.unwrap_or_default(),
-        "data": client_images,
         "usage": provider_body_json.get("usage").cloned().unwrap_or(Value::Null),
     });
+    client_body_json["data"] = Value::Array(images);
 
     Ok(Some(OpenAiImageSyncFinalizeProduct {
         client_body_json,
@@ -1572,6 +1627,22 @@ mod tests {
             .finish(&report_context)
             .expect("finish should succeed")
             .is_empty());
+    }
+
+    #[test]
+    fn preview_is_never_promoted_to_completed_image() {
+        let mut stream = OpenAiImageStreamState::default();
+        let context = json!({"image_request":{"partial_images":1}});
+        let wire = concat!(
+            "data: {\"type\":\"response.image_generation_call.partial_image\",\"partial_image_b64\":\"cHJldmlldw==\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"image_generation_call\",\"result\":\"ZmluYWw=\"}]}}\n\n"
+        );
+        let output = utf8(stream.push_chunk(&context, wire.as_bytes()).unwrap());
+        let (_, completed) = output
+            .split_once("event: image_generation.completed")
+            .unwrap();
+        assert!(completed.contains("ZmluYWw="));
+        assert!(!completed.contains("cHJldmlldw=="));
     }
 
     #[test]
@@ -2172,6 +2243,36 @@ mod tests {
             product.provider_body_json["output"][0]["revised_prompt"],
             "revised history prompt"
         );
+    }
+
+    #[test]
+    fn native_image_stream_returns_url_for_completed_images_only_when_aggregated() {
+        let context = json!({
+            "client_api_format":"openai:image", "provider_api_format":"openai:image",
+            "image_request":{"response_format":"url", "output_format":"webp"}
+        });
+        let wire = concat!(
+            "data: {\"type\":\"image_edit.partial_image\",\"b64_json\":\"cHJldmlldw==\"}\r\n\r\n",
+            "data: {\"type\":\"image_edit.completed\",\"b64_json\":\"aGVsbG8=\",\"usage\":{\"total_tokens\":9}}\r\n\r\n"
+        );
+        let encoded = base64::engine::general_purpose::STANDARD.encode(wire);
+        let result = maybe_build_openai_image_sync_finalize_product(
+            "openai_image_sync_finalize",
+            200,
+            Some(&context),
+            None,
+            Some(&encoded),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            result.client_body_json["data"][0]["url"],
+            "data:image/webp;base64,aGVsbG8="
+        );
+        assert_eq!(result.client_body_json["usage"]["total_tokens"], 9);
+        let mut stream = OpenAiImageStreamState::default();
+        let output = utf8(stream.push_chunk(&context, wire.as_bytes()).unwrap());
+        assert!(output.contains("data:image/webp;base64,aGVsbG8="));
     }
 
     #[test]

@@ -4208,14 +4208,7 @@ async fn execute_execution_runtime_stream_inner(
     if plan_kind == OPENAI_IMAGE_STREAM_PLAN_KIND
         && plan.client_api_format == "openai:image"
         && plan.provider_api_format == "gemini:generate_content"
-        && report_context
-            .as_ref()
-            .and_then(|ctx| ctx.pointer("/image_request/n"))
-            .and_then(Value::as_u64)
-            .is_some_and(|n| {
-                (2..=crate::image_capabilities::openai_image_gateway_max_generation_count())
-                    .contains(&n)
-            })
+        && report_context.is_some()
     {
         return crate::execution_runtime::sync::execute_gemini_image_batch_stream(
             state,

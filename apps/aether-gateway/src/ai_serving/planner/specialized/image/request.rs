@@ -456,7 +456,7 @@ async fn resolve_local_openai_image_to_gemini_candidate_payload_parts(
         use crate::ai_serving::planner::antigravity::{
             build_antigravity_v1internal_provider_request, AntigravityV1InternalRequestInput,
         };
-        let Ok(mut request) =
+        let Ok(request) =
             build_antigravity_v1internal_provider_request(AntigravityV1InternalRequestInput {
                 state,
                 parts,
@@ -492,7 +492,6 @@ async fn resolve_local_openai_image_to_gemini_candidate_payload_parts(
             .await;
             return None;
         };
-        request.body["requestType"] = Value::String("image_gen".to_string());
         return Some(LocalOpenAiImageCandidatePayloadParts {
             transport: request.transport,
             auth_header: request.headers.auth_header,

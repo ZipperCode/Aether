@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use base64::Engine as _;
 use serde_json::{json, Map, Number, Value};
 
@@ -41,6 +39,8 @@ pub struct NormalizedOpenAiImageRequest {
     pub requested_model: Option<String>,
     pub summary_json: Value,
     pub(crate) prompt: Option<String>,
+    pub(crate) aspect_ratio: Option<String>,
+    pub(crate) image_size: Option<String>,
     pub(crate) images: Vec<Value>,
     pub(crate) tool: Map<String, Value>,
     image_count: Option<u64>,
@@ -565,17 +565,17 @@ pub fn build_codex_openai_image_api_provider_request_body(
     mapped_model: Option<&str>,
     upstream_is_stream: bool,
 ) -> Option<Value> {
-    let model = resolve_openai_image_api_provider_model(request, mapped_model);
-    let body = build_unprojected_openai_image_api_provider_request_body(
-        request,
-        model,
-        upstream_is_stream,
-    );
-    project_codex_openai_image_api_request_body_with_max_generation_count(
-        &body,
-        request.operation,
-        request.max_generation_count,
-    )
+    project_codex_image(CodexImageRequest {
+        model: resolve_openai_image_api_provider_model(request, mapped_model),
+        prompt: request.prompt.as_deref()?,
+        options: &request.tool,
+        count: request.image_count,
+        max_count: request.max_generation_count,
+        stream: upstream_is_stream,
+        operation: request.operation,
+        images: &request.images,
+        mask: request.tool.get("input_image_mask"),
+    })
 }
 
 fn resolve_openai_image_api_provider_model<'a>(
@@ -610,7 +610,7 @@ fn build_unprojected_openai_image_api_provider_request_body(
     }
     for (key, value) in &request.tool {
         match key.as_str() {
-            "type" | "action" => {}
+            "type" | "action" | "complexity" => {}
             "input_image_mask" => {
                 body.insert("mask".to_string(), value.clone());
             }
@@ -643,23 +643,9 @@ pub fn project_openai_image_api_request_body(
         return None;
     }
 
-    let prompt = non_empty_image_string(projected.get("prompt"))?;
-    let max_prompt_chars = match model_family {
-        OpenAiImageModelFamily::DallE2 => Some(1_000),
-        OpenAiImageModelFamily::DallE3 => Some(4_000),
-        OpenAiImageModelFamily::GptImage
-        | OpenAiImageModelFamily::GptImageMini
-        | OpenAiImageModelFamily::GptImage2 => Some(32_000),
-        OpenAiImageModelFamily::Other => None,
-    };
-    if max_prompt_chars.is_some_and(|limit| prompt.chars().count() > limit) {
-        return None;
-    }
+    validate_image_prompt(projected.get("prompt")?.as_str()?, model_family)?;
 
-    let image_inputs = openai_image_api_inputs(&projected)?
-        .into_iter()
-        .cloned()
-        .collect::<Vec<_>>();
+    let image_inputs = openai_image_api_inputs(&projected)?.to_vec();
     projected.remove("image");
     projected.remove("images");
     let image_input_count = image_inputs.len();
@@ -692,15 +678,7 @@ pub fn project_openai_image_api_request_body(
         }
         OpenAiImageOperation::Edit if image_input_count == 0 => return None,
         OpenAiImageOperation::Edit => {
-            let max_images = match model_family {
-                OpenAiImageModelFamily::DallE2 => 1,
-                OpenAiImageModelFamily::GptImage
-                | OpenAiImageModelFamily::GptImageMini
-                | OpenAiImageModelFamily::GptImage2 => 16,
-                OpenAiImageModelFamily::DallE3 => 0,
-                OpenAiImageModelFamily::Other => usize::MAX,
-            };
-            if image_input_count > max_images {
+            if image_input_count > max_openai_image_inputs(model_family) {
                 return None;
             }
         }
@@ -896,7 +874,7 @@ pub fn project_openai_image_api_request_body(
 
     if let Some(value) = projected.get("size") {
         let value = non_empty_image_string(Some(value))?.to_ascii_lowercase();
-        if !openai_image_size_supported(model_family, &value) {
+        if !openai_image_size_supported(model, model_family, &value) {
             return None;
         }
         projected.insert("size".to_string(), Value::String(value));
@@ -948,19 +926,42 @@ pub(crate) fn insert_standard_openai_image_inputs(
     object.insert("image".to_string(), image);
 }
 
-fn openai_image_api_inputs(object: &Map<String, Value>) -> Option<Vec<&Value>> {
-    match (object.get("image"), object.get("images")) {
-        (Some(_), Some(_)) => None,
-        (Some(Value::Array(images)), None) | (None, Some(Value::Array(images))) => {
-            Some(images.iter().collect())
-        }
-        (Some(image), None) => Some(vec![image]),
-        (None, Some(_)) => None,
-        (None, None) => Some(Vec::new()),
+fn validate_image_prompt(prompt: &str, family: OpenAiImageModelFamily) -> Option<()> {
+    let limit = match family {
+        OpenAiImageModelFamily::DallE2 => 1_000,
+        OpenAiImageModelFamily::DallE3 => 4_000,
+        OpenAiImageModelFamily::GptImage
+        | OpenAiImageModelFamily::GptImageMini
+        | OpenAiImageModelFamily::GptImage2 => 32_000,
+        OpenAiImageModelFamily::Other => usize::MAX,
+    };
+    let trimmed = prompt.trim();
+    (!trimmed.is_empty() && (trimmed.len() <= limit || trimmed.chars().count() <= limit))
+        .then_some(())
+}
+
+fn max_openai_image_inputs(family: OpenAiImageModelFamily) -> usize {
+    match family {
+        OpenAiImageModelFamily::DallE2 => 1,
+        OpenAiImageModelFamily::GptImage
+        | OpenAiImageModelFamily::GptImageMini
+        | OpenAiImageModelFamily::GptImage2 => 16,
+        OpenAiImageModelFamily::DallE3 => 0,
+        OpenAiImageModelFamily::Other => usize::MAX,
     }
 }
 
-fn openai_image_size_supported(family: OpenAiImageModelFamily, size: &str) -> bool {
+fn openai_image_api_inputs(object: &Map<String, Value>) -> Option<&[Value]> {
+    match (object.get("image"), object.get("images")) {
+        (Some(_), Some(_)) => None,
+        (Some(Value::Array(images)), None) | (None, Some(Value::Array(images))) => Some(images),
+        (Some(image), None) => Some(std::slice::from_ref(image)),
+        (None, Some(_)) => None,
+        (None, None) => Some(&[]),
+    }
+}
+
+fn openai_image_size_supported(model: &str, family: OpenAiImageModelFamily, size: &str) -> bool {
     match family {
         OpenAiImageModelFamily::DallE2 => {
             matches!(size, "256x256" | "512x512" | "1024x1024")
@@ -969,7 +970,14 @@ fn openai_image_size_supported(family: OpenAiImageModelFamily, size: &str) -> bo
             matches!(size, "1024x1024" | "1792x1024" | "1024x1792")
         }
         OpenAiImageModelFamily::GptImage | OpenAiImageModelFamily::GptImageMini => {
+            // Dotted GPT Image 2 variants share its dimensions, not its sync-only profile.
+            let second_generation = model
+                .rsplit('/')
+                .next()
+                .and_then(|name| name.get(.."gpt-image-2.".len()))
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("gpt-image-2."));
             matches!(size, "auto" | "1024x1024" | "1536x1024" | "1024x1536")
+                || (second_generation && gpt_image_2_resolution_supported(size))
         }
         OpenAiImageModelFamily::GptImage2 => {
             size == "auto" || gpt_image_2_resolution_supported(size)
@@ -1011,100 +1019,112 @@ pub fn project_codex_openai_image_api_request_body(
     body: &Value,
     operation: OpenAiImageOperation,
 ) -> Option<Value> {
-    project_codex_openai_image_api_request_body_with_max_generation_count(
-        body,
+    let object = body.as_object()?;
+    if let Some(value) = object.get("response_format") {
+        normalize_image_response_format(Some(value.as_str()?))?;
+    }
+    project_codex_image(CodexImageRequest {
+        model: object.get("model")?.as_str()?,
+        prompt: object.get("prompt")?.as_str()?,
+        options: object,
+        count: match object.get("n") {
+            Some(n) => Some(n.as_u64()?),
+            None => None,
+        },
+        max_count: OPENAI_IMAGE_MAX_GENERATION_COUNT,
+        stream: match object.get("stream") {
+            Some(stream) => stream.as_bool()?,
+            None => false,
+        },
         operation,
-        OPENAI_IMAGE_MAX_GENERATION_COUNT,
-    )
+        images: openai_image_api_inputs(object)?,
+        mask: object.get("mask"),
+    })
 }
 
-fn project_codex_openai_image_api_request_body_with_max_generation_count(
-    body: &Value,
+struct CodexImageRequest<'a> {
+    model: &'a str,
+    prompt: &'a str,
+    options: &'a Map<String, Value>,
+    count: Option<u64>,
+    max_count: u64,
+    stream: bool,
     operation: OpenAiImageOperation,
-    max_generation_count: u64,
-) -> Option<Value> {
-    let source_object = body.as_object()?;
-    let source_images = if operation == OpenAiImageOperation::Edit {
-        let images = collect_codex_openai_image_urls(source_object)?;
-        if images.is_empty() || images.len() > 5 {
+    images: &'a [Value],
+    mask: Option<&'a Value>,
+}
+
+// Codex accepts reference images on both endpoints. Only send image controls;
+// user and response_format belong to the client-facing request.
+fn project_codex_image(request: CodexImageRequest<'_>) -> Option<Value> {
+    let model = request.model.trim();
+    let family = openai_image_model_family(model);
+    if model.is_empty()
+        || request.images.len() > max_openai_image_inputs(family)
+        || (request.images.is_empty()
+            && (request.operation == OpenAiImageOperation::Edit || request.mask.is_some()))
+    {
+        return None;
+    }
+    validate_image_prompt(request.prompt, family)?;
+    let mut body = Map::new();
+    body.insert("model".to_string(), Value::String(model.to_string()));
+    body.insert(
+        "prompt".to_string(),
+        Value::String(request.prompt.to_string()),
+    );
+    if let Some(n) = request.count {
+        if !(1..=request.max_count.min(OPENAI_IMAGE_MAX_GENERATION_COUNT)).contains(&n) {
             return None;
         }
-        images
-    } else {
-        Vec::new()
-    };
-    let model = body.get("model").and_then(Value::as_str)?;
-    let projected_body =
-        project_openai_image_api_request_body(body, model, operation, max_generation_count)?;
-    let object = projected_body.as_object()?;
-    if object.keys().any(|key| {
-        !matches!(
-            key.as_str(),
-            "model"
-                | "prompt"
-                | "background"
-                | "n"
-                | "quality"
-                | "size"
-                | "images"
-                | "output_format"
-                | "response_format"
-                | "stream"
-        )
-    }) {
+        body.insert("n".to_string(), Value::from(n));
+    }
+    if request.stream {
+        body.insert("stream".to_string(), Value::Bool(true));
+    }
+    for &key in IMAGE_TOOL_OPTIONS {
+        let Some(value) = request.options.get(key) else {
+            continue;
+        };
+        let normalized = match key {
+            "size" => {
+                let size = non_empty_image_string(Some(value))?.to_ascii_lowercase();
+                if !openai_image_size_supported(model, family, &size) {
+                    return None;
+                }
+                Value::String(size)
+            }
+            "background" => image_enum(value, &["transparent", "opaque", "auto"])?,
+            "moderation" => image_enum(value, &["low", "auto"])?,
+            "input_fidelity" => image_enum(value, &["low", "high"])?,
+            _ => normalize_image_tool_option(key, value)?,
+        };
+        body.insert(key.to_string(), normalized);
+    }
+    if body.get("background").and_then(Value::as_str) == Some("transparent")
+        && body.get("output_format").and_then(Value::as_str) == Some("jpeg")
+    {
         return None;
     }
+    if !request.images.is_empty() {
+        let images = request
+            .images
+            .iter()
+            .map(codex_image_url)
+            .collect::<Option<Vec<_>>>()?;
+        body.insert("images".to_string(), Value::Array(images));
+    }
+    if let Some(mask) = request.mask {
+        body.insert("mask".to_string(), codex_image_url(mask)?);
+    }
+    Some(Value::Object(body))
+}
 
-    let model = non_empty_image_string(object.get("model"))?;
-    let prompt = non_empty_image_string(object.get("prompt"))?;
-    if object
-        .get("stream")
-        .is_some_and(|value| !value.is_boolean())
-    {
-        return None;
-    }
-    if object
-        .get("response_format")
-        .is_some_and(|value| value.as_str() != Some("b64_json"))
-    {
-        return None;
-    }
-
-    let mut projected = Map::new();
-    if operation == OpenAiImageOperation::Edit {
-        projected.insert("images".to_string(), Value::Array(source_images));
-    } else if object.contains_key("image") || object.contains_key("images") {
-        return None;
-    }
-    projected.insert("prompt".to_string(), Value::String(prompt.to_string()));
-    if let Some(background) =
-        optional_codex_image_enum(object.get("background"), &["transparent", "opaque", "auto"])?
-    {
-        projected.insert("background".to_string(), Value::String(background));
-    }
-    projected.insert("model".to_string(), Value::String(model.to_string()));
-    if let Some(n) = object.get("n") {
-        let n = n
-            .as_u64()
-            .filter(|value| (1..=OPENAI_IMAGE_MAX_GENERATION_COUNT).contains(value))?;
-        projected.insert("n".to_string(), Value::Number(Number::from(n)));
-    }
-    if let Some(quality) =
-        optional_codex_image_enum(object.get("quality"), &["low", "medium", "high", "auto"])?
-    {
-        projected.insert("quality".to_string(), Value::String(quality));
-    }
-    if let Some(size) = object.get("size") {
-        projected.insert(
-            "size".to_string(),
-            Value::String(non_empty_image_string(Some(size))?.to_string()),
-        );
-    }
-    // 公共投影已校验模型与枚举，Codex 直接保留规范值，避免二次投影丢失输出格式。
-    if let Some(output_format) = object.get("output_format") {
-        projected.insert("output_format".to_string(), output_format.clone());
-    }
-    Some(Value::Object(projected))
+fn image_enum(value: &Value, choices: &[&str]) -> Option<Value> {
+    let text = non_empty_image_string(Some(value))?.to_ascii_lowercase();
+    choices
+        .contains(&text.as_str())
+        .then_some(Value::String(text))
 }
 
 fn non_empty_image_string(value: Option<&Value>) -> Option<&str> {
@@ -1114,35 +1134,23 @@ fn non_empty_image_string(value: Option<&Value>) -> Option<&str> {
         .filter(|value| !value.is_empty())
 }
 
-fn optional_codex_image_enum(value: Option<&Value>, allowed: &[&str]) -> Option<Option<String>> {
-    let Some(value) = value else {
-        return Some(None);
+fn codex_image_url(image: &Value) -> Option<Value> {
+    let image_url = if let Some(url) = image.as_str() {
+        url.trim()
+    } else {
+        let object = image.as_object()?;
+        if object
+            .keys()
+            .any(|key| !matches!(key.as_str(), "type" | "image_url" | "url"))
+            || object
+                .get("type")
+                .is_some_and(|value| value.as_str() != Some("input_image"))
+        {
+            return None;
+        }
+        non_empty_image_string(object.get("image_url").or_else(|| object.get("url")))?
     };
-    let value = non_empty_image_string(Some(value))?.to_ascii_lowercase();
-    allowed
-        .iter()
-        .any(|allowed| value == *allowed)
-        .then_some(Some(value))
-}
-
-fn collect_codex_openai_image_urls(object: &Map<String, Value>) -> Option<Vec<Value>> {
-    openai_image_api_inputs(object)?
-        .into_iter()
-        .map(|image| {
-            let image = image.as_object()?;
-            if image
-                .keys()
-                .any(|key| !matches!(key.as_str(), "type" | "image_url"))
-                || image
-                    .get("type")
-                    .is_some_and(|value| value.as_str() != Some("input_image"))
-            {
-                return None;
-            }
-            let image_url = non_empty_image_string(image.get("image_url"))?;
-            Some(json!({ "image_url": image_url }))
-        })
-        .collect()
+    (!image_url.is_empty()).then(|| json!({ "image_url": image_url }))
 }
 
 fn normalize_openai_image_json_request(
@@ -1157,7 +1165,11 @@ fn normalize_openai_image_json_request(
     }
     let requested_model =
         normalize_requested_image_model(object.get("model").and_then(Value::as_str));
-    let prompt = normalize_prompt(object.get("prompt"), operation)?;
+    let prompt = object
+        .get("prompt")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(ToOwned::to_owned);
     let response_format =
         normalize_image_response_format(object.get("response_format").and_then(Value::as_str))?;
     let output_format =
@@ -1190,12 +1202,16 @@ fn normalize_openai_image_json_request(
         return None;
     }
 
-    let tool = build_tool_options_from_json(object, operation, mask.as_ref())?;
+    let tool = build_tool_options(object, operation, mask.as_ref())?;
 
     Some(NormalizedOpenAiImageRequest {
         operation,
         requested_model,
         prompt,
+        aspect_ratio: json_text_field(object, "aspect_ratio")
+            .or_else(|| json_text_field(object, "aspectRatio")),
+        image_size: json_text_field(object, "image_size")
+            .or_else(|| json_text_field(object, "imageSize")),
         images,
         tool,
         image_count,
@@ -1226,13 +1242,15 @@ fn normalize_openai_image_multipart_request(
     if image_count.is_some_and(|value| value == 0 || value > max_generation_count(options)) {
         return None;
     }
-    let prompt = normalize_prompt(
-        find_multipart_text_field(&multipart_fields, "prompt")
-            .as_ref()
-            .map(|value| Value::String(value.clone()))
-            .as_ref(),
-        operation,
-    )?;
+    let prompt = multipart_fields
+        .iter()
+        .find(|field| field.name.trim() == "prompt")
+        .map(|field| String::from_utf8_lossy(&field.data).into_owned())
+        .filter(|value| !value.trim().is_empty());
+    let aspect_ratio = find_multipart_text_field(&multipart_fields, "aspect_ratio")
+        .or_else(|| find_multipart_text_field(&multipart_fields, "aspectRatio"));
+    let image_size = find_multipart_text_field(&multipart_fields, "image_size")
+        .or_else(|| find_multipart_text_field(&multipart_fields, "imageSize"));
     let response_format = normalize_image_response_format(
         find_multipart_text_field(&multipart_fields, "response_format").as_deref(),
     )?;
@@ -1256,7 +1274,7 @@ fn normalize_openai_image_multipart_request(
 
     let mut images = Vec::new();
     let mut mask = None;
-    let mut raw_tool_values = BTreeMap::new();
+    let mut raw_tool_values = Map::new();
 
     for field in multipart_fields {
         let name = field.name.trim().to_string();
@@ -1271,21 +1289,10 @@ fn normalize_openai_image_multipart_request(
             mask = Some(multipart_file_to_input_image(&field));
             continue;
         }
-        if matches!(
-            name.as_str(),
-            "size"
-                | "quality"
-                | "background"
-                | "output_format"
-                | "output_compression"
-                | "moderation"
-                | "input_fidelity"
-                | "partial_images"
-                | "style"
-        ) {
+        if IMAGE_TOOL_OPTIONS.contains(&name.as_str()) {
             raw_tool_values.insert(
                 name,
-                String::from_utf8_lossy(&field.data).trim().to_string(),
+                Value::String(String::from_utf8_lossy(&field.data).into_owned()),
             );
         }
     }
@@ -1294,12 +1301,14 @@ fn normalize_openai_image_multipart_request(
         return None;
     }
 
-    let tool = build_tool_options_from_multipart(raw_tool_values, operation, mask.as_ref())?;
+    let tool = build_tool_options(&raw_tool_values, operation, mask.as_ref())?;
 
     Some(NormalizedOpenAiImageRequest {
         operation,
         requested_model,
         prompt,
+        aspect_ratio,
+        image_size,
         images,
         tool,
         image_count,
@@ -1320,19 +1329,6 @@ fn normalize_requested_image_model(value: Option<&str>) -> Option<String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(ToOwned::to_owned)
-}
-
-fn normalize_prompt(
-    value: Option<&Value>,
-    operation: OpenAiImageOperation,
-) -> Option<Option<String>> {
-    let prompt = value
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned);
-    let _ = operation;
-    Some(prompt)
 }
 
 fn normalize_image_response_format(
@@ -1408,44 +1404,36 @@ fn build_image_request_summary_json(
     Value::Object(summary)
 }
 
-fn build_tool_options_from_json(
-    object: &Map<String, Value>,
-    operation: OpenAiImageOperation,
-    mask: Option<&Value>,
-) -> Option<Map<String, Value>> {
-    let mut raw_values = BTreeMap::new();
-    for key in [
-        "size",
-        "quality",
-        "background",
-        "output_format",
-        "output_compression",
-        "moderation",
-        "input_fidelity",
-        "partial_images",
-        "style",
-    ] {
-        if let Some(value) = object.get(key) {
-            raw_values.insert(key.to_string(), value.clone());
-        }
-    }
-    build_tool_options(raw_values, operation, mask)
-}
+const IMAGE_TOOL_OPTIONS: &[&str] = &[
+    "size",
+    "quality",
+    "complexity",
+    "background",
+    "output_format",
+    "output_compression",
+    "moderation",
+    "input_fidelity",
+    "partial_images",
+    "style",
+];
 
-fn build_tool_options_from_multipart(
-    raw_values: BTreeMap<String, String>,
-    operation: OpenAiImageOperation,
-    mask: Option<&Value>,
-) -> Option<Map<String, Value>> {
-    let mut normalized_values = BTreeMap::new();
-    for (key, value) in raw_values {
-        normalized_values.insert(key, Value::String(value));
+fn normalize_image_tool_option(key: &str, value: &Value) -> Option<Value> {
+    match key {
+        "size" | "complexity" | "background" | "moderation" | "input_fidelity" | "style" => {
+            normalize_non_empty_string_value(value)
+        }
+        "output_format" => normalize_output_format_value(value),
+        "quality" => normalize_quality_value(value),
+        "output_compression" => normalize_output_compression_value(value),
+        "partial_images" => normalize_partial_images(Some(value))
+            .flatten()
+            .map(Value::from),
+        _ => None,
     }
-    build_tool_options(normalized_values, operation, mask)
 }
 
 fn build_tool_options(
-    raw_values: BTreeMap<String, Value>,
+    raw_values: &Map<String, Value>,
     operation: OpenAiImageOperation,
     mask: Option<&Value>,
 ) -> Option<Map<String, Value>> {
@@ -1464,20 +1452,10 @@ fn build_tool_options(
             .to_string(),
         ),
     );
-    for (key, value) in raw_values {
-        let normalized = match key.as_str() {
-            "size" | "background" | "moderation" | "input_fidelity" | "style" => {
-                normalize_non_empty_string_value(&value)
-            }
-            "output_format" => normalize_output_format_value(&value),
-            "quality" => normalize_quality_value(&value),
-            "output_compression" => normalize_output_compression_value(&value),
-            "partial_images" => normalize_partial_images(Some(&value))
-                .flatten()
-                .map(|value| Value::Number(Number::from(value))),
-            _ => Some(value),
-        }?;
-        tool.insert(key, normalized);
+    for &key in IMAGE_TOOL_OPTIONS {
+        if let Some(value) = raw_values.get(key) {
+            tool.insert(key.to_string(), normalize_image_tool_option(key, value)?);
+        }
     }
     if let Some(mask) = mask {
         tool.insert("input_image_mask".to_string(), mask_payload(mask));
@@ -1498,6 +1476,7 @@ pub fn normalize_openai_image_quality(value: &str) -> Option<&'static str> {
         "low" => Some("low"),
         "medium" | "standard" => Some("medium"),
         "high" | "hd" => Some("high"),
+        "xhigh" => Some("xhigh"),
         "auto" => Some("auto"),
         _ => None,
     }
@@ -2406,7 +2385,16 @@ mod tests {
                 "gpt-image-2\r\n",
                 "--{boundary}\r\n",
                 "Content-Disposition: form-data; name=\"prompt\"\r\n\r\n",
-                "edit this image\r\n",
+                "  edit this image\n\r\n",
+                "--{boundary}\r\n",
+                "Content-Disposition: form-data; name=\"quality\"\r\n\r\nxhigh\r\n",
+                "--{boundary}\r\n",
+                "Content-Disposition: form-data; name=\"complexity\"\r\n\r\nhigh\r\n",
+                "--{boundary}\r\n",
+                "Content-Disposition: form-data; name=\"partial_images\"\r\n\r\n2\r\n",
+                "--{boundary}\r\n",
+                "Content-Disposition: form-data; name=\"mask\"; filename=\"mask.png\"\r\n",
+                "Content-Type: image/png\r\n\r\nmask\r\n",
                 "--{boundary}\r\n",
                 "Content-Disposition: form-data; name=\"image\"; filename=\"image.jpg\"\r\n",
                 "Content-Type: image/jpeg\r\n\r\n",
@@ -2426,7 +2414,13 @@ mod tests {
 
         assert_eq!(request.operation, OpenAiImageOperation::Edit);
         assert_eq!(request.requested_model.as_deref(), Some("gpt-image-2"));
-        assert_eq!(request.prompt.as_deref(), Some("edit this image"));
+        let body = build_codex_openai_image_api_provider_request_body(&request, None, false)
+            .expect("multipart edit with a mask should project");
+        assert_eq!(body["prompt"], "  edit this image\n");
+        assert_eq!(body["quality"], "xhigh");
+        assert_eq!(body["complexity"], "high");
+        assert_eq!(body["partial_images"], 2);
+        assert_eq!(body["mask"]["image_url"], "data:image/png;base64,bWFzaw==");
         assert_eq!(request.images.len(), 1);
         assert_eq!(
             request.tool.get("action").and_then(|value| value.as_str()),
@@ -2789,29 +2783,44 @@ mod tests {
     }
 
     #[test]
-    fn rejects_fields_outside_the_codex_images_contract() {
-        let parts = request_parts("/v1/images/edits", Some("application/json"));
-        for unsupported in [
-            json!({"mask": "data:image/png;base64,bWFzaw=="}),
-            json!({"input_fidelity": "high"}),
-            json!({"partial_images": 1}),
-            json!({"response_format": "url"}),
-            json!({"user": "user-123"}),
-        ] {
-            let mut body = json!({
-                "model": "gpt-image-2",
-                "prompt": "edit image",
-                "image": {"image_url": "data:image/png;base64,aW1hZ2U="}
-            });
-            body.as_object_mut()
-                .expect("body object")
-                .extend(unsupported.as_object().expect("unsupported object").clone());
-            let request = normalize_openai_image_request(&parts, &body, None)
-                .expect("request should normalize before provider projection");
-            assert!(
-                build_codex_openai_image_api_provider_request_body(&request, None, false).is_none(),
-                "unsupported body should be rejected: {body}"
+    fn codex_images_preserve_references_prompt_and_controls() {
+        let images = (1..=6)
+            .map(|i| json!({"image_url": format!("https://example.test/{i}.png")}))
+            .collect::<Vec<_>>();
+        let expected = json!({
+            "model": "gpt-image-2.6-flare",
+            "prompt": "  draw exactly:\n  海报  \n",
+            "images": images,
+            "mask": {"image_url": "data:image/png;base64,bWFzaw=="},
+            "size": "3840x2160",
+            "input_fidelity": "high",
+            "complexity": "high",
+            "output_format": "webp",
+            "output_compression": 75,
+            "style": "natural",
+            "moderation": "low",
+            "stream": true,
+            "partial_images": 2
+        });
+        let mut body = expected.clone();
+        body["user"] = json!("user-123");
+        body["response_format"] = json!("url");
+        body["unknown"] = json!({"ignored":true});
+        body["aspectRatio"] = json!("16:9");
+        body["image_size"] = json!("4K");
+        for path in ["/v1/images/generations", "/v1/images/edits"] {
+            let parts = request_parts(path, Some("application/json"));
+            let request = normalize_openai_image_request(&parts, &body, None).expect("images");
+            assert_eq!(request.summary_json["response_format"], "url");
+            assert_eq!(
+                build_codex_openai_image_api_provider_request_body(&request, None, true).as_ref(),
+                Some(&expected)
             );
+            assert_eq!(
+                project_codex_openai_image_api_request_body(&body, request.operation).as_ref(),
+                Some(&expected)
+            );
+            assert!(build_openai_image_api_provider_request_body(&request, None, true).is_none());
         }
     }
 
@@ -2839,6 +2848,12 @@ mod tests {
                 "model": "gpt-image-2",
                 "prompt": "edit image",
                 "images": [{"file_id": "file_123"}]
+            }),
+            json!({
+                "model": "gpt-image-2",
+                "prompt": "edit image",
+                "image": {"image_url": "https://example.test/input.png"},
+                "mask": {"file_id": "file_123"}
             }),
         ] {
             assert!(
@@ -2961,6 +2976,18 @@ mod tests {
         .expect("GPT Image 2 should accept its synchronous generation fields");
         assert!(gpt_image_2.get("response_format").is_none());
         assert_eq!(gpt_image_2["size"], "1536x864");
+        for model in ["gpt-image-2.5-sunburst", "openai/gpt-image-2.6"] {
+            let body = json!({"model": model, "prompt": "draw", "size": "2048x1152"});
+            assert_eq!(
+                project_openai_image_api_request_body(
+                    &body,
+                    model,
+                    OpenAiImageOperation::Generate,
+                    10,
+                ),
+                Some(body)
+            );
+        }
 
         for invalid in [
             json!({

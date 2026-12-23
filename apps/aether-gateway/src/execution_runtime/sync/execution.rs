@@ -1578,13 +1578,27 @@ fn parse_openai_image_sync_sse_frame(block: &[u8]) -> Option<OpenAiImageSyncSseF
                 })
         });
     let event_name = event_name.or(data_event_name)?;
-    let is_partial_image = event_name == "response.image_generation_call.partial_image";
-    let is_completed = event_name == "response.completed";
+    let is_partial_image = matches!(
+        event_name.as_str(),
+        "response.image_generation_call.partial_image"
+            | "image_generation.partial_image"
+            | "image_edit.partial_image"
+    );
+    let is_completed = matches!(
+        event_name.as_str(),
+        "response.completed" | "image_generation.completed" | "image_edit.completed"
+    );
     let is_failed = event_name == "response.failed"
         || event_name == "response.error"
         || event_name == "error"
         || event_name.ends_with(".failed");
-    let client_visible_event = if is_partial_image {
+    let client_visible_event = if event_name == "image_edit.partial_image" {
+        Some("image_edit.partial_image")
+    } else if event_name == "image_edit.completed" {
+        Some("image_edit.completed")
+    } else if event_name == "image_edit.failed" {
+        Some("image_edit.failed")
+    } else if is_partial_image {
         Some("image_generation.partial_image")
     } else if is_completed {
         Some("image_generation.completed")
@@ -2874,8 +2888,8 @@ async fn execute_execution_runtime_sync_impl(
     let mut signature_rejected;
     let mut image_batch = report_context.as_ref()
         .filter(|_| plan_kind == OPENAI_IMAGE_SYNC_PLAN_KIND && plan.provider_api_format == "gemini:generate_content")
-        .and_then(|ctx| ctx.pointer("/image_request/n").and_then(Value::as_u64))
-        .filter(|count| (2..=crate::image_capabilities::openai_image_gateway_max_generation_count()).contains(count))
+        .map(|ctx| ctx.pointer("/image_request/n").and_then(Value::as_u64).unwrap_or(1))
+        .filter(|count| (1..=crate::image_capabilities::openai_image_gateway_max_generation_count()).contains(count))
         .map(|count| gemini_image_batch::GeminiImageBatch::new(count as usize));
     let (
         result_error_type,
@@ -5787,6 +5801,11 @@ mod tests {
             b"data: {\"type\":\"response.completed\",\"response\":{}}\n\n",
         )
         .expect("completed frame");
+        let edit =
+            parse_openai_image_sync_sse_frame(b"data: {\"type\":\"image_edit.completed\"}\n\n")
+                .unwrap();
+        assert!(edit.is_completed);
+        assert_eq!(edit.client_visible_event, Some("image_edit.completed"));
         assert_eq!(completed.event_name, "response.completed");
         assert!(completed.is_completed);
         assert_eq!(

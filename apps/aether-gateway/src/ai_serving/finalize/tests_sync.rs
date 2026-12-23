@@ -2193,7 +2193,7 @@ async fn local_finalize_handles_openai_image_stream_response_from_output_item_do
 }
 
 #[tokio::test]
-async fn local_finalize_returns_b64_json_even_when_url_response_format_requested() {
+async fn local_finalize_returns_webp_data_url_when_requested() {
     let payload = GatewaySyncReportRequest {
         trace_id: "trace-openai-image-finalize-url-123".to_string(),
         report_kind: "openai_image_sync_finalize".to_string(),
@@ -2242,8 +2242,11 @@ async fn local_finalize_returns_b64_json_even_when_url_response_format_requested
         .expect("response body should read");
     let response_json: serde_json::Value =
         serde_json::from_slice(&response_body).expect("response should be json");
-    assert_eq!(response_json["data"][0]["b64_json"], "aGVsbG8=");
-    assert!(response_json["data"][0].get("url").is_none());
+    assert_eq!(
+        response_json["data"][0]["url"],
+        "data:image/webp;base64,aGVsbG8="
+    );
+    assert!(response_json["data"][0].get("b64_json").is_none());
     assert_eq!(
         response_json["data"][0]["revised_prompt"],
         "revised webp prompt"
@@ -2302,7 +2305,7 @@ async fn local_finalize_defaults_gpt_image_stream_response_to_b64_json() {
 }
 
 #[tokio::test]
-async fn local_finalize_forces_gpt_image_stream_response_to_b64_json_even_when_url_requested() {
+async fn local_finalize_returns_gpt_image_stream_as_requested_png_data_url() {
     let payload = GatewaySyncReportRequest {
         trace_id: "trace-openai-image-finalize-force-b64-123".to_string(),
         report_kind: "openai_image_sync_finalize".to_string(),
@@ -2349,6 +2352,9 @@ async fn local_finalize_forces_gpt_image_stream_response_to_b64_json_even_when_u
         .expect("response body should read");
     let response_json: serde_json::Value =
         serde_json::from_slice(&response_body).expect("response should be json");
-    assert_eq!(response_json["data"][0]["b64_json"], "aGVsbG8=");
-    assert!(response_json["data"][0].get("url").is_none());
+    assert_eq!(
+        response_json["data"][0]["url"],
+        "data:image/png;base64,aGVsbG8="
+    );
+    assert!(response_json["data"][0].get("b64_json").is_none());
 }

@@ -287,8 +287,9 @@ async fn gateway_executes_codex_image_stream_via_local_decision_gate_after_oauth
                         .unwrap_or(false),
                 });
                 let frames = concat!(
-                    "{\"type\":\"headers\",\"payload\":{\"kind\":\"headers\",\"status_code\":200,\"headers\":{\"content-type\":\"application/json\"}}}\n",
-                    "{\"type\":\"data\",\"payload\":{\"kind\":\"data\",\"text\":\"{\\\"created\\\":1776991097,\\\"data\\\":[{\\\"b64_json\\\":\\\"aGVsbG8=\\\",\\\"revised_prompt\\\":\\\"水墨视觉海报\\\"}],\\\"usage\\\":{\\\"input_tokens\\\":11,\\\"output_tokens\\\":22,\\\"total_tokens\\\":33}}\"}}\n",
+                    "{\"type\":\"headers\",\"payload\":{\"kind\":\"headers\",\"status_code\":200,\"headers\":{\"content-type\":\"text/event-stream\"}}}\n",
+                    "{\"type\":\"data\",\"payload\":{\"kind\":\"data\",\"text\":\"event: image_generation.partial_image\\ndata: {\\\"type\\\":\\\"image_generation.partial_image\\\",\\\"b64_json\\\":\\\"cHJldmlldw==\\\"}\\n\\n\"}}\n",
+                    "{\"type\":\"data\",\"payload\":{\"kind\":\"data\",\"text\":\"event: image_generation.completed\\ndata: {\\\"type\\\":\\\"image_generation.completed\\\",\\\"b64_json\\\":\\\"aGVsbG8=\\\",\\\"usage\\\":{\\\"input_tokens\\\":11,\\\"output_tokens\\\":22,\\\"total_tokens\\\":33}}\\n\\n\"}}\n",
                     "{\"type\":\"telemetry\",\"payload\":{\"kind\":\"telemetry\",\"telemetry\":{\"elapsed_ms\":41}}}\n",
                     "{\"type\":\"eof\",\"payload\":{\"kind\":\"eof\"}}\n"
                 );
@@ -359,7 +360,7 @@ async fn gateway_executes_codex_image_stream_via_local_decision_gate_after_oauth
             "codex_cli_rs/0.250.0",
         )
         .body(
-            "{\"model\":\"gpt-image-2\",\"prompt\":\"生成一张水墨视觉海报\",\"background\":\"auto\",\"quality\":\"auto\",\"size\":\"auto\",\"stream\":true,\"response_format\":\"b64_json\"}",
+            r#"{"model":"gpt-image-2","prompt":"生成一张水墨视觉海报","background":"auto","quality":"xhigh","size":"auto","stream":true,"partial_images":1,"style":"natural","response_format":"b64_json"}"#,
         )
         .send()
         .await
@@ -381,6 +382,7 @@ async fn gateway_executes_codex_image_stream_via_local_decision_gate_after_oauth
     assert!(response_text.contains("event: image_generation.completed"));
     assert!(response_text.contains("\"type\":\"image_generation.completed\""));
     assert!(response_text.contains("\"b64_json\":\"aGVsbG8=\""));
+    assert!(response_text.contains("event: image_generation.partial_image"));
     assert!(response_text.contains("\"total_tokens\":33"));
     assert!(!response_text.contains("response.completed"));
 
@@ -420,8 +422,11 @@ async fn gateway_executes_codex_image_stream_via_local_decision_gate_after_oauth
             "prompt": "生成一张水墨视觉海报",
             "background": "auto",
             "model": "gpt-image-2",
-            "quality": "auto",
-            "size": "auto"
+            "quality": "xhigh",
+            "size": "auto",
+            "style": "natural",
+            "stream": true,
+            "partial_images": 1
         })
     );
     // 来路 codex_cli_rs 新版本经透传保留到上游计划，不再被内置回退版本覆盖。
@@ -436,7 +441,7 @@ async fn gateway_executes_codex_image_stream_via_local_decision_gate_after_oauth
     for header in ["x-client-request-id", "session-id", "thread-id"] {
         assert!(seen_execution_runtime_request.headers.get(header).is_none());
     }
-    assert!(!seen_execution_runtime_request.plan_stream);
+    assert!(seen_execution_runtime_request.plan_stream);
 
     gateway_handle.abort();
     execution_runtime_handle.abort();
@@ -921,6 +926,7 @@ async fn gateway_executes_codex_image_stream_with_key_model_allowlist_via_real_l
             "background": "auto",
             "model": "gpt-image-future-test",
             "n": 1,
+            "stream": true,
             "quality": "high",
             "size": "1024x1024"
         })
@@ -1236,8 +1242,8 @@ async fn gateway_bridges_codex_image_sync_json_to_streaming_image_sse_impl() {
         seen_execution_runtime_request.trace_id,
         "trace-codex-image-stream-json-123"
     );
-    assert!(!seen_execution_runtime_request.request_stream);
-    assert!(!seen_execution_runtime_request.plan_stream);
+    assert!(seen_execution_runtime_request.request_stream);
+    assert!(seen_execution_runtime_request.plan_stream);
 
     gateway_handle.abort();
     execution_runtime_handle.abort();
@@ -1276,7 +1282,7 @@ fn image_bridge_auth_snapshot(api_key_id: &str, user_id: &str) -> StoredAuthApiK
             "openai:responses",
             "openai:image"
         ])),
-        Some(serde_json::json!(["gpt-image-2"])),
+        Some(serde_json::json!(["gpt-6-luna", "gpt-image-2"])),
         api_key_id.to_string(),
         Some("default".to_string()),
         true,
@@ -1291,7 +1297,7 @@ fn image_bridge_auth_snapshot(api_key_id: &str, user_id: &str) -> StoredAuthApiK
             "openai:responses",
             "openai:image"
         ])),
-        Some(serde_json::json!(["gpt-image-2"])),
+        Some(serde_json::json!(["gpt-6-luna", "gpt-image-2"])),
     )
     .expect("auth snapshot should build")
 }
@@ -1591,7 +1597,7 @@ async fn gateway_routes_openai_responses_stream_image_intent_to_openai_image_pla
         .header(http::header::AUTHORIZATION, format!("Bearer {client_api_key}"))
         .header(TRACE_ID_HEADER, "trace-responses-stream-image-bridge-123")
         .body(
-            r#"{"model":"gpt-image-2","input":"Draw a mountain observatory","tools":[{"type":"image_generation","size":"1024x1024"}],"tool_choice":{"type":"image_generation"},"stream":true}"#,
+            r#"{"model":"gpt-6-luna","input":"Draw a mountain observatory","tools":[{"type":"image_generation","model":"gpt-image-2","size":"1024x1024"}],"tool_choice":{"type":"image_generation"},"stream":true}"#,
         )
         .send()
         .await

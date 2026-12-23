@@ -93,7 +93,7 @@ impl GeminiImageBatch {
 
     pub(super) fn finish(&mut self, response: &mut Value) {
         response["candidates"] = Value::Array(std::mem::take(&mut self.candidates));
-        if !self.usage.is_empty() {
+        if self.requested > 1 && !self.usage.is_empty() {
             response["usageMetadata"] = Value::Object(std::mem::take(&mut self.usage));
         }
     }
@@ -178,9 +178,22 @@ pub(in crate::execution_runtime) async fn execute_gemini_image_batch_stream(
         (result, delivery.last, scope, fallback)
     });
 
+    let stream_response = |body| {
+        let headers = BTreeMap::from([("content-type".into(), "text/event-stream".into())]);
+        let response =
+            build_client_response_from_parts(200, &headers, body, trace_id, Some(decision))?;
+        attach_control_metadata_headers(response, Some(&request_id), candidate_id.as_deref())
+            .map(Some)
+    };
     // Before the first accepted image the scheduler still owns HTTP status and retry scope.
     let first = tokio::select! {
-        (result, _, scope, fallback) = &mut execution => {
+        (result, last, scope, fallback) = &mut execution => {
+            // A single slot only publishes the held completion, never an intermediate event.
+            if let (Ok(Some(response)), Some(bytes)) = (&result, last) {
+                if response.status().is_success() {
+                    return stream_response(Body::from(bytes));
+                }
+            }
             if let Some(out) = retry_scope { *out = scope; }
             if let Some(out) = retry_fallback { *out = fallback; }
             return result;
@@ -216,13 +229,5 @@ pub(in crate::execution_runtime) async fn execute_gemini_image_batch_stream(
         let name = if edit { "image_edit.failed" } else { "image_generation.failed" };
         yield Ok(Bytes::from(format!("event: {name}\ndata: {}\n\n", json!({"type":name,"error":error}))));
     };
-    let headers = BTreeMap::from([("content-type".into(), "text/event-stream".into())]);
-    let response = build_client_response_from_parts(
-        200,
-        &headers,
-        Body::from_stream(body),
-        trace_id,
-        Some(decision),
-    )?;
-    attach_control_metadata_headers(response, Some(&request_id), candidate_id.as_deref()).map(Some)
+    stream_response(Body::from_stream(body))
 }

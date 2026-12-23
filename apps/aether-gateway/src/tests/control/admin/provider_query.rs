@@ -6631,7 +6631,7 @@ async fn gateway_handles_openai_image_test_model_locally_impl() {
             assert_eq!(plan.provider_api_format, "openai:image");
             assert_eq!(plan.model_name.as_deref(), Some("gpt-image-1"));
             assert_eq!(plan.url, "https://api.openai.example/v1/images/generations");
-            assert!(!plan.stream);
+            assert!(plan.stream);
             assert_eq!(
                 plan.headers.get("authorization").map(String::as_str),
                 Some("Bearer sk-test-image")
@@ -6651,11 +6651,7 @@ async fn gateway_handles_openai_image_test_model_locally_impl() {
                     .and_then(|value| value.as_str()),
                 Some("Draw a small blue square")
             );
-            assert!(plan
-                .body
-                .json_body
-                .as_ref()
-                .is_some_and(|body| body.get("stream").is_none()));
+            assert_eq!(plan.body.json_body.as_ref().unwrap()["stream"], true);
             Json(json!({
                 "request_id": plan.request_id,
                 "candidate_id": plan.candidate_id,

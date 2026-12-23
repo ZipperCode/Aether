@@ -47,15 +47,11 @@ pub fn force_upstream_streaming_for_provider(
 }
 
 pub fn forbid_upstream_streaming_for_provider(
-    provider_type: &str,
+    _provider_type: &str,
     provider_api_format: &str,
 ) -> bool {
     aether_ai_formats::api_format_alias_matches(provider_api_format, "openai:search")
         || aether_ai_formats::is_openai_responses_compact_format(provider_api_format)
-        || (provider_type.trim().eq_ignore_ascii_case("codex")
-            && provider_api_format
-                .trim()
-                .eq_ignore_ascii_case("openai:image"))
 }
 
 pub(crate) fn parse_upstream_stream_policy(
@@ -280,7 +276,7 @@ mod tests {
             "custom",
             "openai:responses:compact"
         ));
-        assert!(forbid_upstream_streaming_for_provider(
+        assert!(!forbid_upstream_streaming_for_provider(
             "codex",
             "openai:image"
         ));
@@ -484,7 +480,7 @@ mod tests {
             true,
             true,
         ));
-        assert!(!resolve_upstream_is_stream_for_provider(
+        assert!(resolve_upstream_is_stream_for_provider(
             Some(&force_stream),
             "codex",
             "openai:image",

@@ -180,7 +180,7 @@ mod tests {
             true,
             false,
         ));
-        assert!(!resolve_upstream_is_stream_for_provider(
+        assert!(resolve_upstream_is_stream_for_provider(
             Some(&json!({"upstream_stream_policy": "force_stream"})),
             "codex",
             "openai:image",

@@ -659,15 +659,17 @@ fn should_buffer_non_stream_response(
         return true;
     }
 
-    // `content-length` is intentionally removed from the response header map
-    // before it reaches the execution stream.  Retain its parsed value as
-    // internal metadata so only a declared fixed-length JSON response is
-    // converted to the client's SSE contract.
+    // Images can return a single chunked JSON result even when stream=true.
+    // Other streaming protocols may use JSON chunks as incremental events.
     if report_context
         .get("upstream_is_stream")
         .and_then(Value::as_bool)
         == Some(true)
-        && upstream_content_length.is_some()
+        && (upstream_content_length.is_some()
+            || report_context
+                .get("provider_api_format")
+                .and_then(Value::as_str)
+                == Some("openai:image"))
         && headers
             .get("content-type")
             .is_some_and(|value| value.to_ascii_lowercase().contains("json"))

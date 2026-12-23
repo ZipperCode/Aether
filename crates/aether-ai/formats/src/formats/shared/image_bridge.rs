@@ -57,20 +57,45 @@ pub fn build_gemini_image_request_body_from_openai_image_request(
 
     let mut generation_config = Map::new();
     generation_config.insert("responseModalities".to_string(), json!(["TEXT", "IMAGE"]));
-    if let Some(size) = normalized_request.tool.get("size") {
-        let config = match size.as_str()? {
-            "auto" => None,
-            tier @ ("1K" | "2K" | "4K") => Some(json!({"imageSize": tier})),
-            "1024x1024" => Some(json!({"imageSize": "1K", "aspectRatio": "1:1"})),
-            "1536x1024" => Some(json!({"imageSize": "1K", "aspectRatio": "3:2"})),
-            "1024x1536" => Some(json!({"imageSize": "1K", "aspectRatio": "2:3"})),
-            "2048x2048" => Some(json!({"imageSize": "2K", "aspectRatio": "1:1"})),
-            "4096x4096" => Some(json!({"imageSize": "4K", "aspectRatio": "1:1"})),
-            _ => return None,
-        };
-        if let Some(config) = config {
-            generation_config.insert("imageConfig".to_string(), config);
+    let mut image_config = Map::new();
+    let size = normalized_request
+        .tool
+        .get("size")
+        .and_then(Value::as_str)
+        .unwrap_or("auto");
+    if let Some((width, height)) = size.split_once(['x', 'X', '×']) {
+        let width = width.trim().parse::<u32>().ok()?;
+        let height = height.trim().parse::<u32>().ok()?;
+        if width == 0 || height == 0 {
+            return None;
         }
+        // Gemini 用分辨率档位和比例，不按 OpenAI 的宽高像素逐项传递。
+        let mut a = width;
+        let mut b = height;
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        let ratio = format!("{}:{}", width / a, height / a);
+        let tier = match width.max(height) {
+            ..=1024 => "1K",
+            1025..=2048 => "2K",
+            _ => "4K",
+        };
+        image_config.insert("aspectRatio".into(), Value::String(ratio));
+        image_config.insert("imageSize".into(), json!(tier));
+    } else if size.contains(':') {
+        image_config.insert("aspectRatio".into(), json!(size));
+    } else if !size.eq_ignore_ascii_case("auto") {
+        image_config.insert("imageSize".into(), Value::String(size.to_ascii_uppercase()));
+    }
+    if let Some(tier) = normalized_request.image_size.as_deref() {
+        image_config.insert("imageSize".into(), Value::String(tier.to_ascii_uppercase()));
+    }
+    if let Some(ratio) = normalized_request.aspect_ratio.as_deref() {
+        image_config.insert("aspectRatio".into(), json!(ratio));
+    }
+    if !image_config.is_empty() {
+        generation_config.insert("imageConfig".to_string(), Value::Object(image_config));
     }
 
     let body_json = json!({
@@ -210,7 +235,6 @@ pub fn build_openai_image_response_from_gemini_response(
     report_context: Option<&Value>,
 ) -> Option<Value> {
     let mut images = Vec::new();
-    let mut revised_prompt = None::<Value>;
     for candidate in provider_body_json.get("candidates")?.as_array()? {
         let Some(parts) = candidate
             .get("content")
@@ -219,14 +243,17 @@ pub fn build_openai_image_response_from_gemini_response(
         else {
             continue;
         };
+        let mut revised_prompt = None;
         for part in parts {
+            if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
             if let Some(text) = part
                 .get("text")
                 .and_then(Value::as_str)
-                .map(str::trim)
                 .and_then(bounded_openai_image_revised_prompt)
             {
-                revised_prompt = Some(Value::String(text.to_string()));
+                revised_prompt = Some(text);
             }
             let Some((mime_type, b64_json)) = extract_gemini_inline_image(part) else {
                 continue;
@@ -234,7 +261,7 @@ pub fn build_openai_image_response_from_gemini_response(
             images.push(json!({
                 "b64_json": b64_json,
                 "output_format": output_format_from_mime_type(mime_type),
-                "revised_prompt": revised_prompt.clone().unwrap_or(Value::Null),
+                "revised_prompt": revised_prompt,
             }));
             if images.len() >= MAX_IMAGE_BRIDGE_OUTPUTS {
                 break;
@@ -856,12 +883,10 @@ fn collect_openai_response_output_item_for_gemini(
 fn extract_gemini_inline_image(part: &Value) -> Option<(&str, &str)> {
     let inline_data = part.get("inlineData").or_else(|| part.get("inline_data"))?;
     let object = inline_data.as_object()?;
-    let mime_type = object
-        .get("mimeType")
-        .or_else(|| object.get("mime_type"))
-        .and_then(Value::as_str)
-        .and_then(safe_openai_image_mime_type)
-        .unwrap_or("image/png");
+    let mime_type = match object.get("mimeType").or_else(|| object.get("mime_type")) {
+        Some(value) => safe_openai_image_mime_type(value.as_str()?.trim())?,
+        None => "image/png",
+    };
     let data = object
         .get("data")
         .and_then(Value::as_str)
@@ -910,7 +935,8 @@ fn value_has_image_modality(value: &Value) -> bool {
 }
 
 pub fn is_gemini_inline_image_part(value: &Value) -> bool {
-    extract_gemini_inline_image(value).is_some()
+    value.get("thought").and_then(Value::as_bool) != Some(true)
+        && extract_gemini_inline_image(value).is_some()
 }
 
 /// Emit the single accepted slot, using the Images wire index (not a Responses output index).
@@ -1102,11 +1128,15 @@ mod tests {
             build_gemini_image_request_body_from_openai_image_request(&request, "gemini-image")
         };
         for (size, config) in [
-            ("1536x1024", json!({"imageSize":"1K","aspectRatio":"3:2"})),
-            ("1024x1536", json!({"imageSize":"1K","aspectRatio":"2:3"})),
+            ("1536x1024", json!({"imageSize":"2K","aspectRatio":"3:2"})),
+            ("1024x1536", json!({"imageSize":"2K","aspectRatio":"2:3"})),
             ("2048x2048", json!({"imageSize":"2K","aspectRatio":"1:1"})),
             ("4096x4096", json!({"imageSize":"4K","aspectRatio":"1:1"})),
             ("2K", json!({"imageSize":"2K"})),
+            ("1920x1080", json!({"imageSize":"2K","aspectRatio":"16:9"})),
+            ("2048x1152", json!({"imageSize":"2K","aspectRatio":"16:9"})),
+            ("3840x2160", json!({"imageSize":"4K","aspectRatio":"16:9"})),
+            ("2160x3840", json!({"imageSize":"4K","aspectRatio":"9:16"})),
             ("auto", Value::Null),
         ] {
             let converted = convert(size, 10).unwrap();
@@ -1124,7 +1154,20 @@ mod tests {
             assert!(converted.body_json.get("n").is_none());
         }
         assert!(convert("1536x1024", 11).is_none());
-        assert!(convert("555x333", 1).is_none());
+        assert!(convert("0x333", 1).is_none());
+        let request = normalize_openai_image_request(
+            &parts,
+            &json!({"prompt":"p", "size":"4K", "aspect_ratio":"16:9"}),
+            None,
+        )
+        .unwrap();
+        let result =
+            build_gemini_image_request_body_from_openai_image_request(&request, "gemini-image")
+                .unwrap();
+        assert_eq!(
+            result.body_json["generationConfig"]["imageConfig"],
+            json!({"imageSize":"4K", "aspectRatio":"16:9"})
+        );
     }
 
     #[test]
@@ -1242,7 +1285,9 @@ mod tests {
                     "content": {
                         "parts": [
                             {"text": "revised"},
-                            {"inlineData": {"mimeType": "image/png", "data": "aGVsbG8="}}
+                            {"thought": true, "text": "private draft"},
+                            {"thought": true, "inlineData": {"mimeType": "image/png", "data": "ZHJhZnQ="}},
+                            {"thoughtSignature": "signed", "inlineData": {"mimeType": "image/png", "data": "aGVsbG8="}}
                         ]
                     }
                 }]
@@ -1251,9 +1296,25 @@ mod tests {
         )
         .expect("conversion should succeed");
 
+        assert_eq!(converted["data"].as_array().unwrap().len(), 1);
         assert_eq!(converted["data"][0]["b64_json"], "aGVsbG8=");
         assert_eq!(converted["data"][0]["revised_prompt"], "revised");
         assert_eq!(converted["usage"]["total_tokens"], 3);
+    }
+
+    #[test]
+    fn gemini_draft_and_non_image_media_do_not_complete_images() {
+        let body = json!({"candidates": [{"content": {"parts": [
+            {"thought": true, "inline_data": {"mime_type": "image/png", "data": "ZHJhZnQ="}},
+            {"inlineData": {"mimeType": "audio/wav", "data": "YQ=="}},
+            {"inline_data": {"mime_type": "application/pdf", "data": "Yg=="}}
+        ]}}]});
+        assert!(build_openai_image_response_from_gemini_response(&body, None).is_none());
+        assert!(!body["candidates"][0]["content"]["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(super::is_gemini_inline_image_part));
     }
 
     #[test]

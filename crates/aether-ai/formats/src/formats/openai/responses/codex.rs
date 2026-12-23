@@ -38,15 +38,13 @@ const CODEX_OPENAI_RESPONSES_COMPACT_BODY_FIELDS: &[&str] = &[
     "text",
 ];
 
-pub const CODEX_OPENAI_IMAGE_INTERNAL_MODEL: &str = "gpt-5.4-mini";
+pub const CODEX_OPENAI_IMAGE_INTERNAL_MODEL: &str = "gpt-6-luna";
 pub const CODEX_OPENAI_IMAGE_DEFAULT_MODEL: &str = "gpt-image-2";
 pub const CODEX_OPENAI_IMAGE_DEFAULT_VARIATION_MODEL: &str = "dall-e-2";
 pub const CODEX_OPENAI_IMAGE_DEFAULT_OUTPUT_FORMAT: &str = "png";
 pub const CODEX_OPENAI_IMAGE_DEFAULT_VARIATION_PROMPT: &str =
     "Create a faithful variation of the provided image.";
-const CODEX_IMAGE_TOOL_DEFAULT_SIZE: &str = "1024x1024";
-const CODEX_IMAGE_TOOL_DEFAULT_QUALITY: &str = "high";
-const CODEX_IMAGE_TOOL_DEFAULT_BACKGROUND: &str = "auto";
+const CODEX_IMAGE_PROMPT_INSTRUCTION: &str = "When invoking image_generation, use the user's image prompt verbatim. Preserve the original language, wording, punctuation, visual details and constraints. Do not rewrite, expand, summarize or translate it.";
 fn is_codex_openai_responses_request(provider_type: &str, provider_api_format: &str) -> bool {
     provider_type.trim().eq_ignore_ascii_case("codex")
         && aether_ai_formats::is_openai_responses_family_format(provider_api_format)
@@ -541,44 +539,100 @@ fn codex_openai_responses_tool_choice_references_image_generation(
     }
 }
 
-fn apply_codex_openai_image_tool_overrides(body_object: &mut serde_json::Map<String, Value>) {
-    let mut tool = body_object
-        .get("tools")
-        .and_then(Value::as_array)
-        .and_then(|tools| tools.first())
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-
-    tool.insert("type".to_string(), json!("image_generation"));
-    tool.entry("output_format".to_string())
-        .or_insert_with(|| json!(CODEX_OPENAI_IMAGE_DEFAULT_OUTPUT_FORMAT));
-    let action = tool
-        .get("action")
+fn is_image_generation_tool(tool: &Value) -> bool {
+    tool.get("type")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or("generate")
-        .to_string();
-    if !tool.contains_key("action") {
-        tool.insert("action".to_string(), json!("generate"));
-    }
-    if action == "generate" {
-        tool.entry("size".to_string())
-            .or_insert_with(|| json!(CODEX_IMAGE_TOOL_DEFAULT_SIZE));
-        tool.entry("quality".to_string())
-            .or_insert_with(|| json!(CODEX_IMAGE_TOOL_DEFAULT_QUALITY));
-        tool.entry("background".to_string())
-            .or_insert_with(|| json!(CODEX_IMAGE_TOOL_DEFAULT_BACKGROUND));
-    }
+        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("image_generation"))
+}
 
-    body_object.insert("tools".to_string(), json!([tool]));
-    body_object.insert(
-        "tool_choice".to_string(),
-        json!({
-            "type": "image_generation"
-        }),
-    );
+fn apply_codex_openai_image_tool_overrides(body: &mut serde_json::Map<String, Value>) {
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let slug = codex_namespaced_model_suffix(model).unwrap_or(model);
+    let image_only = slug.starts_with("gpt-image-") || slug == "chatgpt-image-latest";
+    let needs_driver = image_only || slug.is_empty() || slug.starts_with("gpt-5");
+    let forced = codex_openai_responses_tool_choice_references_image_generation(body);
+    if !forced && !image_only {
+        return;
+    }
+    let mut tools = match body.remove("tools") {
+        Some(Value::Array(tools)) => tools,
+        _ => Vec::new(),
+    };
+    let index = tools
+        .iter()
+        .position(is_image_generation_tool)
+        .unwrap_or_else(|| {
+            tools.push(json!({"type": "image_generation"}));
+            tools.len() - 1
+        });
+    let tool = tools[index]
+        .as_object_mut()
+        .expect("image tool is an object");
+    if needs_driver {
+        let original = body.insert(
+            "model".to_string(),
+            json!(CODEX_OPENAI_IMAGE_INTERNAL_MODEL),
+        );
+        if let Some(image_model) = original.filter(|_| image_only) {
+            tool.entry("model").or_insert(image_model);
+        }
+    }
+    for key in [
+        "size",
+        "quality",
+        "complexity",
+        "background",
+        "output_format",
+        "output_compression",
+        "moderation",
+        "style",
+        "partial_images",
+        "input_fidelity",
+        "input_image_mask",
+        "n",
+    ] {
+        if let Some(value) = body.remove(key) {
+            tool.entry(key).or_insert(value);
+        }
+    }
+    if body.get("prompt").is_some_and(Value::is_string) {
+        if let Some(prompt) = body.remove("prompt") {
+            body.entry("input").or_insert(prompt);
+        }
+    }
+    let has_image = body
+        .get("input")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items.iter().any(|item| {
+                item.get("type").and_then(Value::as_str) == Some("input_image")
+                    || item
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .is_some_and(|parts| parts.iter().any(|part| part["type"] == "input_image"))
+            })
+        });
+    let edit_input = has_image || tool.contains_key("input_image_mask");
+    let action = tool
+        .entry("action")
+        .or_insert_with(|| json!(if edit_input { "edit" } else { "generate" }));
+    let edit = action.as_str() == Some("edit");
+    body.insert("tools".to_string(), Value::Array(tools));
+    body.insert("stream".to_string(), json!(true));
+    if forced || !body.contains_key("tool_choice") {
+        body.insert(
+            "tool_choice".to_string(),
+            json!({"type": "image_generation"}),
+        );
+    }
+    body.entry("instructions")
+        .or_insert_with(|| json!(CODEX_IMAGE_PROMPT_INSTRUCTION));
+    if edit && !body.get("input").is_some_and(Value::is_string) {
+        inject_codex_default_variation_prompt(body);
+    }
 }
 
 fn codex_openai_image_has_prompt(body_object: &serde_json::Map<String, Value>) -> bool {
@@ -603,24 +657,24 @@ fn codex_openai_image_has_prompt(body_object: &serde_json::Map<String, Value>) -
 }
 
 fn inject_codex_default_variation_prompt(body_object: &mut serde_json::Map<String, Value>) {
-    let Some(action) = body_object
-        .get("tools")
-        .and_then(Value::as_array)
-        .and_then(|tools| tools.first())
-        .and_then(Value::as_object)
-        .and_then(|tool| tool.get("action"))
-        .and_then(Value::as_str)
-    else {
-        return;
-    };
-    if action != "edit" || codex_openai_image_has_prompt(body_object) {
+    if codex_openai_image_has_prompt(body_object) {
         return;
     }
 
     let Some(input) = body_object.get_mut("input").and_then(Value::as_array_mut) else {
         return;
     };
-    let Some(first_message) = input.first_mut().and_then(Value::as_object_mut) else {
+    let Some(first_message) = input
+        .iter_mut()
+        .filter_map(Value::as_object_mut)
+        .find(|message| {
+            message
+                .get("role")
+                .and_then(Value::as_str)
+                .is_none_or(|role| role == "user")
+                && message.get("content").is_some_and(Value::is_array)
+        })
+    else {
         return;
     };
     let Some(content) = first_message
@@ -1269,14 +1323,13 @@ fn strip_codex_responses_lite_image_details(item: &mut Value) {
     }
 }
 
-fn codex_responses_lite_supports_context_management(context_management: Option<&Value>) -> bool {
-    context_management.is_none_or(Value::is_null)
-}
-
-fn codex_responses_lite_supports_request_body(provider_request_body: Option<&Value>) -> bool {
-    provider_request_body.is_none_or(|body| {
-        codex_responses_lite_supports_context_management(body.get("context_management"))
-    })
+fn codex_responses_lite_supports_request_body(body: &serde_json::Map<String, Value>) -> bool {
+    // Lite 仅保留客户端工具，不能把服务端生图工具折叠进 additional_tools。
+    body.get("context_management").is_none_or(Value::is_null)
+        && !body
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|tools| tools.iter().any(is_image_generation_tool))
 }
 
 fn apply_codex_responses_lite_body_contract(
@@ -1727,6 +1780,33 @@ fn apply_codex_openai_responses_special_body_edits_with_source_model_and_capabil
         return;
     };
 
+    if !is_openai_responses_compact_request(provider_api_format) {
+        apply_codex_openai_image_tool_overrides(body_object);
+        if let Some(tools) = body_object.get_mut("tools").and_then(Value::as_array_mut) {
+            for tool in tools
+                .iter_mut()
+                .filter(|tool| is_image_generation_tool(tool))
+            {
+                let tool = tool.as_object_mut().expect("image tool is an object");
+                for (alias, key) in [
+                    ("format", "output_format"),
+                    ("compression", "output_compression"),
+                ] {
+                    if let Some(value) = tool.remove(alias) {
+                        tool.entry(key).or_insert(value);
+                    }
+                }
+                // GPT Image 2 的 Responses 工具不接受 input_fidelity，原生 Images 仍按请求传递。
+                if tool
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| name.starts_with("gpt-image-2"))
+                {
+                    tool.remove("input_fidelity");
+                }
+            }
+        }
+    }
     wrap_codex_responses_string_input_for_backend(body_object, provider_api_format);
     for field in CODEX_OPENAI_RESPONSES_UNSUPPORTED_BODY_FIELDS {
         if !body_rules_handle_path(body_rules, field) {
@@ -1747,17 +1827,6 @@ fn apply_codex_openai_responses_special_body_edits_with_source_model_and_capabil
             .entry("tool_choice".to_string())
             .or_insert_with(|| json!("auto"));
     }
-    if !is_openai_responses_compact_request(provider_api_format)
-        && codex_openai_responses_tool_choice_references_image_generation(body_object)
-    {
-        body_object.insert(
-            "model".to_string(),
-            json!(CODEX_OPENAI_IMAGE_INTERNAL_MODEL),
-        );
-        body_object.insert("stream".to_string(), json!(true));
-        apply_codex_openai_image_tool_overrides(body_object);
-        inject_codex_default_variation_prompt(body_object);
-    }
     let effective_provider_model = body_object
         .get("model")
         .and_then(Value::as_str)
@@ -1766,14 +1835,10 @@ fn apply_codex_openai_responses_special_body_edits_with_source_model_and_capabil
         .unwrap_or(provider_model)
         .to_string();
     let bundled_capabilities;
-    let capabilities = if effective_provider_model == CODEX_OPENAI_IMAGE_INTERNAL_MODEL {
-        bundled_capabilities = resolve_codex_responses_model_capabilities(
-            effective_provider_model.as_str(),
-            source_model,
-            None,
-        );
-        &bundled_capabilities
-    } else if let Some(capabilities) = model_capabilities {
+    let capabilities = if let Some(capabilities) = model_capabilities.filter(|_| {
+        effective_provider_model != CODEX_OPENAI_IMAGE_INTERNAL_MODEL
+            || provider_model == effective_provider_model
+    }) {
         capabilities
     } else {
         bundled_capabilities = resolve_codex_responses_model_capabilities(
@@ -1784,9 +1849,7 @@ fn apply_codex_openai_responses_special_body_edits_with_source_model_and_capabil
         &bundled_capabilities
     };
     let standard_contract_capabilities = (capabilities.use_responses_lite
-        && !codex_responses_lite_supports_context_management(
-            body_object.get("context_management"),
-        ))
+        && !codex_responses_lite_supports_request_body(body_object))
     .then(|| CodexResponsesModelCapabilities {
         use_responses_lite: false,
         ..capabilities.clone()
@@ -1952,7 +2015,9 @@ pub fn apply_codex_openai_responses_lite_header_for_request_body_with_capabiliti
         &bundled_capabilities
     };
     if capabilities.use_responses_lite
-        && codex_responses_lite_supports_request_body(provider_request_body)
+        && provider_request_body
+            .and_then(Value::as_object)
+            .is_none_or(codex_responses_lite_supports_request_body)
     {
         provider_request_headers
             .insert(CODEX_RESPONSES_LITE_HEADER.to_string(), "true".to_string());
@@ -2086,8 +2151,7 @@ mod tests {
         parse_codex_auth_identity, project_codex_catalog_model_card,
         resolve_codex_responses_model_capabilities,
         validate_codex_openai_responses_compact_request_contract,
-        CODEX_OPENAI_IMAGE_INTERNAL_MODEL, CODEX_OPENAI_RESPONSES_UNSUPPORTED_BODY_FIELDS,
-        CODEX_RESPONSES_LITE_HEADER,
+        CODEX_OPENAI_RESPONSES_UNSUPPORTED_BODY_FIELDS, CODEX_RESPONSES_LITE_HEADER,
     };
     use crate::codex_profile::CODEX_CLIENT_ORIGINATOR;
     use serde_json::{json, Value};
@@ -3439,7 +3503,6 @@ mod tests {
                 {"type": "custom", "name": "apply_patch", "description": "Apply a patch", "format": {}},
                 {"type": "namespace", "name": "web", "description": "Web tools", "tools": []},
                 {"type": "web_search"},
-                {"type": "image_generation"},
                 {"type": "tool_search", "execution": "client"},
                 {"type": "tool_search", "execution": "server"},
                 {"type": "tool_search"},
@@ -4220,12 +4283,13 @@ mod tests {
     }
 
     #[test]
-    fn codex_responses_image_tool_edits_force_internal_model_and_tool_defaults() {
+    fn codex_responses_image_tool_preserves_the_image_model_and_requested_options() {
         let mut provider_request_body = json!({
             "model": "gpt-image-2",
-            "input": "generate image",
-            "tools": [{
-                "type": "image_generation"
+            "prompt": "generate image",
+            "size": "2048x1152",
+            "tools": [{"type": "function", "name": "lookup"}, {
+                "type": "image_generation", "quality": "high"
             }],
             "tool_choice": {"type": "image_generation"}
         });
@@ -4238,14 +4302,15 @@ mod tests {
             None,
         );
 
-        assert_eq!(
-            provider_request_body["model"],
-            json!(CODEX_OPENAI_IMAGE_INTERNAL_MODEL)
-        );
         assert_eq!(provider_request_body["stream"], json!(true));
+        assert_eq!(provider_request_body["model"], "gpt-6-luna");
+        assert_eq!(provider_request_body["tools"][0]["name"], "lookup");
+        assert_eq!(provider_request_body["tools"][1]["model"], "gpt-image-2");
+        assert_eq!(provider_request_body["tools"][1]["size"], "2048x1152");
+        assert_eq!(provider_request_body["tools"][1]["quality"], "high");
         assert_eq!(
-            provider_request_body["tools"][0]["type"],
-            json!("image_generation")
+            provider_request_body["input"][0]["content"][0]["text"],
+            "generate image"
         );
         assert_eq!(
             provider_request_body["tool_choice"]["type"],
@@ -4256,9 +4321,9 @@ mod tests {
     #[test]
     fn codex_responses_image_tool_edits_triggered_by_string_tool_choice() {
         let mut provider_request_body = json!({
-            "model": "gpt-image-2",
-            "input": "generate image",
-            "tools": [{"type": "image_generation"}],
+            "model": "gpt-5.4-mini",
+            "input": [{"role":"user", "content":[{"type":"input_image","image_url":"https://example.test/a.png"}]}],
+            "tools": [{"type": "image_generation", "model":"gpt-image-1.5"}],
             "tool_choice": "image_generation"
         });
 
@@ -4270,10 +4335,9 @@ mod tests {
             None,
         );
 
-        assert_eq!(
-            provider_request_body["model"],
-            json!(CODEX_OPENAI_IMAGE_INTERNAL_MODEL)
-        );
+        assert_eq!(provider_request_body["model"], "gpt-6-luna");
+        assert_eq!(provider_request_body["tools"][0]["action"], "edit");
+        assert!(provider_request_body["tools"][0].get("size").is_none());
         assert_eq!(
             provider_request_body["tool_choice"]["type"],
             json!("image_generation")
@@ -4282,13 +4346,13 @@ mod tests {
 
     #[test]
     fn codex_responses_image_tool_edits_skipped_when_tool_choice_is_auto() {
-        let original_model = "gpt-5.5";
+        let original_model = "gpt-6-luna";
         let mut provider_request_body = json!({
             "model": original_model,
             "input": [{"role": "user", "content": "hi"}],
             "tools": [
                 {"type": "function", "name": "shell"},
-                {"type": "image_generation"},
+                {"type": "image_generation", "model":"gpt-image-2", "format":"webp", "input_fidelity":"high"},
                 {"type": "web_search"}
             ],
             "tool_choice": "auto"
@@ -4304,6 +4368,10 @@ mod tests {
 
         assert_eq!(provider_request_body["model"], json!(original_model));
         assert_eq!(provider_request_body["tool_choice"], json!("auto"));
+        assert_eq!(provider_request_body["tools"][1]["output_format"], "webp");
+        assert!(provider_request_body["tools"][1]
+            .get("input_fidelity")
+            .is_none());
         assert_eq!(
             provider_request_body["tools"]
                 .as_array()
